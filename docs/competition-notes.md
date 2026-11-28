@@ -67,13 +67,16 @@ One **Kaggle Writeup** and one **GitHub commit**
   the deadline. Drafts are not judged.
 - Put the repo URL under `Project Links`. Put the 40-character commit SHA
   (`git rev-parse HEAD`) at the top of the writeup.
-- That commit must hold, at the repo root: `submission.yaml`, `serve.py`,
-  `harness.py`, the `LICENSE`, and the unpacked `artifacts/` made by
+- That commit must hold, at the repo root: `submission.yaml`, the
+  `LICENSE`, and the unpacked `artifacts/` made by
   `uv run python eval/run.py ../pe-last-exam-agent`. It must pass
   `uv run python -m kit check ../pe-last-exam-agent` and
   `uv run python -m kit artifacts ../pe-last-exam-agent`. Run these from
   the upstream `ple` checkout in WSL, with this entry repo next to it
   ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
+  The server can use any language; `serve` names its command
+  ([`kit/README.md`][ple-kit]). Our planned entry files are in
+  [plan Step 2](plan.md#phase-1---first-three-dispatchable-steps).
 - `artifacts/`: an unpacked folder, at most 512 MiB and 10,000 files. No
   Git LFS and no symlinks ([Evaluation][k-overview]). Repo history must
   stay under 1 GiB ([Guide][guide]).
@@ -83,8 +86,7 @@ One **Kaggle Writeup** and one **GitHub commit**
   Requirements][k-overview]).
 - If dev scores came from a non-frontier local judge, the writeup must
   name the actual `JUDGE_MODEL` ([Submission Requirements][k-overview]).
-  A local-only entry can default to its own model as judge, not Opus
-  (§9; [`eval/README.md`][ple-eval]).
+  For local judge selection and defaults, see §9.
 - Entries go only through Kaggle Writeups. Direct submission on
   ple-bench.com is closed ([Evaluation][k-overview]).
 
@@ -186,9 +188,11 @@ From the [Guide][guide], the [Agents][agents] page and the
 [`ple` README][ple]:
 
 - **`submission.yaml`** fields: `name` (2-39 characters), `model_api`,
-  `install`, `serve`, `env`. Unknown keys are rejected. At most 16 KiB. No
-  secrets. `env` cannot override `PORT`, `HOME`, the proxy variables or the
-  model variables ([`kit/README.md`][ple-kit]).
+  `install`, `serve`, `env`. Local-only `openai-compatible/` entries can
+  also set `model_base_url` (§9; [`docs/models.md`][ple-models]).
+  Unknown keys are rejected. At most 16 KiB. No secrets. `env` cannot
+  override `PORT`, `HOME`, the proxy variables or the model variables
+  ([`kit/README.md`][ple-kit]).
 - **Serve container**: runs as uid 1000, at most 512 processes, listens on
   `0.0.0.0:$PORT`. Outbound traffic goes only through the egress proxy to
   the model's host ([`kit/README.md`][ple-kit]). The proxy closes a
@@ -298,8 +302,7 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   to `claude-opus-5-5` for the first two routes, but to the entry's model
   for the last route. A local Hydrogen entry without a judge endpoint or
   proxy is judged by Hydrogen, not Opus. Record the actual judge and
-  disclose it in the writeup ([`eval/README.md`][ple-eval];
-  [`eval/run.py` judge selection][ple-judge]).
+  disclose it in the writeup ([`eval/README.md`][ple-eval]).
 - `kit/model_proxy/start.sh` is a LiteLLM proxy on Vertex AI. It bills
   **our own** Google Cloud project.
 
@@ -386,9 +389,8 @@ is unproven and needs a one-day test ("spike"). Details follow.
 
 ### 11.1 What the evaluator accepts
 
-Only `openai/`, `anthropic/` or `gemini/` keys, or an `openai-compatible/`
-server that speaks Chat Completions with tool calls. The serve container
-reaches only that one host (§9; [`docs/models.md`][ple-models]).
+For local model settings and endpoint requirements, see §9. Stage 2
+requires a sponsored `google-cloud/<id>` model (§5).
 
 ### 11.2 What Copilot gives programmatically
 
@@ -513,7 +515,7 @@ fallback.
 | Gemini API free tier | $0 | Google uses unpaid-tier prompts and outputs to improve products, with human review ([Gemini API terms][gemini-terms]). That clashes with the organizers' toggle request and the dataset pledge. **Not for task data** |
 | Open-weight model on the 8 GB RTX 5060 laptop GPU | $0 | Plumbing tests only. Gemma 4 26B is one sponsored option; it scores about 0.05 on dev ([models][ple-models]; [Leaderboard][lb-dev]). Whether it fits in 8 GB is untested |
 | Copilot plan upgrade (Pro+ $39, Max $100 a month) | Plan price | Only useful if route B works |
-| Paid Anthropic or OpenAI keys | List price | Opus 5.5 is the dearest model per task |
+| Paid Anthropic or OpenAI keys | List price | Needs captain approval; provider settings are in §9 |
 
 ## 12. Lessons from our Gemma competition that transfer
 
@@ -565,7 +567,6 @@ The task brief listed facts from an earlier, unverified skim. Results:
 [ple-local]: https://github.com/google-research/ple/blob/main/docs/local-models.md
 [ple-rules]: https://github.com/google-research/ple/blob/main/docs/rules.md
 [ple-eval]: https://github.com/google-research/ple/blob/main/eval/README.md
-[ple-judge]: https://github.com/google-research/ple/blob/main/eval/run.py#L386-L441
 [ple-kit]: https://github.com/google-research/ple/blob/main/kit/README.md
 [ple-samples]: https://github.com/google-research/ple/tree/main/sample_submissions
 [template]: https://github.com/physical-engineerings-last-exam/submission-template

@@ -13,7 +13,9 @@ into a 3D model. A model on its own cannot do this work. It needs a
 **harness**: the program around the model that gives it tools (run a
 command, read a file, write a file) and decides when it is done.
 
-We write the harness. The model must be one of 11 sponsored models.
+We write the harness. Stage 2 requires one of 11 sponsored models.
+Local dev runs can use our own model (see
+[development model options](docs/competition-notes.md#using-a-model-of-our-own-local-runs-only)).
 
 There are two stages:
 
@@ -46,9 +48,8 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `docs/plan.md` | Phases, schedule, budget, risks, questions for the captain |
 
 Planned entry files live at the repo root: `submission.yaml`, `serve.py`
-and `harness.py`. Step 2 adapts the official `custom-openai` sample and
-keeps its Apache-2.0 notice ([sample](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai);
-[root layout](https://github.com/google-research/ple/blob/main/kit/README.md#what-you-submit)).
+and `harness.py`. The starting sample and its licence notice are covered
+in [plan Step 2](docs/plan.md#phase-1---first-three-dispatchable-steps).
 
 ## How to run things
 
@@ -68,7 +69,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 ## Deliberately not here yet
 
 - Root entry files (`submission.yaml`, `serve.py`, `harness.py`): plan
-  Step 2, adapted from `custom-openai` with its Apache-2.0 notice kept.
+  [Step 2](docs/plan.md#phase-1---first-three-dispatchable-steps).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
 - `LICENSE`: MIT or Apache-2.0, the captain's choice. Required before

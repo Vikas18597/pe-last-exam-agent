@@ -1,7 +1,7 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-11-28 (review corrections).** Deadline: **2027-01-05, 23:59 UTC** (38 days
-from today). Facts and sources live in
+**Last updated: 2026-11-28 (documentation housekeeping).**
+Deadline: **2027-01-05, 23:59 UTC** (38 days from today). Facts and sources live in
 [`competition-notes.md`](competition-notes.md). This file says what we will
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each step below becomes one Issue when it starts.
@@ -96,11 +96,10 @@ Steps 2 and 3 both need Step 1. Step 3 does not need Step 2.
 
 - Run all 29 dev tasks on our harness, 2 runs, on the approved dev model.
 - Record per-task scores, costs and failure types (no task text).
-- Pick and record the judge for `rubric` and `checks-judge` tasks. The
-  default is Opus 5.5 with an explicit judge endpoint or model proxy.
-  Without either, a local-only entry uses its own model. Set
-  `JUDGE_MODEL` explicitly if choosing a different judge, and name the
-  judge in the writeup ([notes §9](competition-notes.md#using-a-model-of-our-own-local-runs-only)).
+- Pick and record the judge for `rubric` and `checks-judge` tasks using
+  [notes §9](competition-notes.md#using-a-model-of-our-own-local-runs-only).
+  Set `JUDGE_MODEL` explicitly if choosing a different judge, and name
+  the judge in the writeup.
 
 ### Phase 3 - improve and measure (12-26 Dec)
 
@@ -123,8 +122,7 @@ Steps 2 and 3 both need Step 1. Step 3 does not need Step 2.
 
 - Switch `model_api` to the chosen `google-cloud/<id>` and set the
   `name`.
-- Keep `submission.yaml`, `serve.py` and `harness.py` at this repo's root.
-  Produce root `artifacts/` with
+- Keep the root entry layout from Step 2. Produce root `artifacts/` with
   `uv run python eval/run.py ../pe-last-exam-agent`. Run
   `uv run python -m kit check ../pe-last-exam-agent` and
   `uv run python -m kit artifacts ../pe-last-exam-agent`; check the
@@ -167,11 +165,8 @@ Ways to cut this:
   a month; notes §11.6).
 
 The Google Cloud $300 trial is **not a model funding option for us**.
-For trial signups or paid upgrades on or after 16 Nov 2026, the credit
-does not cover Vertex AI/Gemini services. It also excludes managed
-partner models and Gemini API costs. So it cannot fund `kit/model_proxy`
-([Google Cloud trial terms](https://cloud.google.com/free/docs/free-cloud-features#during-free-trial);
-[proxy backend](https://github.com/google-research/ple/blob/main/docs/models.md#running-google-cloud-models-on-your-machine)).
+The exclusions and supported alternatives are in
+[notes §11.7](competition-notes.md#117-alternatives-and-their-costs).
 
 Compute: one local slot (6 CPUs, 16.25 GB). Tasks can take up to 6 hours
 each, so a full serial run can take days. Disk at the chosen install location: about 10 GB plus
@@ -231,3 +226,6 @@ about 17 GB for each rubric world image built.
   entry files stay at the repo root. Dropped trial funding. Corrected
   judge defaults, image build allowance and the open-weight comparison
   in the notes. No evaluation run.
+- 2026-11-28: documentation housekeeping. Separated final and dev model
+  rules, clarified entry requirements and replaced repeated details with
+  pointers to their owner sections. No evaluation run.
