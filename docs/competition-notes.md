@@ -1,0 +1,591 @@
+# Competition notes - Physical-Engineering's Last Exam (PLE)
+
+Distilled reference so a future session does not have to re-read every
+official page. Every fact below links to its source. Sources were read on
+27-28 Nov 2026 unless a line says otherwise. Facts can change. When a
+source changes, update this file in the same change (see
+[`AGENTS.md`](../AGENTS.md#keep-in-sync-always-update)).
+
+**Deadline: 2027-01-05, 23:59 UTC.** The Kaggle Writeup and the committed
+GitHub repo (with dev-set `artifacts/`) are both due then
+([Timeline][k-timeline]; `python -m kaggle competitions list -s "last exam"`
+shows `2027-01-05 23:59:59`). Competition slug:
+`physical-engineerings-last-exam`.
+
+**Our entry status (28 Nov 2026).** The Kaggle CLI reports
+`userHasEntered False` for the captain's account. So the captain has **not
+joined or accepted the rules yet**. Each person needs their own Kaggle
+account and accepts for themselves ([Rules][k-rules]). This GitHub repo is
+private.
+
+Main sources, used by short name below:
+
+| Short name | What | URL |
+|---|---|---|
+| Overview / Evaluation / Timeline / Submission Requirements | Kaggle overview tabs | [kaggle.com/competitions/physical-engineerings-last-exam][k-overview] (read with `python -m kaggle competitions pages`) |
+| Rules | Kaggle rules | [k-rules] |
+| Data | Kaggle data tab | [k-data] |
+| Guide / Agents | Organizer guide and coding-agent instructions | [ple-bench.com/competition/guide][guide], [/competition/agents][agents] |
+| Leaderboard | Organizer-run reference results | [ple-bench.com/leaderboard][lb] (hidden set), [?set=dev][lb-dev] |
+| `ple` repo | Official kit, evaluator, docs and samples (Apache-2.0) | [github.com/google-research/ple][ple] |
+| Template | Starter entry | [physical-engineerings-last-exam/submission-template][template] |
+| HF dataset | Dev task files | [huggingface.co/datasets/google/physical-engineerings-last-exam][hf] |
+| Forum | Kaggle discussion | `kaggle.com/competitions/physical-engineerings-last-exam/discussion/<id>` |
+
+---
+
+## 1. Timeline and entry rules
+
+- **Dates** ([Timeline][k-timeline]): start 9 Nov 2026. Final submission
+  5 Jan 2027. Stage 1 judging done 19 Jan 2027 (top 100 advance). Stage 2
+  done and winners announced 26 Jan 2027. All at 23:59 UTC.
+- **Teams**: at most 5 people. One submission per team. Team mergers are
+  allowed ([Rules][k-rules]).
+- **Prizes**: 1st $250,000, 2nd $100,000, 3rd $50,000 ([Rules][k-rules]).
+- **No private code sharing** outside the team. Public sharing on the forum
+  is fine ([Rules][k-rules]).
+- **Outside data and models** are allowed if they meet the "Reasonableness
+  Standard" on cost and access ([Rules][k-rules]).
+- **Data use**: "Competition Use Only" ([Rules][k-rules]). See §8 for the
+  dataset's own access pledge.
+- **Licence**: a winning entry is licensed Apache 2.0 or MIT for code and
+  CC BY 4.0 for the writeup and docs ([Rules][k-rules] §5 "Winners'
+  License"). The committed repo must
+  carry an Apache-2.0 or MIT `LICENSE`
+  ([Submission Requirements][k-overview]). We have no `LICENSE` yet; see
+  [`plan.md`](plan.md#7-questions-for-the-captain).
+
+## 2. What we must submit
+
+One **Kaggle Writeup** and one **GitHub commit**
+([Submission Requirements and Evaluation][k-overview]):
+
+- Writeup: at most **2,000 words**. It must cover all 5 rubric criteria
+  (§3). It needs a Media Gallery cover image and **3 figures**: an
+  architecture diagram, a score-vs-cost plot, and a failure breakdown on
+  the 29 dev tasks. It can be un-submitted, edited and re-submitted until
+  the deadline. Drafts are not judged.
+- Put the repo URL under `Project Links`. Put the 40-character commit SHA
+  (`git rev-parse HEAD`) at the top of the writeup.
+- That commit must hold, at the repo root: `submission.yaml`, the
+  `LICENSE`, and the unpacked `artifacts/` made by
+  `uv run python eval/run.py ../pe-last-exam-agent`. It must pass
+  `uv run python -m kit check ../pe-last-exam-agent` and
+  `uv run python -m kit artifacts ../pe-last-exam-agent`. Run these from
+  the upstream `ple` checkout in WSL, with this entry repo next to it
+  ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
+  The server can use any language; `serve` names its command
+  ([`kit/README.md`][ple-kit]). Our planned entry files are in
+  [plan Step 2](plan.md#phase-1---first-three-dispatchable-steps).
+- `artifacts/`: an unpacked folder, at most 512 MiB and 10,000 files. No
+  Git LFS and no symlinks ([Evaluation][k-overview]). Repo history must
+  stay under 1 GiB ([Guide][guide]).
+- A **private** repo must install the
+  [ple-submission GitHub App](https://github.com/apps/ple-submission/installations/new)
+  and be made public when the competition closes ([Submission
+  Requirements][k-overview]).
+- If dev scores came from a non-frontier local judge, the writeup must
+  name the actual `JUDGE_MODEL` ([Submission Requirements][k-overview]).
+  For local judge selection and defaults, see §9.
+- Entries go only through Kaggle Writeups. Direct submission on
+  ple-bench.com is closed ([Evaluation][k-overview]).
+
+## 3. Stage 1: the writeup rubric (100 points)
+
+From the [Evaluation][k-overview] tab:
+
+| Criterion | Points | Judges look for |
+|---|---:|---|
+| 1. Insight and failure analysis | 25 | Real dev-set failures, controlled ablations ("we added X, score went A to B"), ideas that failed |
+| 2. Engineering reasoning | 25 | One dev task walked through against a licensed engineer's workflow |
+| 3. Cross-model generalizability | 15 | At least 2 models on the 29 dev tasks (local or personal models count); which changes help every model |
+| 4. Efficiency and scaling | 20 | Dev score against compute budget; where it plateaus |
+| 5. Clarity and visuals | 15 | Written for an ML reader with no engineering background; headline near the top; the 3 figures; under 2,000 words |
+
+- The **top 100** writeups go to Stage 2. Entries must first pass the
+  automatic `kit check ../pe-last-exam-agent` and
+  `kit artifacts ../pe-last-exam-agent` checks. They may also be
+  pre-screened on a few hidden tasks ([Evaluation][k-overview];
+  [`kit/README.md`][ple-kit]).
+- Any 2 models meet criterion 3. You do not need two paid cloud endpoints
+  (Addison Howard, Kaggle staff, forum [757726][f757726], 11 Nov 2026).
+
+## 4. Stage 2: hidden-set run, cost and the prize rule
+
+From the [Evaluation][k-overview] tab unless noted:
+
+- **56 hidden tasks**: 6 Structural, 9 Civil, 18 Electrical, 23 Mechanical.
+- **Build**: the evaluator clones our commit and runs `install` once in a
+  `debian:bookworm` container. Limit: 30 minutes; `/opt/harness` at most
+  2 GiB compressed.
+- **Smoke test**: `serve` must bind `0.0.0.0:$PORT` within 120 s, write a
+  test file and send `done`.
+- **Reproducibility**: it grades our committed dev `artifacts/` and re-runs
+  a random dev sample live. Entries that fail this, or hard-code outputs,
+  are disqualified.
+- **Per task**: an isolated container with 2 CPUs, 4 GB RAM, read-only
+  `/opt/harness`, a writable 1 GB `/tmp` and `$HOME`, and **6 hours**,
+  over a WebSocket. A task with no `done` or `error` frame scores 0.
+- **Grading**: verification scripts for numbers, CAD/IFC geometry and
+  constraints. An LLM judge (Claude Opus 5.5) for open-ended work. Each
+  task scores 0.0-1.0.
+- **Runs**: 3 independent runs of all 56 tasks (168 task runs).
+- **Cost**: average cost per task, from token use at Model Garden prices.
+  The forum price table in §5 is the one used.
+- **Prize rule**: entries are placed on the performance-cost **Pareto
+  frontier** of mean score against average cost. Prizes go to the **top 3
+  by mean score among entries on that frontier**. An entry needs a mean of
+  **at least 0.138**. Ties break on the Stage 1 score, then the earlier
+  submission.
+- **Faults**: evaluator faults and sponsored-endpoint rate limits or
+  outages are retried with no penalty. `HTTP 400` responses, crashes and
+  timeouts count against us.
+- **Network**: in Stage 2 the proxy blocks custom API keys, outside model
+  servers and web search. Google pays for the model.
+
+What this means for us (our reading, not an official statement): the top
+scorer is always on the frontier, because nothing beats it on score. Cost
+matters for 2nd and 3rd place. A cheaper entry with an equal or higher
+score pushes a dearer one off the frontier.
+
+Still unanswered on the forum (28 Nov): whether the organizers' reference
+harnesses count as frontier points ([762002][f762002], [759266][f759266]),
+and how cache writes and retries are costed ([759266][f759266]).
+
+## 5. Sponsored models and fixed Stage 2 prices
+
+The submission's `model_api` must name one of **11** `google-cloud/<id>`
+models ([Evaluation][k-overview]; [`docs/models.md`][ple-models]). Gemini 4
+Carbon, Neon and Hydrogen were added after launch. Some text still says "8
+models" (the Evaluation tab's "Minimum Requirements" line). The model table
+itself lists 11.
+
+Prices per million tokens, **fixed for the whole competition** (Addison
+Howard, forum [761530][f761530], 24 Nov 2026):
+
+| `model_api` | Input | Output | Cached input |
+|---|---:|---:|---:|
+| `google-cloud/gemini-4-carbon` | $4.00 | $20.00 | $0.20 |
+| `google-cloud/gemini-4-neon` | $3.00 | $15.00 | $0.15 |
+| `google-cloud/gemini-4-hydrogen` | $1.50 | $7.50 | $0.075 |
+| `google-cloud/gemini-4-argon` | $4.00 | $20.00 | $0.20 |
+| `google-cloud/gemini-3.8-flash` | $1.50 | $7.50 | $0.15 |
+| `google-cloud/gemini-3.1-pro-preview` | $2.00 ($4.00 over 200K) | $12.00 ($18.00) | $0.20 ($0.40) |
+| `google-cloud/gemma-4-26b` | $0.15 | $0.60 | $0.015 |
+| `google-cloud/claude-opus-5-5` | $4.00 | $20.00 | $0.20 |
+| `google-cloud/gpt-oss-120b` | $0.09 | $0.36 | n/a |
+| `google-cloud/glm-5.2` | $1.40 | $4.40 | $0.14 |
+| `google-cloud/llama-4-maverick` | $0.35 | $1.15 | n/a |
+
+How the model reaches our code: the evaluator proxy sets `MODEL_BASE_URL`
+and `OPENAI_BASE_URL` (OpenAI Chat Completions), plus `ANTHROPIC_BASE_URL`
+for Claude and `GOOGLE_GEMINI_BASE_URL` for Gemini. The key works only for
+the declared model ([`docs/models.md`][ple-models]).
+
+## 6. The harness interface
+
+From the [Guide][guide], the [Agents][agents] page and the
+[`ple` README][ple]:
+
+- **`submission.yaml`** fields: `name` (2-39 characters), `model_api`,
+  `install`, `serve`, `env`. Local-only `openai-compatible/` entries can
+  also set `model_base_url` (§9; [`docs/models.md`][ple-models]).
+  Unknown keys are rejected. At most 16 KiB. No secrets. `env` cannot
+  override `PORT`, `HOME`, the proxy variables or the model variables
+  ([`kit/README.md`][ple-kit]).
+- **Serve container**: runs as uid 1000, at most 512 processes, listens on
+  `0.0.0.0:$PORT`. Outbound traffic goes only through the egress proxy to
+  the model's host ([`kit/README.md`][ple-kit]). The proxy closes a
+  connection that is silent for 30 minutes ([`docs/models.md`][ple-models]).
+- **Protocol** (WebSocket, JSON frames): the evaluator sends a `task` frame
+  with the instruction, the workdir `/app`, limits (`agent_timeout_sec`
+  21600, `exec_timeout_sec` 600, `max_output_bytes` 100000,
+  `max_write_bytes` 10000000) and any MCP servers. The harness sends
+  requests `exec`, `read_file`, `write_file` and `http` (MCP only), up to 8
+  at once. Frames are up to 16 MiB; file content is base64. One-way
+  messages: `log`, `usage`, `done{final_message}`, `error`. On `cancel` the
+  harness must still send `done`. More than 20 malformed frames end the
+  session ([Agents][agents]).
+- **Fair play** ([`docs/rules.md`][ple-rules]): no hard-coded answers, no
+  reading graders or our own artifacts during a run, no bypassing the
+  egress proxy, no provider-hosted tools (they return `400`). Never log or
+  keep hidden-task content.
+- **Samples** in [`sample_submissions/`][ple-samples]: `minimal`,
+  `custom-openai` (OpenAI Chat Completions on any model, with context
+  compaction and deadline handling), `plan-verify`, `hermes-opus`,
+  `pi-opus`, `agy-gemini` (wraps a closed-source CLI), `local-model`,
+  `node-protocol`, and `taskbridge.py`. The [Template][template] is the Pi
+  agent on Claude Opus 5.5, with dev artifacts ready to check.
+
+## 7. Tasks and scoring
+
+- 85 tasks in total: **29 public dev** and **56 hidden**. Dev split:
+  Structural 4, Civil 9, Electrical 9, Mechanical 7 ([Data][k-data];
+  [`eval/README.md`][ple-eval]).
+- Each task runs in a container with the project's drawings, spreadsheets,
+  specs and local services, and no internet ([Leaderboard][lb-dev]).
+- Grading types: `checks` (scripts), `rubric` (LLM judge) and
+  `checks-judge` (both) ([`docs/rules.md`][ple-rules]). Across all 85
+  tasks: 29 automatic, 42 judge, 14 both ([Data][k-data]).
+- Constraint tasks score `s = 0.4p + 0.6·G·O′`. Here `p` is the share of
+  checks passed, `G` is a hard-constraint gate (breaking any hard
+  constraint caps the item at 0.4), and `O′` is the objective compared with
+  a naive baseline ([`docs/rules.md`][ple-rules]).
+- Example dev task kinds (our summary of the [Data][k-data] tab and the
+  [HF dataset][hf] file tree, not task text): routing building services
+  (MEP) into an IFC4 model; seismic and wind diaphragm shear; roof deck
+  design; foundation strategy and settlement memos; low-voltage cable
+  sizing; a medium-voltage conveyance study; electrical device takeoffs;
+  Division 26 specifications; cooling-tower life-cycle cost; solar
+  interconnection memos; fire-simulation validation.
+
+## 8. The dev data and its licence
+
+- Hugging Face dataset `google/physical-engineerings-last-exam`:
+  955,890,108 bytes (about 956 MB), 33,416 files
+  ([HF API](https://huggingface.co/api/datasets/google/physical-engineerings-last-exam)).
+- It is tagged `cc-by-4.0` but is **gated**. The access form asks you to
+  agree not to train or fine-tune on it, not to expose it to a model or
+  agent while that model is being evaluated on PLE, and not to
+  redistribute it ([HF dataset][hf]). Kaggle's [Data][k-data] tab points
+  to it. `kaggle competitions files` lists only a 55-byte `NOTE.md`.
+- Access needs a Hugging Face account, an access request and an
+  `HF_TOKEN` ([`eval/README.md`][ple-eval]). We do not know whether the
+  captain has asked for access.
+- The organizers encourage testing open-source models on PLE (Rujun Han,
+  forum [757453][f757453], 10 Nov). A thread asking what the "not expose"
+  pledge covers ([762225][f762225], 27 Nov) has no answer yet.
+- Our rule: **never commit dev task files or task text** (see
+  [`AGENTS.md`](../AGENTS.md#non-negotiables)). The one exception is the
+  `artifacts/` folder that `eval/run.py` makes, because the competition
+  requires it.
+
+## 9. Development environment
+
+From [`eval/README.md`][ple-eval] and [`docs/local-models.md`][ple-local]:
+
+- Needs **Docker**, `uv` and Harbor 0.20.0
+  (`uv tool install harbor==0.20.0 --with websockets`), and about 10 GB of
+  disk for base images.
+- The 12 rubric "world" images are about 17 GB each. Each gets at least
+  an hour before its local build times out. That is a timeout allowance,
+  not a measured minimum build time ([`eval/README.md`][ple-eval]).
+- Each parallel slot needs **6 CPUs and 16.25 GB RAM** for the full dev set
+  (task container 2-4 CPUs and 4-12 GB; serve and egress containers 2 CPUs
+  and 4.25 GB).
+- On Windows, everything must run inside **WSL 2**, on the Linux file
+  system, with `git config core.autocrlf input`. Docker Desktop needs at
+  least 6 CPUs and 16.25 GB.
+- Worst case, one serial run of all 29 tasks at 6 hours each is 174 hours.
+- **This PC**: Docker is not installed, and nothing has been installed for
+  this project. The PC has only a `C:` drive, and the captain does not
+  normally install software on `C:`. So the install location is pending a
+  captain decision.
+
+### Using a model of our own (local runs only)
+
+From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
+
+- `model_api` can be `openai/<m>`, `anthropic/<m>` or `gemini/<m>` (keys
+  from our environment or `--env-file`). Or `openai-compatible/<m>` with an
+  `https://` `model_base_url` on a public DNS name. Or
+  `--model-base-url http://host:port/v1` for a server on our own machine.
+- The endpoint must speak OpenAI Chat Completions with tool calls, both
+  streamed and not streamed.
+- The serve container can reach **only that one model host**.
+- `kit check ../pe-last-exam-agent` never marks such an entry ready to
+  submit. We switch `model_api` to a `google-cloud/<id>` before the final
+  commit.
+- Judge selection: `JUDGE_BASE_URL` + `JUDGE_API_KEY`, else
+  `MODEL_PROXY_URL` + `MODEL_PROXY_KEY`, else a local-only entry's own
+  model endpoint and key. Unless set explicitly, `JUDGE_MODEL` defaults
+  to `claude-opus-5-5` for the first two routes, but to the entry's model
+  for the last route. A local Hydrogen entry without a judge endpoint or
+  proxy is judged by Hydrogen, not Opus. Record the actual judge and
+  disclose it in the writeup ([`eval/README.md`][ple-eval]).
+- `kit/model_proxy/start.sh` is a LiteLLM proxy on Vertex AI. It bills
+  **our own** Google Cloud project.
+
+### Organizer rulings on dev models
+
+- No Google Cloud billing account is needed. Artifacts may be made with
+  "any self-hosted open-weight model ... or any personal LLM
+  subscription/API key". A local judge is fine if the writeup names it;
+  organizers re-score with the official judge (Addison Howard,
+  [757726][f757726], 11 Nov; now on the [Evaluation][k-overview] tab).
+- Making artifacts on a cheaper model and then switching `model_api` is
+  accepted. Document both models in the writeup, and make sure the harness
+  speaks the target model's API format (Addison Howard, [761330][f761330],
+  24 Nov).
+- A personal subscription may serve the listed model. Entrants are asked
+  to turn off provider training and data-sharing toggles (Arijit Ray,
+  [757453][f757453], 19 Nov).
+- In the same thread Arijit Ray also wrote that artifact generation "can
+  only be run using the listed models" ([757453][f757453]). The later staff
+  ruling ([761330][f761330]) and the Evaluation tab allow other models, so
+  we follow those.
+- No free credits are given (Rujun Han, [757726][f757726], 10 Nov).
+
+## 10. State of the art
+
+The organizers ran 7 public harnesses (claude-code, agy, pi, opencode,
+hermes, codex, openhands) on every sponsored model. Each pair ran 3 times,
+at the model's highest reasoning effort. Cost is at list price, including
+cached reads ([Leaderboard][lb-dev]). Selected rows (score, cost per task):
+
+| Model | Best dev (29 tasks) | Best hidden (56 tasks) | A cheaper strong pair (hidden) |
+|---|---|---|---|
+| Gemini 4 Neon | 0.599 hermes, $13.01 | 0.525 hermes, $18.13 | 0.519 claude-code, $10.71 |
+| Claude Opus 5.5 | 0.551 claude-code, $17.30 | 0.486 openhands, $14.87 | 0.472 pi, $13.35 |
+| Gemini 4 Carbon | 0.553 claude-code, $17.71 | 0.468 agy, $7.16 | |
+| Gemini 4 Hydrogen | 0.502 pi, $3.82 | 0.437 hermes, $7.74 | 0.430 claude-code, $4.79 |
+| Gemini 4 Argon | 0.473 claude-code, $7.62 | 0.411 claude-code, $8.51 | |
+| Gemini 3.8 Flash | 0.303 claude-code, $2.43 | 0.282 openhands, $3.21 | 0.272 claude-code, $2.61 |
+| Gemini 3.1 Pro | 0.135 claude-code, $4.61 | 0.148 hermes, $2.09 | |
+| GLM 5.2 | 0.260 codex, $14.14 | 0.250 pi, $13.66 | |
+| Gemma 4 26B | 0.053 openhands, $0.84 | 0.045 openhands, $0.61 | |
+| gpt-oss 120B / Llama 4 Maverick | 0.045 / 0.007 | 0.046 / 0.007 | |
+
+Read from the [Leaderboard][lb] and the [dev view][lb-dev] on 28 Nov 2026
+(overall columns).
+
+Takeaways stated on the [dev view][lb-dev]:
+
+- **The model matters most.** Averaged over all harnesses, model scores
+  range from 0.003 to 0.566. Changing harness on one model moves its score
+  by up to 0.272.
+- **Cost varies more than score** for one model. Gemini 4 Neon costs
+  $16.83 per task with codex and $7.18 with opencode.
+- Different pairs lead in different disciplines.
+
+Our reading: the top three dev pairs (0.599, 0.593, 0.591) are within
+0.01 of each other, so small leaderboard gaps should not be read as real
+differences (see the noise lesson in §12).
+
+Other public work:
+
+- A forum post reports DeepSeek V4.1 Flash runs on all 29 dev tasks
+  ([758084][f758084]). These are self-reported, not official.
+- One public harness repo:
+  [givemehat/ple-harness](https://github.com/givemehat/ple-harness) (not
+  reviewed; licence not checked).
+
+## 11. Can our GitHub Copilot subscription be the dev model?
+
+The captain decided that practice and development model calls should use
+the GitHub Copilot subscription on his personal account (Vikas18597), not
+paid API keys. Here is what the evidence says.
+
+### Short answer
+
+**Not as a drop-in model endpoint.** No documented, terms-safe route turns
+Copilot into the OpenAI-compatible endpoint that
+`kit check ../pe-last-exam-agent` and
+`eval/run.py` need. Copilot is also **not free** for this kind of work: it
+is billed per token in AI credits, at about list price. Copilot can still
+(a) be our coding agent that builds the harness, as now, and (b) maybe
+drive a harness of its own through the documented Copilot SDK. Route (b)
+is unproven and needs a one-day test ("spike"). Details follow.
+
+### 11.1 What the evaluator accepts
+
+For local model settings and endpoint requirements, see §9. Stage 2
+requires a sponsored `google-cloud/<id>` model (§5).
+
+### 11.2 What Copilot gives programmatically
+
+- **Copilot CLI** has a non-interactive mode: `-p, --prompt <text>`
+  ("Execute a prompt in non-interactive mode (exits after completion)"),
+  plus `--allow-all-tools`, `--model`, and `--usage-output-file` to write
+  usage as JSON (Copilot CLI 1.0.117 built-in help, `copilot help`). It is
+  an **agent**, not a model endpoint.
+- **Copilot SDK** (generally available; being renamed "Microsoft Copilot
+  SDK"): Python, TypeScript, Go, .NET, Rust and Java libraries that embed
+  "the same engine behind Copilot CLI", with custom tools, hooks and MCP.
+  It needs a Copilot subscription unless used with BYOK ("bring your own
+  key"). It signs in with a GitHub token (`COPILOT_GITHUB_TOKEN`,
+  `GH_TOKEN` or `GITHUB_TOKEN`) or OAuth. "Billing ... is based on the
+  same model as the Copilot CLI" ([copilot-sdk README][sdk]).
+- **BYOK** in the CLI and SDK goes the other way: Copilot calls *your*
+  provider (`openai`, `azure`, `anthropic` or `google`) through
+  `COPILOT_PROVIDER_BASE_URL` and related settings (Copilot CLI help topic
+  `providers-env`). It does not expose Copilot to other tools.
+- **No documented OpenAI-compatible Copilot endpoint.** GitHub's one
+  OpenAI-compatible inference API, **GitHub Models, was fully retired on
+  30 Jul 2026**, inference API included ([docs.github.com/github-models][gh-models]).
+  Third-party proxies that re-expose Copilot's internal endpoint as an
+  OpenAI API are not documented by GitHub. We treat them as out of bounds
+  (§11.4).
+
+### 11.3 Models, prices and allowances
+
+Copilot usage is measured in **GitHub AI Credits; 1 credit = $0.01**. Each
+call costs its input, output and cached tokens at the model's per-token
+price ([Usage-based billing for individuals][gh-billing];
+[Models and pricing][gh-pricing]).
+
+| Plan | Price per month | Included AI credits per month |
+|---|---:|---:|
+| Copilot Free | $0 | a small allowance; automatic model choice only |
+| Copilot Pro | $10 | 1,500 (1,000 base + 500 flex) |
+| Copilot Pro+ | $39 | 7,000 (3,900 base + 3,100 flex) |
+| Copilot Max | $100 | 20,000 (10,000 base + 10,000 flex) |
+
+- Credits reset at 00:00 UTC on the 1st of each month and do not carry
+  over. Past the allowance, work stops unless an "additional usage" budget
+  is set. A $0 budget with "Stop usage when budget limit is reached"
+  prevents any charge ([billing][gh-billing]; [pricing][gh-pricing]).
+- Rate limits exist, but GitHub does not publish numbers. It advises
+  waiting and retrying, and cutting down "frequent or automated requests"
+  ([Usage limits][gh-limits]).
+- Sponsored models that Copilot offers, price per million tokens (input /
+  cached / output) ([Models and pricing][gh-pricing]): Claude Opus 5.5
+  $4.00 / $0.20 / $20.00 (plus $5.00 cache write); Gemini 4 Neon $3.00 /
+  $0.15 / $15.00; Gemini 4 Hydrogen $1.50 / $0.075 / $7.50; Gemini 4 Argon
+  and Carbon $2.00 / $0.10 / $10.00 (promotional); Gemini 3.8 Flash $0.75
+  / $0.075 / $3.75 (promotional). Gemini 3.1 Pro, Gemma 4 26B, gpt-oss
+  120B, GLM 5.2 and Llama 4 Maverick are **not** on Copilot's list.
+
+### 11.4 What GitHub's terms say about automated, agentic use
+
+- Copilot on individual plans is governed by **Section J of the GitHub
+  Terms of Service** ([Additional Products terms][gh-addl]).
+- Non-interactive `-p` mode, `--allow-all-tools` and the SDK are GitHub's
+  own documented agent features (CLI help; [SDK README][sdk]). The
+  [billing page][gh-billing] lists the CLI and agentic features as billed
+  uses. Running agents with them is the intended use.
+- Limits: the Acceptable Use Policies forbid "excessive automated bulk
+  activity" and "undue burden on our servers through automated means"
+  (§4). They also say "You will not reproduce, duplicate, copy, sell,
+  resell or exploit any portion of the Service, use of the Service, or
+  access to the Service without our express written permission" (§6)
+  ([AUP][gh-aup]). Re-exposing Copilot as an API for another program is
+  the risky case. Driving the SDK inside our own program is not.
+- **Training opt-out is required.** For individual licences, GitHub may
+  use Copilot inputs and outputs to train models unless the user opts out
+  in account settings ([ToS §J][gh-tos]). The organizers ask entrants to
+  turn such toggles off ([757453][f757453]). The dataset pledge forbids
+  training on task data (§8). So the captain must opt out before any dev
+  task data goes through Copilot.
+
+### 11.5 Ways Copilot could fit, ranked
+
+| # | Route | Works? | Terms | Notes |
+|---|---|---|---|---|
+| A | Copilot as our **coding agent** (write, debug and review harness code; read run logs) | Yes, today | Fine | Most of it needs no task data |
+| B | A **Copilot-runtime harness**: `serve.py` drives the Copilot SDK; PLE `exec`, `read_file` and `write_file` become SDK custom tools; dev runs sign in with the captain's token from `--env-file` | **Unproven** | Fine if run inside our own program | Likely blocker: the evaluator's egress proxy allows one host, and Copilot needs GitHub's service hosts. Bypassing the proxy is forbidden ([`docs/rules.md`][ple-rules]). Stage 2 would switch the SDK to BYOK on the gateway's `MODEL_BASE_URL`; unverified |
+| C | A bridge on our PC that answers Chat Completions by calling the SDK | Fragile | Grey (AUP §6, "access to the Service") | The SDK is an agent loop, not a raw model. Tool calls and costs would not map cleanly. Not recommended |
+| D | An unofficial proxy on Copilot's internal endpoint | Undocumented | Risky for the captain's account (AUP §6) | Rejected |
+
+### 11.6 Cost and feasibility of practice under Copilot
+
+Per-task dev costs at list price come from the [Leaderboard][lb-dev].
+Copilot's prices for Neon, Hydrogen and Opus 5.5 equal the list prices;
+Flash, Argon and Carbon are half (§11.3). A Copilot-runtime harness would
+add its own prompt and tool overhead, so treat these as rough.
+
+| Model and reference harness | Dev cost per task | Tasks per Pro+ month (7,000 credits = $70) | One 29-task run |
+|---|---:|---:|---:|
+| Gemini 3.8 Flash, claude-code | $2.43 (about $1.22 at Copilot's promo price) | about 57 | about $35 |
+| Gemini 4 Hydrogen, pi | $3.82 | about 18 | about $111 |
+| Gemini 4 Neon, hermes | $13.01 | about 5 | about $377 |
+| Claude Opus 5.5, claude-code | $17.30 | about 4 | about $502 |
+
+- Pro ($15 of credits) covers about 4 Hydrogen tasks or about 12
+  promo-Flash tasks a month. Max ($200) covers about 52 Hydrogen tasks.
+- Before the deadline we get the rest of November's credits plus the
+  December and January resets.
+- The rubric judge also costs tokens and cannot come from Copilot (it
+  needs an endpoint). Start with the script-graded `checks` tasks, or use
+  a disclosed local judge (§9).
+- We do not know the captain's Copilot plan (open question).
+
+**Verdict:** Copilot alone cannot produce the scored dev runs, the 2-model
+comparison or the committed `artifacts/` at a useful scale. If route B
+works, it *can* pay for small single-model experiments on Flash or
+Hydrogen. So the plan tests route B early and asks the captain to pick a
+fallback.
+
+### 11.7 Alternatives and their costs
+
+| Option | Cost to us | Notes |
+|---|---|---|
+| Gemini API, paid key (`gemini/<m>`) | List price: Flash about $2.4-3.2 a task, Hydrogen about $3.8-7.7 | Simplest supported route. Needs captain approval |
+| Google Cloud free trial ($300 for 90 days) | Not usable for our model calls | For trial signups or paid upgrades on or after 16 Nov 2026, the credit excludes Vertex AI/Gemini services. Managed partner models and Gemini API costs are also excluded. It cannot fund our Vertex AI-backed `kit/model_proxy`; paid billing needs captain approval ([GCP free trial][gcp-free], "During the Free Trial"; [proxy backend][ple-models]) |
+| Gemini API free tier | $0 | Google uses unpaid-tier prompts and outputs to improve products, with human review ([Gemini API terms][gemini-terms]). That clashes with the organizers' toggle request and the dataset pledge. **Not for task data** |
+| Open-weight model on the 8 GB RTX 5060 laptop GPU | $0 | Plumbing tests only. Gemma 4 26B is one sponsored option; it scores about 0.05 on dev ([models][ple-models]; [Leaderboard][lb-dev]). Whether it fits in 8 GB is untested |
+| Copilot plan upgrade (Pro+ $39, Max $100 a month) | Plan price | Only useful if route B works |
+| Paid Anthropic or OpenAI keys | List price | Needs captain approval; provider settings are in §9 |
+
+## 12. Lessons from our Gemma competition that transfer
+
+From our earlier agent-harness entry,
+[Vikas18597/gemma-dev-agent](https://github.com/Vikas18597/gemma-dev-agent):
+
+- **Run-to-run noise is large.** Our own runs spread by ±11 solved bugs
+  out of 280. So we compared the means of at least two runs, and only
+  switched when a gain beat that spread (`docs/final-week-plan.md` §6
+  "Decision rules"; `docs/plan.md`). PLE scores each pair over 3 runs for
+  the same reason (§10).
+- **Agents edit late.** Agents often found the right file early but made
+  their first edit around tool call 12-13, and some never edited. Our
+  prompts set a tool-call budget and a "first edit by call 12" rule
+  (`docs/competition-notes.md`, budget and late-edit notes).
+- **Sub-agents can overflow their context.** A sub-agent that never
+  compacted overflowed in 32 of 36 uses, and we removed it
+  (`docs/competition-notes.md`, "A sub-agent never compacts";
+  `docs/plan.md` Decision 5).
+- **Never commit competition files.** Keep them in a gitignored folder
+  (`AGENTS.md`, Non-negotiables).
+
+## 13. Starting facts checked
+
+The task brief listed facts from an earlier, unverified skim. Results:
+
+| Skim claim | Verdict | Source |
+|---|---|---|
+| Writeup plus GitHub-commit competition; deadline 5 Jan 2027; teams up to 5 | Correct | [Timeline][k-timeline], [Rules][k-rules] |
+| Stage 1 writeup at most 2,000 words; top 100 advance | Correct | [Evaluation][k-overview] |
+| Stage 2: 3 runs over 56 hidden tasks; prizes to top 3 on the performance-cost Pareto frontier; minimum 0.138 | Correct. Precisely: prizes go to the top 3 **by mean score** among frontier entries | [Evaluation][k-overview] |
+| Finals use one of 11 sponsored models (Gemini, Claude, Gemma), paid by Google | Mostly correct: 11 models, but the families also include gpt-oss, GLM and Llama. Some text still says 8 | §5 |
+| No internet at runtime; 2 CPUs, 4 GB RAM, 6 hours per task | Correct (plus read-only `/opt/harness` and 1 GB writable `/tmp` and `$HOME`) | [Evaluation][k-overview] |
+| Dev set 29 tasks; 956 MB dataset on Hugging Face | Correct (955,890,108 bytes; gated) | §8 |
+| Dev leader about 0.599 at about $13 per task | Correct: Gemini 4 Neon with hermes, 0.599 at $13.01 on dev. On the hidden set the same pair scores 0.525 at $18.13 | [Leaderboard][lb-dev] |
+| Development needs Docker and 6 CPUs / 16 GB RAM per slot | Correct (16.25 GB; plus WSL 2 on Windows) | §9 |
+| Open forum question on practice with a self-hosted or cheaper model | Now answered: allowed, if the writeup says so | [757726][f757726], [761330][f761330] |
+
+[k-overview]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview
+[k-timeline]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview/timeline
+[k-rules]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/rules
+[k-data]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/data
+[guide]: https://ple-bench.com/competition/guide
+[agents]: https://ple-bench.com/competition/agents
+[lb]: https://ple-bench.com/leaderboard
+[lb-dev]: https://ple-bench.com/leaderboard?set=dev
+[ple]: https://github.com/google-research/ple
+[ple-models]: https://github.com/google-research/ple/blob/main/docs/models.md
+[ple-local]: https://github.com/google-research/ple/blob/main/docs/local-models.md
+[ple-rules]: https://github.com/google-research/ple/blob/main/docs/rules.md
+[ple-eval]: https://github.com/google-research/ple/blob/main/eval/README.md
+[ple-kit]: https://github.com/google-research/ple/blob/main/kit/README.md
+[ple-samples]: https://github.com/google-research/ple/tree/main/sample_submissions
+[template]: https://github.com/physical-engineerings-last-exam/submission-template
+[hf]: https://huggingface.co/datasets/google/physical-engineerings-last-exam
+[f757453]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/757453
+[f757726]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/757726
+[f758084]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/758084
+[f759266]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/759266
+[f761330]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/761330
+[f761530]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/761530
+[f762002]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/762002
+[f762225]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/762225
+[sdk]: https://github.com/github/copilot-sdk
+[gh-models]: https://docs.github.com/en/github-models
+[gh-billing]: https://docs.github.com/en/copilot/concepts/billing-and-usage/individuals/billing
+[gh-limits]: https://docs.github.com/en/copilot/concepts/billing-and-usage/individuals/usage-limits
+[gh-pricing]: https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
+[gh-addl]: https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#github-copilot
+[gh-tos]: https://docs.github.com/en/site-policy/github-terms/github-terms-of-service
+[gh-aup]: https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies
+[gcp-free]: https://cloud.google.com/free/docs/free-cloud-features
+[gemini-terms]: https://ai.google.dev/gemini-api/terms
