@@ -56,8 +56,9 @@ with `--env-file` from a gitignored file.
 
 - Dev runs need Docker, WSL 2 (Linux file system, `core.autocrlf input`) and
   6 CPUs / 16.25 GB RAM per slot; rubric world images are about 17 GB each
-  (notes §9). The captain installs software only on `D:\`; put WSL and
-  Docker data there.
+  (notes §9). This PC has only a `C:` drive and the captain avoids
+  installing there; the install location is pending a captain decision.
+  Install nothing until he decides.
 - The serve container can reach **one** model host only, and the proxy
   drops connections silent for 30 minutes (notes §6, §9). Bypassing it is
   forbidden.

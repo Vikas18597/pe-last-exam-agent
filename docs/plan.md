@@ -41,9 +41,14 @@ entries for 2nd and 3rd place.
 
 ### Phase 1 - first three dispatchable steps
 
-**Step 1. Set up the dev environment on `D:\` (needs approval to install).**
-- Install WSL 2 with its disk image on `D:\`, then Docker Desktop with its
-  data folder on `D:\`. Give Docker at least 6 CPUs and 16.25 GB RAM.
+**Step 1. Set up the dev environment (needs approval to install; location
+pending captain decision).**
+- This PC has only a `C:` drive, and the captain avoids installing on
+  `C:`. The install location (an extra drive, an external disk, `C:` after
+  all, or another machine) is pending a captain decision (§7, Q3).
+- Install WSL 2 with its disk image at the chosen location, then Docker
+  Desktop with its data folder there. Give Docker at least 6 CPUs and
+  16.25 GB RAM.
   Check first that this PC has that much free.
 - Inside WSL, on the Linux file system: install `uv` and
   `uv tool install harbor==0.20.0 --with websockets`; set
@@ -150,7 +155,7 @@ Ways to cut this:
   (about 2.7 Hydrogen runs).
 
 Compute: one local slot (6 CPUs, 16.25 GB). Tasks can take up to 6 hours
-each, so a full serial run can take days. Disk on `D:\`: about 10 GB plus
+each, so a full serial run can take days. Disk at the chosen install location: about 10 GB plus
 about 17 GB for each rubric world image built.
 
 ## 5. How we measure progress
@@ -175,7 +180,7 @@ about 17 GB for each rubric world image built.
 | Copilot cannot act as the model (route B fails) | No free practice model | Captain picks a fallback (Q5); plan already assumes this is likely |
 | No approved spend | No scored dev runs, so no artifacts and no entry | Ask Q5 now; Phase 0 |
 | Docker and WSL 2 on this PC | 6 CPUs and 16.25 GB needed per slot; may be too tight | Check free resources in Step 1; run one slot |
-| Disk: 17 GB world images | `D:\` may fill | Build only images for tasks we run |
+| Disk: 17 GB world images; this PC has only `C:` | The install location may fill, or no good location exists | Captain picks the location (Q3); build only images for tasks we run |
 | Slow runs (up to 6 hours per task) | Few runs before the deadline | Use short subsets; run overnight |
 | Rule ambiguity (dataset pledge, model switching) | Possible disqualification | Follow the staff rulings in notes §9; disclose every model and judge in the writeup |
 | Only 38 days | Rushed writeup | Writeup schedule starts 12 Dec |
@@ -187,7 +192,8 @@ about 17 GB for each rubric world image built.
 2. **Data:** will you request Hugging Face access to the dataset and make
    an `HF_TOKEN`?
 3. **Install:** may we install WSL 2, Docker Desktop, `uv` and Harbor,
-   with all data on `D:\`?
+   and where? This PC has only a `C:` drive, so the install location is
+   pending your decision.
 4. **Copilot:** which Copilot plan are you on (Free, Pro, Pro+ or Max)?
    Will you turn off training and set the extra-usage budget to $0?
 5. **Dev model and spend:** Copilot is unlikely to work as the dev model

@@ -265,8 +265,10 @@ From [`eval/README.md`][ple-eval] and [`docs/local-models.md`][ple-local]:
   system, with `git config core.autocrlf input`. Docker Desktop needs at
   least 6 CPUs and 16.25 GB.
 - Worst case, one serial run of all 29 tasks at 6 hours each is 174 hours.
-- **This PC**: Docker is not installed. The captain installs software only
-  on `D:\`. Nothing has been installed for this project.
+- **This PC**: Docker is not installed, and nothing has been installed for
+  this project. The PC has only a `C:` drive, and the captain does not
+  normally install software on `C:`. So the install location is pending a
+  captain decision.
 
 ### Using a model of our own (local runs only)
 
