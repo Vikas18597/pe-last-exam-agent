@@ -45,22 +45,30 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
 | `docs/plan.md` | Phases, schedule, budget, risks, questions for the captain |
 
+Planned entry files live at the repo root: `submission.yaml`, `serve.py`
+and `harness.py`. Step 2 adapts the official `custom-openai` sample and
+keeps its Apache-2.0 notice ([sample](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai);
+[root layout](https://github.com/google-research/ple/blob/main/kit/README.md#what-you-submit)).
+
 ## How to run things
 
 Nothing runs yet. The official tools live in
 [google-research/ple](https://github.com/google-research/ple). Once the
 dev environment exists (plan Step 1: WSL 2, Docker, `uv`, Harbor), the
-main commands, run from a checkout of that repo, are:
+main commands run from a checkout of that repo, with this entry repo next
+to it. These are WSL paths ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
+[dev runs](https://github.com/google-research/ple/blob/main/eval/README.md#run-the-dev-set)):
 
 ```sh
-uv run python -m kit check        # is the entry valid?
-uv run python eval/run.py         # run dev tasks and write artifacts/
-uv run python -m kit artifacts    # are the artifacts valid?
+uv run python -m kit check ../pe-last-exam-agent        # is the entry valid?
+uv run python eval/run.py ../pe-last-exam-agent         # run dev tasks and write artifacts/
+uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts valid?
 ```
 
 ## Deliberately not here yet
 
-- Harness code (`submission.yaml`, `serve.py`, `harness.py`): plan Step 2.
+- Root entry files (`submission.yaml`, `serve.py`, `harness.py`): plan
+  Step 2, adapted from `custom-openai` with its Apache-2.0 notice kept.
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
 - `LICENSE`: MIT or Apache-2.0, the captain's choice. Required before

@@ -1,7 +1,5 @@
 # Secrets: pass keys with --env-file from one of these
-.env
 *.env
-local.env
 
 # Competition data: never commit (see AGENTS.md)
 data/

@@ -69,8 +69,11 @@ One **Kaggle Writeup** and one **GitHub commit**
   (`git rev-parse HEAD`) at the top of the writeup.
 - That commit must hold, at the repo root: `submission.yaml`, `serve.py`,
   `harness.py`, the `LICENSE`, and the unpacked `artifacts/` made by
-  `uv run python eval/run.py`. It must pass `uv run python -m kit check`
-  and `uv run python -m kit artifacts`.
+  `uv run python eval/run.py ../pe-last-exam-agent`. It must pass
+  `uv run python -m kit check ../pe-last-exam-agent` and
+  `uv run python -m kit artifacts ../pe-last-exam-agent`. Run these from
+  the upstream `ple` checkout in WSL, with this entry repo next to it
+  ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
 - `artifacts/`: an unpacked folder, at most 512 MiB and 10,000 files. No
   Git LFS and no symlinks ([Evaluation][k-overview]). Repo history must
   stay under 1 GiB ([Guide][guide]).
@@ -79,7 +82,9 @@ One **Kaggle Writeup** and one **GitHub commit**
   and be made public when the competition closes ([Submission
   Requirements][k-overview]).
 - If dev scores came from a non-frontier local judge, the writeup must
-  name the `JUDGE_MODEL` ([Submission Requirements][k-overview]).
+  name the actual `JUDGE_MODEL` ([Submission Requirements][k-overview]).
+  A local-only entry can default to its own model as judge, not Opus
+  (§9; [`eval/README.md`][ple-eval]).
 - Entries go only through Kaggle Writeups. Direct submission on
   ple-bench.com is closed ([Evaluation][k-overview]).
 
@@ -96,8 +101,10 @@ From the [Evaluation][k-overview] tab:
 | 5. Clarity and visuals | 15 | Written for an ML reader with no engineering background; headline near the top; the 3 figures; under 2,000 words |
 
 - The **top 100** writeups go to Stage 2. Entries must first pass the
-  automatic `kit check` and `kit artifacts` checks. They may also be
-  pre-screened on a few hidden tasks ([Evaluation][k-overview]).
+  automatic `kit check ../pe-last-exam-agent` and
+  `kit artifacts ../pe-last-exam-agent` checks. They may also be
+  pre-screened on a few hidden tasks ([Evaluation][k-overview];
+  [`kit/README.md`][ple-kit]).
 - Any 2 models meet criterion 3. You do not need two paid cloud endpoints
   (Addison Howard, Kaggle staff, forum [757726][f757726], 11 Nov 2026).
 
@@ -256,8 +263,9 @@ From [`eval/README.md`][ple-eval] and [`docs/local-models.md`][ple-local]:
 - Needs **Docker**, `uv` and Harbor 0.20.0
   (`uv tool install harbor==0.20.0 --with websockets`), and about 10 GB of
   disk for base images.
-- The 12 rubric "world" images are about 17 GB each. Each takes at least an
-  hour to build.
+- The 12 rubric "world" images are about 17 GB each. Each gets at least
+  an hour before its local build times out. That is a timeout allowance,
+  not a measured minimum build time ([`eval/README.md`][ple-eval]).
 - Each parallel slot needs **6 CPUs and 16.25 GB RAM** for the full dev set
   (task container 2-4 CPUs and 4-12 GB; serve and egress containers 2 CPUs
   and 4.25 GB).
@@ -281,11 +289,17 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
 - The endpoint must speak OpenAI Chat Completions with tool calls, both
   streamed and not streamed.
 - The serve container can reach **only that one model host**.
-- `kit check` never marks such an entry ready to submit. We switch
-  `model_api` to a `google-cloud/<id>` before the final commit.
+- `kit check ../pe-last-exam-agent` never marks such an entry ready to
+  submit. We switch `model_api` to a `google-cloud/<id>` before the final
+  commit.
 - Judge selection: `JUDGE_BASE_URL` + `JUDGE_API_KEY`, else
-  `MODEL_PROXY_URL`, else our own model endpoint. `JUDGE_MODEL` defaults
-  to `claude-opus-5-5`.
+  `MODEL_PROXY_URL` + `MODEL_PROXY_KEY`, else a local-only entry's own
+  model endpoint and key. Unless set explicitly, `JUDGE_MODEL` defaults
+  to `claude-opus-5-5` for the first two routes, but to the entry's model
+  for the last route. A local Hydrogen entry without a judge endpoint or
+  proxy is judged by Hydrogen, not Opus. Record the actual judge and
+  disclose it in the writeup ([`eval/README.md`][ple-eval];
+  [`eval/run.py` judge selection][ple-judge]).
 - `kit/model_proxy/start.sh` is a LiteLLM proxy on Vertex AI. It bills
   **our own** Google Cloud project.
 
@@ -362,7 +376,8 @@ paid API keys. Here is what the evidence says.
 ### Short answer
 
 **Not as a drop-in model endpoint.** No documented, terms-safe route turns
-Copilot into the OpenAI-compatible endpoint that `kit check` and
+Copilot into the OpenAI-compatible endpoint that
+`kit check ../pe-last-exam-agent` and
 `eval/run.py` need. Copilot is also **not free** for this kind of work: it
 is billed per token in AI credits, at about list price. Copilot can still
 (a) be our coding agent that builds the harness, as now, and (b) maybe
@@ -494,9 +509,9 @@ fallback.
 | Option | Cost to us | Notes |
 |---|---|---|
 | Gemini API, paid key (`gemini/<m>`) | List price: Flash about $2.4-3.2 a task, Hydrogen about $3.8-7.7 | Simplest supported route. Needs captain approval |
-| Google Cloud free trial ($300 for 90 days) behind `kit/model_proxy` | $0 until the credit runs out; card required | Only for accounts that never paid for Google Cloud ([GCP free trial][gcp-free]). Check that Vertex AI Gemini and partner models are covered first. About 2.7 Hydrogen runs of 29 tasks |
+| Google Cloud free trial ($300 for 90 days) | Not usable for our model calls | For trial signups or paid upgrades on or after 16 Nov 2026, the credit excludes Vertex AI/Gemini services. Managed partner models and Gemini API costs are also excluded. It cannot fund our Vertex AI-backed `kit/model_proxy`; paid billing needs captain approval ([GCP free trial][gcp-free], "During the Free Trial"; [proxy backend][ple-models]) |
 | Gemini API free tier | $0 | Google uses unpaid-tier prompts and outputs to improve products, with human review ([Gemini API terms][gemini-terms]). That clashes with the organizers' toggle request and the dataset pledge. **Not for task data** |
-| Open-weight model on the 8 GB RTX 5060 laptop GPU | $0 | Plumbing tests only. The best open-weight sponsored model, Gemma 4 26B, scores about 0.05 on dev ([Leaderboard][lb-dev]). Whether it fits in 8 GB is untested |
+| Open-weight model on the 8 GB RTX 5060 laptop GPU | $0 | Plumbing tests only. Gemma 4 26B is one sponsored option; it scores about 0.05 on dev ([models][ple-models]; [Leaderboard][lb-dev]). Whether it fits in 8 GB is untested |
 | Copilot plan upgrade (Pro+ $39, Max $100 a month) | Plan price | Only useful if route B works |
 | Paid Anthropic or OpenAI keys | List price | Opus 5.5 is the dearest model per task |
 
@@ -550,6 +565,7 @@ The task brief listed facts from an earlier, unverified skim. Results:
 [ple-local]: https://github.com/google-research/ple/blob/main/docs/local-models.md
 [ple-rules]: https://github.com/google-research/ple/blob/main/docs/rules.md
 [ple-eval]: https://github.com/google-research/ple/blob/main/eval/README.md
+[ple-judge]: https://github.com/google-research/ple/blob/main/eval/run.py#L386-L441
 [ple-kit]: https://github.com/google-research/ple/blob/main/kit/README.md
 [ple-samples]: https://github.com/google-research/ple/tree/main/sample_submissions
 [template]: https://github.com/physical-engineerings-last-exam/submission-template

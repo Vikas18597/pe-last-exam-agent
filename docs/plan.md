@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-11-28.** Deadline: **2027-01-05, 23:59 UTC** (38 days
+**Last updated: 2026-11-28 (review corrections).** Deadline: **2027-01-05, 23:59 UTC** (38 days
 from today). Facts and sources live in
 [`competition-notes.md`](competition-notes.md). This file says what we will
 do, in what order, and what it costs. The to-do list itself is GitHub
@@ -54,20 +54,26 @@ pending captain decision).**
   `uv tool install harbor==0.20.0 --with websockets`; set
   `git config core.autocrlf input`.
 - Clone `google-research/ple` next to this repo (not inside it).
-- Done when `uv run python -m kit check` runs on the `minimal` sample and
-  the Harbor smoke task passes. Record disk use (budget: about 10 GB base
-  images, plus about 17 GB per rubric world image).
+- Run the commands below from that upstream checkout, using WSL paths
+  ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
+  [dev runs](https://github.com/google-research/ple/blob/main/eval/README.md#run-the-dev-set)).
+- Done when `uv run python -m kit check sample_submissions/minimal`
+  runs and the Harbor smoke task passes. Record disk use (budget: about
+  10 GB base images, plus about 17 GB per rubric world image).
 
 **Step 2. Baseline harness on 2-3 dev tasks.**
-- Copy the `custom-openai` sample (OpenAI Chat Completions, with
-  compaction and deadline handling) into `harness/` as our starting
-  harness, with its Apache-2.0 notice kept.
+- Adapt the [`custom-openai` sample](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai)
+  into `submission.yaml`, `serve.py` and `harness.py` at this repo's root,
+  with its dependencies and Apache-2.0 notice kept. Do not put the entry
+  in `harness/`: the submitted entry must be the repo root
+  ([kit layout](https://github.com/google-research/ple/blob/main/kit/README.md#what-you-submit)).
 - Choose 2-3 dev tasks that are graded by scripts only (`checks`), so no
   judge model is needed.
 - Point the harness at the model the captain approves in §7 (Q5), using
   `openai-compatible/` or `gemini/` and `--env-file`.
-- Run `uv run python eval/run.py` on those tasks. Log the run in the run
-  log (§5) with score, tokens, cost and wall time.
+- Run `uv run python eval/run.py ../pe-last-exam-agent` on those tasks
+  with `--tasks` and `--env-file`. Log the run in the run log (§5) with
+  score, tokens, cost and wall time.
 - Done when one task returns a graded score and the run is logged.
 
 **Step 3. One-day spike: can Copilot drive a PLE task?**
@@ -90,8 +96,11 @@ Steps 2 and 3 both need Step 1. Step 3 does not need Step 2.
 
 - Run all 29 dev tasks on our harness, 2 runs, on the approved dev model.
 - Record per-task scores, costs and failure types (no task text).
-- Pick the judge for `rubric` tasks: the official default, or a disclosed
-  cheaper judge (the writeup must name it).
+- Pick and record the judge for `rubric` and `checks-judge` tasks. The
+  default is Opus 5.5 with an explicit judge endpoint or model proxy.
+  Without either, a local-only entry uses its own model. Set
+  `JUDGE_MODEL` explicitly if choosing a different judge, and name the
+  judge in the writeup ([notes §9](competition-notes.md#using-a-model-of-our-own-local-runs-only)).
 
 ### Phase 3 - improve and measure (12-26 Dec)
 
@@ -114,8 +123,13 @@ Steps 2 and 3 both need Step 1. Step 3 does not need Step 2.
 
 - Switch `model_api` to the chosen `google-cloud/<id>` and set the
   `name`.
-- Produce final `artifacts/` with `uv run python eval/run.py`; check
-  `kit check` and `kit artifacts`; check the 512 MiB / 10,000 file limits.
+- Keep `submission.yaml`, `serve.py` and `harness.py` at this repo's root.
+  Produce root `artifacts/` with
+  `uv run python eval/run.py ../pe-last-exam-agent`. Run
+  `uv run python -m kit check ../pe-last-exam-agent` and
+  `uv run python -m kit artifacts ../pe-last-exam-agent`; check the
+  512 MiB / 10,000 file limits
+  ([notes §2](competition-notes.md#2-what-we-must-submit)).
 - Add the `LICENSE`, install the ple-submission GitHub App (this repo is
   private), and note that the repo must go public at close.
 
@@ -128,7 +142,7 @@ Steps 2 and 3 both need Step 1. Step 3 does not need Step 2.
 | 22 Dec | Score-vs-cost plot and the ablation table |
 | 29 Dec | Full draft under 2,000 words; cover image |
 | 1 Jan | Freeze the final commit; SHA at the top of the writeup |
-| 3 Jan | Submit on Kaggle; re-check `kit check` on the frozen SHA |
+| 3 Jan | Submit on Kaggle; re-check `uv run python -m kit check ../pe-last-exam-agent` on the frozen SHA |
 | 5 Jan | Hard deadline, 23:59 UTC. Only fixes if something broke |
 
 ## 4. Budget
@@ -151,8 +165,13 @@ Ways to cut this:
 - Start with `checks` tasks, which need no judge tokens.
 - Use Copilot credits where route B works (Pro+ = about 18 Hydrogen tasks
   a month; notes §11.6).
-- Use the Google Cloud $300 trial, if the captain is eligible and agrees
-  (about 2.7 Hydrogen runs).
+
+The Google Cloud $300 trial is **not a model funding option for us**.
+For trial signups or paid upgrades on or after 16 Nov 2026, the credit
+does not cover Vertex AI/Gemini services. It also excludes managed
+partner models and Gemini API costs. So it cannot fund `kit/model_proxy`
+([Google Cloud trial terms](https://cloud.google.com/free/docs/free-cloud-features#during-free-trial);
+[proxy backend](https://github.com/google-research/ple/blob/main/docs/models.md#running-google-cloud-models-on-your-machine)).
 
 Compute: one local slot (6 CPUs, 16.25 GB). Tasks can take up to 6 hours
 each, so a full serial run can take days. Disk at the chosen install location: about 10 GB plus
@@ -198,8 +217,8 @@ about 17 GB for each rubric world image built.
    Will you turn off training and set the extra-usage budget to $0?
 5. **Dev model and spend:** Copilot is unlikely to work as the dev model
    (notes §11). Which fallback do you approve: a paid Gemini API key with
-   a monthly cap, the Google Cloud $300 trial, or another option from
-   notes §11.7? What is the spending cap?
+   a monthly cap, or another eligible option from notes §11.7? The Google
+   Cloud trial cannot fund our model calls (§4). What is the spending cap?
 6. **Final model:** are you happy to aim for a cheap model (Hydrogen or
    Flash) rather than the top-scoring Neon?
 7. **Team:** solo, or will you add teammates (up to 5)?
@@ -208,3 +227,7 @@ about 17 GB for each rubric world image built.
 ## Change log
 
 - 2026-11-28: first plan, from the bootstrap research.
+- 2026-11-28: review corrections. Commands name the entry directory;
+  entry files stay at the repo root. Dropped trial funding. Corrected
+  judge defaults, image build allowance and the open-weight comparison
+  in the notes. No evaluation run.

@@ -40,12 +40,12 @@ samples live upstream in
 ## Commands
 
 None in this repo yet. Upstream, from a `google-research/ple` checkout
-inside WSL 2:
+inside WSL 2, with this entry repo next to it:
 
 ```sh
-uv run python -m kit check        # entry validity
-uv run python eval/run.py         # dev runs -> artifacts/
-uv run python -m kit artifacts    # artifact validity
+uv run python -m kit check ../pe-last-exam-agent        # entry validity
+uv run python eval/run.py ../pe-last-exam-agent         # dev runs -> artifacts/
+uv run python -m kit artifacts ../pe-last-exam-agent    # artifact validity
 ```
 
 Kaggle CLI on Windows: `python -m kaggle ...` with `PYTHONIOENCODING=utf-8`.
@@ -62,7 +62,8 @@ with `--env-file` from a gitignored file.
 - The serve container can reach **one** model host only, and the proxy
   drops connections silent for 30 minutes (notes §6, §9). Bypassing it is
   forbidden.
-- Running a non-sponsored dev model makes `kit check` say "not ready";
+- Running a non-sponsored dev model makes `kit check ../pe-last-exam-agent`
+  say "not ready";
   switch `model_api` to a `google-cloud/<id>` before the final commit, and
   name every dev model and judge in the writeup (notes §9).
 - Claude models need explicit `cache_control` breakpoints, or caching (and
