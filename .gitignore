@@ -1,0 +1,21 @@
+# Secrets: pass keys with --env-file from one of these
+.env
+*.env
+local.env
+
+# Competition data: never commit (see AGENTS.md)
+data/
+reference/
+hf_cache/
+.cache/
+
+# Run outputs. The final dev artifacts/ folder must be committed at the
+# end, so do not ignore artifacts/ here.
+runs/
+jobs/
+*.log
+
+# Python
+.venv/
+__pycache__/
+*.pyc
