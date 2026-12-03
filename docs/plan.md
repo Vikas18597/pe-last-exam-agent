@@ -61,37 +61,47 @@ Set by the repo owner on 3 Dec.
    three separate agents on Gemini 4 Neon, Gemini 4 Hydrogen and Claude
    Opus 5.5, because the competition scores harnesses across many models.
 3. **Practice tests are $0.** They use invented problems, never
-   competition task data. Scored runs need a separately approved model API
-   (`model-access-budget`).
+   competition task data. Their results are qualitative only: not a PLE
+   score and not cross-model evidence for the Writeup. Scored runs need a
+   separately approved model API (`model-access-budget`).
 4. **One change at a time.** Each change is compared with the version
    before it under the same settings.
 
-The first idea under review is work item 1 (offline fixture with a
-verify-before-done gate).
+Work item 1 (offline fixture with a verify-before-done gate) was the
+first idea reviewed. On 3 Dec both reviewers said "go, with changes";
+§3 has the reviewed design.
 
 ## 3. First three work items
 
 | # | Dates and owner | Output | Acceptance and stop rule |
 |---|---|---|---|
-| 1 | 3-4 Dec; implementer | **Offline fixture.** A stdlib-only, in-memory mock with an invented room-heat sum: `0.10 kg/s x 1000 J/(kg K) x 5 K = 500 W = 0.5 kW`. No PLE inputs, model calls, services or new packages. | Converts units correctly; rejects inconsistent units and missing input; reports a failed file write; a cancel still produces a final summary. Cap: one workday. Passing is a mock/smoke result, **not a PLE score**. |
+| 1 | 3-4 Dec; implementer | **Offline fixture with a verify-before-done gate.** Arms A and B (below), a local mock evaluator that checks frames with the kit's stdlib-only `kit/protocol.py`, and a scripted fake model. The invented room-heat sum `0.10 kg/s x 1000 J/(kg K) x 5 K = 500 W = 0.5 kW` is only test data. No PLE inputs, network, real model calls or new packages. | Protocol and robustness tests pass: only valid frames are sent; a cancel still ends with `done` and a summary within 10 s; a failed file write is reported, not a crash; several sessions at once without deadlock; an MCP stub works; model errors back off on 429 and 5xx and never resend an unchanged 400; per-model request rules hold (for example Claude rejects `temperature`, Gemini rejects `max` effort); usage totals are correct. Cap: one workday. Passing is a mock/smoke result, **not a PLE score**. |
 | 2 | 4-5 Dec; implementer and coordinator | **Readiness checklist and Writeup outline:** [`readiness.md`](readiness.md) and [`writeup-outline.md`](writeup-outline.md). Needs no environment work. | Every gate labelled confirmed, unknown or held; no task data exposed. If not done by 5 Dec, continue fixture and documentation only. |
 | 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks. Arm A is our reference harness. Arm B adds **only** a deliverable-verification gate. Same task revision, model, settings and budgets; paired seeds where supported. | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**, run one at a time. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
 
 Notes on the work items:
 
+- **Arm A** is our copy of the kit's
+  [`minimal` sample](https://github.com/google-research/ple/tree/main/sample_submissions/minimal),
+  reusing the official `sample_submissions/taskbridge.py` for the protocol
+  (both Apache-2.0; keep their notices). We do not adapt `custom-openai`
+  and do not rebuild the protocol. The entry sits at this repo's root, not
+  a subfolder. The kit does not require Python or particular file names
+  ([notes §2](competition-notes.md#2-what-we-must-submit)).
+- **Arm B** is the same code with only the verify-before-done gate
+  switched on. The gate runs cheap file checks first, then at most a
+  small, capped number of model fix rounds. It skips when time is short,
+  keeps a copy of the files and restores it if a fix makes things worse,
+  and reports its extra tokens.
+- **The harness stays general.** It never does task-specific unit checks
+  (fair play; [notes §6](competition-notes.md#6-the-harness-interface)).
+  The room-heat sum exists only in the test fixture.
 - The offline A/B may script a unit-error reply to show that arm B catches
-  it. That proves the wiring works, **not** that the model got smarter or
-  that we improved in the competition. A real pilot gets its own log.
+  it. That proves the wiring works, **not** that B scores better or that
+  we improved in the competition. A real pilot gets its own log.
 - Where a provider has no fixed seeds, pair the task and repetition
   numbers, alternate which arm runs first, and report the randomness
   honestly.
-- Arm A, the reference harness, follows the 28 Nov layout: adapt the
-  [`custom-openai` sample](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai)
-  into `submission.yaml`, `serve.py` and `harness.py` at this repo's root,
-  keeping its dependencies and Apache-2.0 notice. The kit does not require
-  Python or those file names; they are our choice
-  ([notes §2](competition-notes.md#2-what-we-must-submit)). The entry must
-  be the repo root, not a subfolder.
 
 **Pilot limits, per trial and identical across arms:** 30 minutes, 20
 tool calls, 24k cumulative input tokens and 4k output tokens. Cash cap
@@ -268,3 +278,8 @@ decided.
   [`readiness.md`](readiness.md); the Writeup outline moved to 3-5 Dec.
   Copilot spike and the fixed 0.03 noise cutoff dropped. No evaluation
   run.
+- 2026-12-03: work item 1 updated to the design two model reviews passed
+  ("go, with changes"). Arm A is the kit's `minimal` sample with
+  `taskbridge.py`, not `custom-openai`; acceptance is now protocol and
+  robustness tests against a mock evaluator; the arm B gate is capped and
+  reversible; practice tests are qualitative only. No evaluation run.

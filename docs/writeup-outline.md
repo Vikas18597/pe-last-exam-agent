@@ -58,7 +58,8 @@ These are required or decided, whatever the results
 - **Claim we hope to make:** the same change helps on at least two models,
   or we show honestly where it does not.
 - **Evidence:** the same protocol on the 29 dev tasks with at least two
-  models. Any incomplete coverage is disclosed.
+  models. Any incomplete coverage is disclosed. Practice tests on invented
+  problems do not count.
 - **Figure or table:** cross-model table (model, tasks covered, mean score,
   cost per task, judge).
 - **Plan step:** second-model comparison, 13-19 Dec.

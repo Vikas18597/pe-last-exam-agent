@@ -44,9 +44,9 @@ Main sources, used by short name below:
   5 Jan 2027. Stage 1 judging done 19 Jan 2027 (top 100 advance). Stage 2
   done and winners announced 26 Jan 2027. All at 23:59 UTC.
 - **Join and team-merger deadline** (3 Dec): the Timeline publishes no
-  separate one. The Rules refer to an "Entry Deadline"; whether it equals
-  the final submission date is not confirmed ([Timeline][k-timeline];
-  [Rules][k-rules]). We have already joined.
+  separate one. The Rules refer to an "Entry Deadline" whose date we did
+  not confirm ([Timeline][k-timeline]; [Rules][k-rules]). It no longer
+  matters for us: the repo owner has already joined.
 - **Teams**: at most 5 people. One submission per team. Team mergers are
   allowed ([Rules][k-rules]).
 - **Eligibility** (3 Dec): one account per person. Age, residency and
@@ -88,9 +88,9 @@ One **Kaggle Writeup** and one **GitHub commit**
   the upstream `ple` checkout in WSL, with this entry repo next to it
   ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
   The server can use any language; `serve` names its command
-  ([`kit/README.md`][ple-kit]). The kit does not require Python or the
-  file names `serve.py` and `harness.py`; those are our choice, in
-  [plan §3](plan.md#3-first-three-work-items).
+  ([`kit/README.md`][ple-kit]). The kit does not require Python or any
+  particular file names. Our entry starts from the kit's `minimal` sample
+  and its `taskbridge.py` ([plan §3](plan.md#3-first-three-work-items)).
 - `uv run python -m kit validate ../pe-last-exam-agent` checks
   `submission.yaml` only and needs no Docker. It does not replace
   `kit check` or `kit artifacts` (3 Dec; [pinned `kit/README.md`][ple-kit-pin]).
@@ -547,7 +547,6 @@ add its own prompt and tool overhead, so treat these as rough.
 - The rubric judge also costs tokens and cannot come from Copilot (it
   needs an endpoint). Start with the script-graded `checks` tasks, or use
   a disclosed local judge (§9).
-- We do not know the captain's Copilot plan (open question).
 
 **Verdict:** Copilot alone cannot produce the scored dev runs, the 2-model
 comparison or the committed `artifacts/` at a useful scale. If route B

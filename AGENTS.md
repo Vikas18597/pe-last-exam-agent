@@ -8,7 +8,7 @@ knowledge: rules, commands and sharp edges that should travel with the code.
 Our entry in the Kaggle **Agent Harness on Physical-Engineering's Last
 Exam** competition (`physical-engineerings-last-exam`, deadline
 **2027-01-05 23:59 UTC**). We build a harness (`submission.yaml`,
-`serve.py`, `harness.py`) that the official evaluator runs on engineering
+`serve.py`, `taskbridge.py`) that the official evaluator runs on engineering
 tasks. Only planning docs exist so far. Read
 [`docs/competition-notes.md`](docs/competition-notes.md) before changing
 anything that affects the entry; it is the cited spec. Status, work items

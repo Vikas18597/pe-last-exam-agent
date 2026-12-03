@@ -30,7 +30,7 @@ model-training and data-sharing opt-outs before any task data is used.
 
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
-| Joined the competition on Kaggle | **confirmed** | Kaggle CLI showed `userHasEntered: true` on 3 Dec 2026 | Nothing now; it was needed for every scored step |
+| Joined the competition on Kaggle; rules accepted on joining | **confirmed** | Kaggle CLI showed `userHasEntered: true` on 3 Dec 2026. Joining a Kaggle competition requires accepting its rules | Nothing now; it was needed for every scored step |
 | Hugging Face dataset access approved | **unknown** | Owner confirmation needed. The dataset is gated ([notes §8](competition-notes.md#8-the-dev-data-and-its-licence)) | Item 3 and every dev run |
 | Current Hugging Face access conditions reviewed and permitted dev use confirmed | **held** | Owner confirmation needed. The signed-out dataset card does not show the full current conditions; the pledge recorded on 28 Nov was not re-verified (notes §8) | Item 3 and every dev run |
 | Copilot training off before any task data touches Copilot | **held** | Owner confirmation needed ([notes §11.4](competition-notes.md#114-what-githubs-terms-say-about-automated-agentic-use)) | Any Copilot session that sees task data, including item 3 analysis |

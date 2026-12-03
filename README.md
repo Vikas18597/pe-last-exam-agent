@@ -49,9 +49,10 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `docs/readiness.md` | Gates before scored runs and submission; the repo owner's open decisions |
 | `docs/writeup-outline.md` | Plan for each Stage 1 Writeup section |
 
-Planned entry files live at the repo root: `submission.yaml`, `serve.py`
-and `harness.py`. The starting sample and its licence notice are covered
-in [plan §3](docs/plan.md#3-first-three-work-items).
+Planned entry files live at the repo root: `submission.yaml` and
+`serve.py`, copied from the kit's `minimal` sample with its
+`taskbridge.py`. The sample and its licence notice are covered in
+[plan §3](docs/plan.md#3-first-three-work-items).
 
 ## How to run things
 
@@ -71,7 +72,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 ## Deliberately not here yet
 
-- Root entry files (`submission.yaml`, `serve.py`, `harness.py`): plan
+- Root entry files (`submission.yaml`, `serve.py`, `taskbridge.py`): plan
   [§3](docs/plan.md#3-first-three-work-items).
 - The offline fixture (plan work item 1): invented problems only.
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
