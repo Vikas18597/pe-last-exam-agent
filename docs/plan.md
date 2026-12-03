@@ -74,7 +74,7 @@ verify-before-done gate).
 | # | Dates and owner | Output | Acceptance and stop rule |
 |---|---|---|---|
 | 1 | 3-4 Dec; implementer | **Offline fixture.** A stdlib-only, in-memory mock with an invented room-heat sum: `0.10 kg/s x 1000 J/(kg K) x 5 K = 500 W = 0.5 kW`. No PLE inputs, model calls, services or new packages. | Converts units correctly; rejects inconsistent units and missing input; reports a failed file write; a cancel still produces a final summary. Cap: one workday. Passing is a mock/smoke result, **not a PLE score**. |
-| 2 | 4-5 Dec; implementer and firstmate | **Readiness checklist and Writeup outline:** [`readiness.md`](readiness.md) and [`writeup-outline.md`](writeup-outline.md). Needs no environment work. | Every gate labelled confirmed, unknown or held; no task data exposed. If not done by 5 Dec, continue fixture and documentation only. |
+| 2 | 4-5 Dec; implementer and coordinator | **Readiness checklist and Writeup outline:** [`readiness.md`](readiness.md) and [`writeup-outline.md`](writeup-outline.md). Needs no environment work. | Every gate labelled confirmed, unknown or held; no task data exposed. If not done by 5 Dec, continue fixture and documentation only. |
 | 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks. Arm A is our reference harness. Arm B adds **only** a deliverable-verification gate. Same task revision, model, settings and budgets; paired seeds where supported. | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**, run one at a time. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
 
 Notes on the work items:
@@ -112,7 +112,7 @@ cannot support claims about all 29 dev tasks or the hidden set.
 
 | Dates | Owner and milestone |
 |---|---|
-| **3-5 Dec** | Implementer: offline fixture (item 1), readiness checklist and Writeup outline (item 2). Firstmate: bring the four owner decisions to the repo owner together, once. No installs or scored runs. |
+| **3-5 Dec** | Implementer: offline fixture (item 1), readiness checklist and Writeup outline (item 2). Coordinator: bring the four owner decisions to the repo owner together, once. No installs or scored runs. |
 | **6-12 Dec** | Operator, only once the gates allow: set up one Linux dev slot; run the smoke, proxy and cancel checks; then the tiny pilot (item 3). **8 Dec checkpoint:** if the endpoint or resources are still missing, reforecast the calendar. Do not promise the old 12 Dec full baseline. |
 | **13-19 Dec** | Operator and analyst: one reference pass over all 29 dev tasks; repeat a small A/B subset; a second-model comparison aiming at all 29. Label unmeasured tasks, the actual judge and the coverage. Make the architecture and failure figures. |
 | **20-26 Dec** | Analyst: keep at most one supported improvement; repeat disputed pairs; measure 2-3 budget levels only if the allowance permits. Make the score-cost plot and the engineering walkthrough. **20 Dec checkpoint:** if lawful access or evidence is too thin, cut the scope explicitly. Never invent results or spend. |

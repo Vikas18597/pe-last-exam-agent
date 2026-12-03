@@ -11,8 +11,8 @@ Exam** competition (`physical-engineerings-last-exam`, deadline
 `serve.py`, `harness.py`) that the official evaluator runs on engineering
 tasks. Only planning docs exist so far. Read
 [`docs/competition-notes.md`](docs/competition-notes.md) before changing
-anything that affects the entry; it is the cited spec. Status, phases and
-budget: [`docs/plan.md`](docs/plan.md). The official kit, evaluator and
+anything that affects the entry; it is the cited spec. Status, work items
+and budget: [`docs/plan.md`](docs/plan.md). The official kit, evaluator and
 samples live upstream in
 [google-research/ple](https://github.com/google-research/ple), not here.
 
@@ -35,7 +35,11 @@ samples live upstream in
 - **No private code sharing outside the team** (Kaggle rules). Do not route
   Copilot through unofficial proxies (notes §11.5).
 - Never accept the competition rules or dataset terms on the captain's
-  behalf.
+  behalf. Check [`docs/readiness.md`](docs/readiness.md) before any step
+  that uses task data, installs, spends or publishes.
+- Every harness idea gets two AI reviews and three-model practice tests
+  on invented problems before and after it is built
+  ([`docs/plan.md`](docs/plan.md#2-how-we-work)).
 
 ## Commands
 
@@ -54,11 +58,12 @@ with `--env-file` from a gitignored file.
 
 ## Sharp edges
 
-- Dev runs need Docker, WSL 2 (Linux file system, `core.autocrlf input`) and
-  6 CPUs / 16.25 GB RAM per slot; rubric world images are about 17 GB each
-  (notes §9). This PC has only a `C:` drive and the captain avoids
-  installing there; the install location is pending a captain decision.
-  Install nothing until he decides.
+- Dev runs need a Linux Docker engine (on Windows, inside WSL 2 on the
+  Linux file system, `core.autocrlf input`) and 6 CPUs / 16.25 GB RAM per
+  slot; rubric world images are about 17 GB each (notes §9). Docker
+  Desktop works on this PC, but its VM has about 2 GB memory, WSL 2 is not
+  installed and there is only a `C:` drive. Install nothing more until the
+  captain decides `runtime-location` ([`docs/readiness.md`](docs/readiness.md)).
 - The serve container can reach **one** model host only, and the proxy
   drops connections silent for 30 minutes (notes §6, §9). Bypassing it is
   forbidden.
@@ -92,6 +97,7 @@ change**:
 
 - `docs/plan.md`: status, decisions, the "Last updated" line and the
   change log.
+- `docs/readiness.md`: gate labels and evidence when a gate changes.
 - `docs/competition-notes.md`: facts about the competition, the harness or
   the scorer, each with a source link.
 - `runs.md`: one row per evaluation run (date, SHA, model, tasks, judge,
