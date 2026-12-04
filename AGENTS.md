@@ -43,8 +43,9 @@ samples live upstream in
 
 ## Commands
 
-None in this repo yet. Upstream, from a `google-research/ple` checkout
-inside WSL 2, with this entry repo next to it:
+None in this repo yet. Upstream, from a `google-research/ple` checkout on
+Linux (on this PC, inside the Linux toolbox container), with this entry
+repo next to it:
 
 ```sh
 uv run python -m kit check ../pe-last-exam-agent        # entry validity
@@ -58,12 +59,15 @@ with `--env-file` from a gitignored file.
 
 ## Sharp edges
 
-- Dev runs need a Linux Docker engine (on Windows, inside WSL 2 on the
-  Linux file system, `core.autocrlf input`) and 6 CPUs / 16.25 GB RAM per
-  slot; rubric world images are about 17 GB each (notes §9). Docker
-  Desktop works on this PC, but its VM has about 2 GB memory, WSL 2 is not
-  installed and there is only a `C:` drive. Install nothing more until the
-  captain decides `runtime-location` ([`docs/readiness.md`](docs/readiness.md)).
+- Dev runs need Linux files (symlinks, LF line endings, file modes), a
+  local Docker engine and 6 CPUs / 16.25 GB RAM per slot; rubric world
+  images are about 17 GB each (notes §9). Upstream runs Windows work
+  inside WSL 2. Here WSL 2 is not planned (last-resort fallback); the same
+  tools are being tested in a Linux toolbox container on Docker Desktop.
+  Its VM has about 2 GB memory and there is only a `C:` drive. Nothing
+  gets installed on Windows; the toolbox test only downloads Linux images
+  into Docker. Memory and image storage wait for `runtime-location`
+  ([`docs/readiness.md`](docs/readiness.md)).
 - The serve container can reach **one** model host only, and the proxy
   drops connections silent for 30 minutes (notes §6, §9). Bypassing it is
   forbidden.

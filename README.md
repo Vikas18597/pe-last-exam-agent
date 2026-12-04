@@ -59,9 +59,9 @@ Planned entry files live at the repo root: `submission.yaml` and
 Nothing runs yet. The official tools live in
 [google-research/ple](https://github.com/google-research/ple). Once the
 dev environment exists (the dev slot in [plan §4](docs/plan.md#4-calendar):
-WSL 2, Docker, `uv`, Harbor), the
+a Linux toolbox container on Docker Desktop, with `uv` and Harbor), the
 main commands run from a checkout of that repo, with this entry repo next
-to it. These are WSL paths ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
+to it. These are Linux paths inside that environment ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
 [dev runs](https://github.com/google-research/ple/blob/main/eval/README.md#run-the-dev-set)):
 
 ```sh

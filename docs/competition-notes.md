@@ -85,7 +85,8 @@ One **Kaggle Writeup** and one **GitHub commit**
   `uv run python eval/run.py ../pe-last-exam-agent`. It must pass
   `uv run python -m kit check ../pe-last-exam-agent` and
   `uv run python -m kit artifacts ../pe-last-exam-agent`. Run these from
-  the upstream `ple` checkout in WSL, with this entry repo next to it
+  the upstream `ple` checkout on Linux (this PC's plan: §9), with this
+  entry repo next to it
   ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
   The server can use any language; `serve` names its command
   ([`kit/README.md`][ple-kit]). The kit does not require Python or any
@@ -315,16 +316,26 @@ From [`eval/README.md`][ple-eval] and [`docs/local-models.md`][ple-local]:
 - Each parallel slot needs **6 CPUs and 16.25 GB RAM** for the full dev set
   (task container 2-4 CPUs and 4-12 GB; serve and egress containers 2 CPUs
   and 4.25 GB).
-- On Windows, everything must run inside **WSL 2**, on the Linux file
-  system, with `git config core.autocrlf input`. Docker Desktop needs at
-  least 6 CPUs and 16.25 GB.
+- Upstream says that on Windows everything runs inside **WSL 2**, on the
+  Linux file system, with `git config core.autocrlf input`. Docker Desktop
+  needs at least 6 CPUs and 16.25 GB.
+- Why (accessed 4 Dec 2026): clones made with Git for Windows or kept on
+  `/mnt/c` often set `core.symlinks=false`, which `kit check` refuses, and
+  `core.autocrlf=true`, which turns shell scripts to CRLF line endings
+  that break under Linux `bash` ([`eval/README.md`][ple-eval-pin]). `kit`
+  keeps `0755`/`0644` file modes and builds on the local Docker daemon
+  ([`kit/README.md`][ple-kit-pin]).
+- **Our plan for this PC:** run the same Linux tools (git, `uv`, Harbor
+  0.20.0, the `kit`, the upstream checkout) inside one Linux container on
+  Docker Desktop, the "Linux toolbox". It is being tested at no cost.
+  WSL 2 is not planned; it is a last-resort fallback for the repo owner.
 - Worst case, one serial run of all 29 tasks at 6 hours each is 174 hours.
 - **This PC** (checked 3 Dec): Docker Desktop 4.101.0 is installed and its
   engine works (Hyper-V engine; `docker run hello-world` passed). Its VM
   has about 2 GB memory by default, far below one slot's 16.25 GB, and
-  little RAM was free when checked. WSL 2 is not installed. The PC has
-  only a `C:` drive. Where images go (about 214-300 GB), how much memory
-  Docker gets and whether runs use WSL 2 wait on the repo owner
+  little RAM was free when checked. WSL 2 is not installed and not
+  planned (see above). The PC has only a `C:` drive. Where images go
+  (about 214-300 GB) and how much memory Docker gets wait on the repo owner
   (`runtime-location` in [`readiness.md`](readiness.md#runtime-location)).
   This PC reports only an integrated AMD GPU; the 8 GB GPU in §11.7 is on
   a separate laptop.
@@ -602,7 +613,7 @@ The task brief listed facts from an earlier, unverified skim. Results:
 | No internet at runtime; 2 CPUs, 4 GB RAM, 6 hours per task | Correct (plus read-only `/opt/harness` and 1 GB writable `/tmp` and `$HOME`) | [Evaluation][k-overview] |
 | Dev set 29 tasks; 956 MB dataset on Hugging Face | Correct (955,890,108 bytes; gated) | §8 |
 | Dev leader about 0.599 at about $13 per task | Correct: Gemini 4 Neon with hermes, 0.599 at $13.01 on dev. On the hidden set the same pair scores 0.525 at $18.13 | [Leaderboard][lb-dev] |
-| Development needs Docker and 6 CPUs / 16 GB RAM per slot | Correct (16.25 GB; plus WSL 2 on Windows) | §9 |
+| Development needs Docker and 6 CPUs / 16 GB RAM per slot | Correct (16.25 GB). Upstream adds WSL 2 on Windows; we plan a Linux toolbox container instead, §9 | §9 |
 | Open forum question on practice with a self-hosted or cheaper model | Now answered: allowed, if the writeup says so | [757726][f757726], [761330][f761330] |
 
 [k-overview]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview
@@ -619,6 +630,7 @@ The task brief listed facts from an earlier, unverified skim. Results:
 [ple-rules]: https://github.com/google-research/ple/blob/main/docs/rules.md
 [ple-eval]: https://github.com/google-research/ple/blob/main/eval/README.md
 [ple-kit]: https://github.com/google-research/ple/blob/main/kit/README.md
+[ple-eval-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/eval/README.md#platform-notes
 [ple-samples]: https://github.com/google-research/ple/tree/main/sample_submissions
 [ple-pin]: https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
 [ple-kit-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/kit/README.md

@@ -45,7 +45,7 @@ until then.
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
 | A working Docker engine on this PC | **confirmed** | Docker Desktop 4.101.0, Hyper-V engine; `docker run hello-world` passed, 3 Dec 2026 | Nothing now |
-| Linux environment for runs (WSL 2 or another Linux machine) | **held** | Upstream says Windows runs go inside WSL 2 ([notes §9](competition-notes.md#9-development-environment)). WSL 2 is not installed. Owner decides whether runs need it here | Slot, item 3 |
+| Linux environment for runs | **held** | Upstream runs Windows work inside WSL 2 ([notes §9](competition-notes.md#9-development-environment)). Our plan is a Linux toolbox container on Docker Desktop; a free test is under way. WSL 2 is not planned (last-resort fallback). Owner still decides `runtime-location` | Slot, item 3 |
 | Memory for one slot (6 CPUs, 16.25 GB) | **held** | Docker's VM has about 2 GB by default; little RAM was free when checked on 3 Dec. Owner decides how much Docker may take | Slot, item 3 |
 | Storage location for images (about 214-300 GB) | **held** | This PC has only `C:`. Owner decides the location ([plan §7](plan.md#7-budget-and-resources)) | Slot, item 3, the 29-task pass |
 | Install `uv`, Harbor and the upstream `ple` checkout | **held** | Nothing installed. Waits on the rows above | Slot, item 3 |

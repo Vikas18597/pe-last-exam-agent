@@ -20,8 +20,10 @@ Issues; each work item below becomes one Issue when it starts.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
-  WSL 2 is not installed. Nothing more gets installed until the repo owner
-  decides `runtime-location` ([readiness](readiness.md)).
+  WSL 2 is not planned. The dev tools are being tested in a Linux toolbox
+  container on Docker Desktop, with nothing installed on Windows. Memory
+  and image storage still wait for `runtime-location`
+  ([readiness](readiness.md)).
 - **Open owner decisions:** `data-permission`, `runtime-location`,
   `model-access-budget`, `submission-release`. They block scored runs and
   the final submission, not the offline work below.
@@ -133,7 +135,10 @@ cannot support claims about all 29 dev tasks or the hidden set.
 **Dev slot setup (6-12 Dec, after `runtime-location`).** Upstream says
 that on Windows everything runs inside WSL 2, on the Linux file system,
 with `git config core.autocrlf input`
-([notes §9](competition-notes.md#9-development-environment)). Give Docker
+([notes §9](competition-notes.md#9-development-environment)). Our plan:
+build the Linux toolbox (Debian, git, `uv`, Harbor 0.20.0, the upstream
+checkout) as a container on Docker Desktop, and run the same commands and
+done-checks inside it. WSL 2 only as a last resort. Give Docker
 at least 6 CPUs and 16.25 GB. Install `uv` and
 `uv tool install harbor==0.20.0 --with websockets`, and clone
 `google-research/ple` next to this repo. Done when
@@ -220,7 +225,8 @@ The Google Cloud $300 trial is **not a model funding option for us**
 | Risk | Effect | What we do |
 |---|---|---|
 | No lawful compatible endpoint at $0 | No scored dev runs, so no artifacts and no entry | `model-access-budget` decision; offline work continues; 8 Dec checkpoint |
-| This PC cannot host a slot (Docker VM about 2 GB, little free RAM, WSL 2 not installed, only `C:`) | No dev runs here | `runtime-location` decision; one slot only; build only the images we need |
+| This PC cannot host a slot (Docker VM about 2 GB, little free RAM, only `C:`) | No dev runs here | `runtime-location` decision; one slot only; build only the images we need |
+| The toolbox may fail a kit stage on Docker Desktop (for example nested Docker or memory) | No dev slot on this PC | Free toolbox test first; then more Docker memory or another Linux machine; WSL 2 last |
 | Dataset terms not reviewed | Possible rule breach | `data-permission` decision before any task data is used |
 | Slow runs (up to 6 hours per task) | Few runs before the deadline | Short capped pilots; 20 Dec scope check |
 | Rule ambiguity (dataset pledge, model switching) | Possible disqualification | Follow the staff rulings in notes §9; disclose every model and judge in the Writeup |
@@ -283,3 +289,6 @@ decided.
   `taskbridge.py`, not `custom-openai`; acceptance is now protocol and
   robustness tests against a mock evaluator; the arm B gate is capped and
   reversible; practice tests are qualitative only. No evaluation run.
+- 2026-12-03: WSL 2 not planned for this PC; dev tools to run in a Linux
+  toolbox container on Docker Desktop (free test under way); WSL 2 is a
+  last-resort fallback. No evaluation run.
