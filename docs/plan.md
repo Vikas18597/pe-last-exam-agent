@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-04 (review corrections to the 3 Dec plan).**
+**Last updated: 2026-12-04 (token-cost review corrections to the 3 Dec plan).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -161,9 +161,12 @@ checks.
   run outputs stay in a gitignored folder.
 - **Ledger fields** for each trial (kept with the run log): date; entry,
   kit and dataset revisions; arm, task ID and seed; model, judge and
-  reasoning level; the budget and the actual input, output and cached
-  tokens; score, elapsed time, API, format and validation errors; failure
-  category. Keep cash spent separate from organizer or list-price cost.
+  reasoning level; the budget and actual input (including cache reads and
+  writes), output, cache-read and cache-write tokens; score, elapsed time,
+  API, format and validation errors; failure category. Uncached input is
+  input minus cache reads
+  ([kit `usage` definition](https://github.com/google-research/ple/blob/5cf736f/sample_submissions/taskbridge.py)).
+  Keep cash spent separate from organizer or list-price cost.
 - **Settings:** set budgets and reasoning level explicitly; do not inherit
   a gateway's maximum. Never blindly retry an `HTTP 400`.
 - **Failure log:** for each failed task, a short category (wrong number,
@@ -214,8 +217,9 @@ reference-sized runs would cost about **$19-$104**, and two 29-task
 passes at $2.43-$3.82 per task about **$141-$222**, before judges,
 retries and setup. Our pilot has lower caps, so its scores are not
 comparable. Real entitlements, prices and hard caps decide. Token cost is
-`(input x rate + output x rate + cached x rate) / 1,000,000`, plus any
-cache writes and judge tokens.
+`(uncached input x input rate + cache reads x read rate + output x output rate) / 1,000,000`,
+plus judge-token cost. For cache writes, replace their normal input charge
+with their write charge.
 
 The Google Cloud $300 trial is **not a model funding option for us**
 ([notes §11.7](competition-notes.md#117-alternatives-and-their-costs)).
@@ -296,3 +300,6 @@ decided.
   Copilot notes. Corrected artifact manifest mismatches to warnings with
   grading as is, distinct from possible fair-play disqualification. Gate
   status and planned work are unchanged. No evaluation run.
+- 2026-12-04: clarified ledger token totals and cost accounting so cache
+  reads and writes are charged once at their own rates. Gate status and
+  planned work are unchanged. No evaluation run.
