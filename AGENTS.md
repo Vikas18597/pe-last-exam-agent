@@ -37,9 +37,8 @@ samples live upstream in
 - Never accept the competition rules or dataset terms on the captain's
   behalf. Check [`docs/readiness.md`](docs/readiness.md) before any step
   that uses task data, installs, spends or publishes.
-- Every harness idea gets two AI reviews and three-model practice tests
-  on invented problems before and after it is built
-  ([`docs/plan.md`](docs/plan.md#2-how-we-work)).
+- Follow the review and practice-test method in
+  [`docs/plan.md` §2](docs/plan.md#2-how-we-work).
 
 ## Commands
 

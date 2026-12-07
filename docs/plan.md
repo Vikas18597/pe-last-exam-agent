@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-04 (token-cost review corrections to the 3 Dec plan).**
+**Last updated: 2026-12-07 (documentation housekeeping).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -246,9 +246,8 @@ candidate models) are not owner decisions.
 
 ## Later ideas
 
-Not on the critical path. Each goes through the review and practice-test
-method (§2) before it is built, and only one supported improvement is
-kept (20-26 Dec).
+Not on the critical path. Follow [§2](#2-how-we-work) for reviews and
+practice tests. Only one supported improvement is kept (20-26 Dec).
 
 - A tool-call and time budget, with a rule to produce the deliverable
   early (Gemma agents edited late; notes §12).
@@ -303,3 +302,6 @@ decided.
 - 2026-12-04: clarified ledger token totals and cost accounting so cache
   reads and writes are charged once at their own rates. Gate status and
   planned work are unchanged. No evaluation run.
+- 2026-12-07: replaced conflicting review and practice-test timing
+  summaries with pointers to §2. Gate status and planned work are
+  unchanged. No evaluation run.
