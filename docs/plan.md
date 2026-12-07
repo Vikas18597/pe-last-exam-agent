@@ -1,223 +1,273 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-11-28 (documentation housekeeping).**
-Deadline: **2027-01-05, 23:59 UTC** (38 days from today). Facts and sources live in
-[`competition-notes.md`](competition-notes.md). This file says what we will
+**Last updated: 2026-12-07 (documentation housekeeping).**
+Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
+is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
+from problems. Facts and sources live in
+[`competition-notes.md`](competition-notes.md). Gates and owner decisions
+live in [`readiness.md`](readiness.md). The Writeup plan lives in
+[`writeup-outline.md`](writeup-outline.md). This file says what we will
 do, in what order, and what it costs. The to-do list itself is GitHub
-Issues; each step below becomes one Issue when it starts.
+Issues; each work item below becomes one Issue when it starts.
+
+## Status (3 Dec 2026)
+
+- **Joined:** the repo owner has entered the competition. The Kaggle CLI
+  shows `userHasEntered: true` (3 Dec).
+- **Entry:** planning only. There is no `submission.yaml`, server code,
+  `LICENSE`, `artifacts/` or `runs.md` yet. **We have no measured
+  baseline.** That is "not measured", not a score of 0.
+- **This PC:** Docker Desktop 4.101.0 is installed and its engine works
+  (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
+  about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
+  WSL 2 is not planned. The dev tools are being tested in a Linux toolbox
+  container on Docker Desktop, with nothing installed on Windows. Memory
+  and image storage still wait for `runtime-location`
+  ([readiness](readiness.md)).
+- **Open owner decisions:** `data-permission`, `runtime-location`,
+  `model-access-budget`, `submission-release`. They block scored runs and
+  the final submission, not the offline work below.
+- **Changed from 28 Nov:** the Copilot-runtime spike is off the critical
+  path (see [Later ideas](#later-ideas)). Large paid sweeps are replaced by
+  small gated experiments. The old fixed noise cutoff is dropped (§5).
 
 ## 1. Goal
 
-1. **Stage 1:** a writeup in the top 100. That is what gets us into the
+1. **Stage 1:** a Writeup in the top 100. That is what gets us into the
    hidden-set run ([notes §3](competition-notes.md#3-stage-1-the-writeup-rubric-100-points)).
    Half the points (Insight 25 + Engineering reasoning 25) come from
-   careful failure analysis, not from a top score.
+   careful failure analysis, so we aim for evidence we can explain, not
+   just a headline dev score.
 2. **Stage 2:** a mean hidden score of at least 0.138 at a low cost per
    task, so we land on the score-cost Pareto frontier
    ([notes §4](competition-notes.md#4-stage-2-hidden-set-run-cost-and-the-prize-rule)).
-   A realistic target is a cheap model (Gemini 4 Hydrogen or Gemini 3.8
-   Flash) with a harness that beats the reference harnesses for that model.
+   The frontier is not "score divided by cost": an entry is on it when no
+   other entry is both cheaper (or equal) and better (or equal), with one
+   strictly better.
 
-Why cheap models: on the reference leaderboard, Hydrogen reaches 0.43-0.44
-on the hidden set at about $4.8-7.7 per task. Neon reaches 0.52 at about
-$10.7-18 ([notes §10](competition-notes.md#10-state-of-the-art)). We cannot
-afford many Neon dev runs (§4 below), and the frontier rewards cheap
-entries for 2nd and 3rd place.
+**Strategy:** one model. The harness inspects the inputs, produces the
+deliverable early, checks units, constraints and file format, and
+finishes inside its budget. Gemini 4 Hydrogen is a candidate
+quality-for-cost model and Gemini 3.8 Flash a cheaper comparator, if we
+get lawful access. Neither is a commitment; the model choice is
+reversible and is not an owner gate.
 
-## 2. Phases
+## 2. How we work
 
-### Phase 0 - captain actions (blocking; no agent can do these)
+Set by the repo owner on 3 Dec.
 
-- [ ] Join the competition and accept the rules on Kaggle, with your own
-  account. The CLI says you have not yet.
-- [ ] Ask for access to the Hugging Face dataset
-  `google/physical-engineerings-last-exam` and make a read-only `HF_TOKEN`.
-- [ ] Turn off Copilot model training for your account at
-  `github.com/settings/copilot`, before any task data goes through Copilot
-  ([notes §11.4](competition-notes.md#114-what-githubs-terms-say-about-automated-agentic-use)).
-- [ ] Set Copilot's additional-usage budget to $0 with "stop usage when
-  budget limit is reached", so practice can never add charges.
-- [ ] Answer the questions in §7.
+1. **Review before build.** Every harness idea is first critiqued by two
+   independent AI reviewers on different models: Claude Opus 5.5 and
+   Gemini 4 Neon. Only then is it built.
+2. **Practice-test after build.** Every built idea is practice-tested by
+   three separate agents on Gemini 4 Neon, Gemini 4 Hydrogen and Claude
+   Opus 5.5, because the competition scores harnesses across many models.
+3. **Practice tests are $0.** They use invented problems, never
+   competition task data. Their results are qualitative only: not a PLE
+   score and not cross-model evidence for the Writeup. Scored runs need a
+   separately approved model API (`model-access-budget`).
+4. **One change at a time.** Each change is compared with the version
+   before it under the same settings.
 
-### Phase 1 - first three dispatchable steps
+Work item 1 (offline fixture with a verify-before-done gate) was the
+first idea reviewed. On 3 Dec both reviewers said "go, with changes";
+§3 has the reviewed design.
 
-**Step 1. Set up the dev environment (needs approval to install; location
-pending captain decision).**
-- This PC has only a `C:` drive, and the captain avoids installing on
-  `C:`. The install location (an extra drive, an external disk, `C:` after
-  all, or another machine) is pending a captain decision (§7, Q3).
-- Install WSL 2 with its disk image at the chosen location, then Docker
-  Desktop with its data folder there. Give Docker at least 6 CPUs and
-  16.25 GB RAM.
-  Check first that this PC has that much free.
-- Inside WSL, on the Linux file system: install `uv` and
-  `uv tool install harbor==0.20.0 --with websockets`; set
-  `git config core.autocrlf input`.
-- Clone `google-research/ple` next to this repo (not inside it).
-- Run the commands below from that upstream checkout, using WSL paths
-  ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
-  [dev runs](https://github.com/google-research/ple/blob/main/eval/README.md#run-the-dev-set)).
-- Done when `uv run python -m kit check sample_submissions/minimal`
-  runs and the Harbor smoke task passes. Record disk use (budget: about
-  10 GB base images, plus about 17 GB per rubric world image).
+## 3. First three work items
 
-**Step 2. Baseline harness on 2-3 dev tasks.**
-- Adapt the [`custom-openai` sample](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai)
-  into `submission.yaml`, `serve.py` and `harness.py` at this repo's root,
-  with its dependencies and Apache-2.0 notice kept. Do not put the entry
-  in `harness/`: the submitted entry must be the repo root
-  ([kit layout](https://github.com/google-research/ple/blob/main/kit/README.md#what-you-submit)).
-- Choose 2-3 dev tasks that are graded by scripts only (`checks`), so no
-  judge model is needed.
-- Point the harness at the model the captain approves in §7 (Q5), using
-  `openai-compatible/` or `gemini/` and `--env-file`.
-- Run `uv run python eval/run.py ../pe-last-exam-agent` on those tasks
-  with `--tasks` and `--env-file`. Log the run in the run log (§5) with
-  score, tokens, cost and wall time.
-- Done when one task returns a graded score and the run is logged.
+| # | Dates and owner | Output | Acceptance and stop rule |
+|---|---|---|---|
+| 1 | 3-4 Dec; implementer | **Offline fixture with a verify-before-done gate.** Arms A and B (below), a local mock evaluator that checks frames with the kit's stdlib-only `kit/protocol.py`, and a scripted fake model. The invented room-heat sum `0.10 kg/s x 1000 J/(kg K) x 5 K = 500 W = 0.5 kW` is only test data. No PLE inputs, network, real model calls or new packages. | Protocol and robustness tests pass: only valid frames are sent; a cancel still ends with `done` and a summary within 10 s; a failed file write is reported, not a crash; several sessions at once without deadlock; an MCP stub works; model errors back off on 429 and 5xx and never resend an unchanged 400; per-model request rules hold (for example Claude rejects `temperature`, Gemini rejects `max` effort); usage totals are correct. Cap: one workday. Passing is a mock/smoke result, **not a PLE score**. |
+| 2 | 4-5 Dec; implementer and coordinator | **Readiness checklist and Writeup outline:** [`readiness.md`](readiness.md) and [`writeup-outline.md`](writeup-outline.md). Needs no environment work. | Every gate labelled confirmed, unknown or held; no task data exposed. If not done by 5 Dec, continue fixture and documentation only. |
+| 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks. Arm A is our reference harness. Arm B adds **only** a deliverable-verification gate. Same task revision, model, settings and budgets; paired seeds where supported. | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**, run one at a time. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
 
-**Step 3. One-day spike: can Copilot drive a PLE task?**
-- Question: can `serve.py` drive the Copilot SDK (Python), with PLE's
-  `exec`, `read_file` and `write_file` mapped to SDK custom tools, and the
-  captain's token passed in through `--env-file`?
-- Test it on the `minimal` smoke task first, then one `checks` task.
-- Check, in order: (a) does it run behind the evaluator's one-host egress
-  proxy, without bypassing it; (b) can it use BYOK to point at
-  `MODEL_BASE_URL`, as Stage 2 would need; (c) does `--usage-output-file`
-  or the SDK report tokens we can turn into PLE costs; (d) does the
-  install fit in 30 minutes and 2 GiB.
-- Output: a go or no-go note in `competition-notes.md` §11, with evidence.
-  Stop at the end of one day either way. No proxies on Copilot's internal
-  endpoint (route D) and no bridge (route C).
+Notes on the work items:
 
-Steps 2 and 3 both need Step 1. Step 3 does not need Step 2.
-
-### Phase 2 - full baseline (target by 12 Dec)
-
-- Run all 29 dev tasks on our harness, 2 runs, on the approved dev model.
-- Record per-task scores, costs and failure types (no task text).
-- Pick and record the judge for `rubric` and `checks-judge` tasks using
-  [notes §9](competition-notes.md#using-a-model-of-our-own-local-runs-only).
-  Set `JUDGE_MODEL` explicitly if choosing a different judge, and name
-  the judge in the writeup.
-
-### Phase 3 - improve and measure (12-26 Dec)
-
-- One change at a time (ablations), each measured over at least 2 runs.
-- First ideas, chosen from Gemma lessons and the reference leaderboard:
-  - a tool-call and time budget, with a rule to produce the deliverable
-    early (Gemma agents edited late; notes §12);
-  - plan, then verify against the task's own checks before `done`
-    (the `plan-verify` sample is a starting point);
-  - cheap engineering helpers in `/opt/harness` (unit conversion, a
-    calculator, file readers for drawings and spreadsheets) that fit in
-    2 CPUs and 4 GB;
-  - context compaction tuned for 6-hour tasks;
-  - prompt caching to cut cost (Claude needs explicit cache breakpoints).
-- Second model for the cross-model criterion: run the best version on a
-  second model (any model counts; notes §3).
-- Make the score-vs-cost curve: same harness at 2-3 budget levels.
-
-### Phase 4 - freeze and submit (27 Dec-3 Jan)
-
-- Switch `model_api` to the chosen `google-cloud/<id>` and set the
-  `name`.
-- Keep the root entry layout from Step 2. Produce root `artifacts/` with
-  `uv run python eval/run.py ../pe-last-exam-agent`. Run
-  `uv run python -m kit check ../pe-last-exam-agent` and
-  `uv run python -m kit artifacts ../pe-last-exam-agent`; check the
-  512 MiB / 10,000 file limits
+- **Arm A** is our copy of the kit's
+  [`minimal` sample](https://github.com/google-research/ple/tree/main/sample_submissions/minimal),
+  reusing the official `sample_submissions/taskbridge.py` for the protocol
+  (both Apache-2.0; keep their notices). We do not adapt `custom-openai`
+  and do not rebuild the protocol. The entry sits at this repo's root, not
+  a subfolder. The kit does not require Python or particular file names
   ([notes §2](competition-notes.md#2-what-we-must-submit)).
-- Add the `LICENSE`, install the ple-submission GitHub App (this repo is
-  private), and note that the repo must go public at close.
+- **Arm B** is the same code with only the verify-before-done gate
+  switched on. The gate runs cheap file checks first, then at most a
+  small, capped number of model fix rounds. It skips when time is short,
+  keeps a copy of the files and restores it if a fix makes things worse,
+  and reports its extra tokens.
+- **The harness stays general.** It never does task-specific unit checks
+  (fair play; [notes §6](competition-notes.md#6-the-harness-interface)).
+  The room-heat sum exists only in the test fixture.
+- The offline A/B may script a unit-error reply to show that arm B catches
+  it. That proves the wiring works, **not** that B scores better or that
+  we improved in the competition. A real pilot gets its own log.
+- Where a provider has no fixed seeds, pair the task and repetition
+  numbers, alternate which arm runs first, and report the randomness
+  honestly.
 
-## 3. Writeup schedule (aim: submitted by 3 Jan, 2 days early)
+**Pilot limits, per trial and identical across arms:** 30 minutes, 20
+tool calls, 24k cumulative input tokens and 4k output tokens. Cash cap
+**$0**. Run only while an included allowance remains and the cap can be
+enforced; otherwise make no call. These are short diagnostic runs, not
+full six-hour benchmark results.
 
-| Date | Writeup milestone |
+**Scale rule:** first we need a clean smoke run, a correctly formatted
+finish and a known cost. Then grow to 4-6 paired tasks only if B raises
+the repeated mean score, adds no new hard-constraint or format failures,
+and stays under a ceiling set in advance (suggested: B costs at most
+1.25x A; this is not permission to spend). Gains smaller than the
+run-to-run variation are inconclusive. Drop changes that hurt or cannot
+be reproduced, and do not keep sampling until a run looks good. A subset
+cannot support claims about all 29 dev tasks or the hidden set.
+
+## 4. Calendar
+
+| Dates | Owner and milestone |
 |---|---|
-| 12 Dec | Outline with the 5 criteria as headings; pick the walkthrough task for criterion 2 |
-| 19 Dec | Architecture diagram; first failure breakdown from the Phase 2 baseline |
-| 22 Dec | Score-vs-cost plot and the ablation table |
-| 29 Dec | Full draft under 2,000 words; cover image |
-| 1 Jan | Freeze the final commit; SHA at the top of the writeup |
-| 3 Jan | Submit on Kaggle; re-check `uv run python -m kit check ../pe-last-exam-agent` on the frozen SHA |
-| 5 Jan | Hard deadline, 23:59 UTC. Only fixes if something broke |
+| **3-5 Dec** | Implementer: offline fixture (item 1), readiness checklist and Writeup outline (item 2). Coordinator: bring the four owner decisions to the repo owner together, once. No installs or scored runs. |
+| **6-12 Dec** | Operator, only once the gates allow: set up one Linux dev slot; run the smoke, proxy and cancel checks; then the tiny pilot (item 3). **8 Dec checkpoint:** if the endpoint or resources are still missing, reforecast the calendar. Do not promise the old 12 Dec full baseline. |
+| **13-19 Dec** | Operator and analyst: one reference pass over all 29 dev tasks; repeat a small A/B subset; a second-model comparison aiming at all 29. Label unmeasured tasks, the actual judge and the coverage. Make the architecture and failure figures. |
+| **20-26 Dec** | Analyst: keep at most one supported improvement; repeat disputed pairs; measure 2-3 budget levels only if the allowance permits. Make the score-cost plot and the engineering walkthrough. **20 Dec checkpoint:** if lawful access or evidence is too thin, cut the scope explicitly. Never invent results or spend. |
+| **27 Dec-2 Jan** | Maintainer and writer: code freeze 29 Dec; full draft by 30 Dec. After `submission-release` is approved: a genuine final export, artifact check, clean rebuild and smoke test, the sponsored-model setting, the committed SHA and an access check. Every check runs on the actual frozen entry. |
+| **3 Jan** | Repo owner: submit by **12:00 UTC (17:30 IST)**; check the submitted state, the SHA and that the repo is reachable. |
+| **4-5 Jan** | Recovery buffer only. Any corrected commit needs the same checks and a matching Writeup SHA. No last-minute unmeasured feature. |
 
-## 4. Budget
-
-**Default: $0.** No paid API calls without the captain's written approval
-(see [`AGENTS.md`](../AGENTS.md#non-negotiables)).
-
-Costs per run of all 29 dev tasks, at the reference harnesses' list prices
-([notes §11.6](competition-notes.md#116-cost-and-feasibility-of-practice-under-copilot)):
-
-| Model | Per task | One run | Plan (2 baseline + ~6 ablation runs + 2 on a 2nd model) |
-|---|---:|---:|---:|
-| Gemini 3.8 Flash | about $2.4 | about $70 | about $700 |
-| Gemini 4 Hydrogen | about $3.8 | about $111 | about $1,100 |
-| Gemini 4 Neon | about $13 | about $377 | about $3,800 |
-
-Ways to cut this:
-- Run ablations on a subset of 8-10 tasks, not all 29. That is about a
-  third of the cost.
-- Start with `checks` tasks, which need no judge tokens.
-- Use Copilot credits where route B works (Pro+ = about 18 Hydrogen tasks
-  a month; notes §11.6).
-
-The Google Cloud $300 trial is **not a model funding option for us**.
-The exclusions and supported alternatives are in
-[notes §11.7](competition-notes.md#117-alternatives-and-their-costs).
-
-Compute: one local slot (6 CPUs, 16.25 GB). Tasks can take up to 6 hours
-each, so a full serial run can take days. Disk at the chosen install location: about 10 GB plus
-about 17 GB for each rubric world image built.
+**Dev slot setup (6-12 Dec, after `runtime-location`).** Upstream says
+that on Windows everything runs inside WSL 2, on the Linux file system,
+with `git config core.autocrlf input`
+([notes §9](competition-notes.md#9-development-environment)). Our plan:
+build the Linux toolbox (Debian, git, `uv`, Harbor 0.20.0, the upstream
+checkout) as a container on Docker Desktop, and run the same commands and
+done-checks inside it. WSL 2 only as a last resort. Give Docker
+at least 6 CPUs and 16.25 GB. Install `uv` and
+`uv tool install harbor==0.20.0 --with websockets`, and clone
+`google-research/ple` next to this repo. Done when
+`uv run python -m kit check sample_submissions/minimal` runs, the Harbor
+smoke task passes, and the proxy and cancel checks pass. Record disk use.
+`uv run python -m kit validate ../pe-last-exam-agent` checks only
+`submission.yaml` and needs no Docker; it does not replace the other
+checks.
 
 ## 5. How we measure progress
 
-- **Main number:** mean dev score across all tasks, averaged over at least
-  2 runs, with cost per task next to it.
-- **Noise rule** (from Gemma; notes §12): a change counts only if its mean
-  gain is bigger than the spread between our own repeated runs. Until we
-  measure that spread, treat gains under 0.03 as noise.
-- **Run log:** every evaluation run gets one row in `runs.md` (to be
-  created with the first run): date, git SHA, model, task set, judge,
-  number of runs, mean score, cost per task, tokens, wall time, notes.
-  Raw run outputs stay in a gitignored folder.
+- **Main number:** mean dev score, averaged over repeated runs, with cost
+  per task next to it.
+- **Noise:** a change counts only if its gain is bigger than the spread
+  between our own repeated runs on the same tasks. There is no fixed
+  cutoff, and measurements from other competitions are not PLE evidence.
+- **Run log:** every evaluator run gets one row in `runs.md` (created with
+  the first run): date, git SHA, model, task set, judge, number of runs,
+  mean score, cost per task, tokens, wall time, notes. No task text. Raw
+  run outputs stay in a gitignored folder.
+- **Ledger fields** for each trial (kept with the run log): date; entry,
+  kit and dataset revisions; arm, task ID and seed; model, judge and
+  reasoning level; the budget and actual input (including cache reads and
+  writes), output, cache-read and cache-write tokens; score, elapsed time,
+  API, format and validation errors; failure category. Uncached input is
+  input minus cache reads
+  ([kit `usage` definition](https://github.com/google-research/ple/blob/5cf736f/sample_submissions/taskbridge.py)).
+  Keep cash spent separate from organizer or list-price cost.
+- **Settings:** set budgets and reasoning level explicitly; do not inherit
+  a gateway's maximum. Never blindly retry an `HTTP 400`.
 - **Failure log:** for each failed task, a short category (wrong number,
   missing file, timeout, bad tool use, broke a hard constraint) without
-  task text. This feeds the writeup's failure figure.
+  task text. This feeds the Writeup's failure figure.
 
-## 6. Risks
+## 6. Writeup schedule (aim: submitted 3 Jan, 12:00 UTC)
+
+Section by section plan: [`writeup-outline.md`](writeup-outline.md).
+
+| Date | Writeup milestone |
+|---|---|
+| 3-5 Dec | Outline with the 5 criteria as headings (work item 2) |
+| 19 Dec | Architecture diagram; first failure breakdown from the 29-task reference pass; pick the walkthrough task |
+| 26 Dec | Score-vs-cost plot, ablation table, cross-model table, engineering walkthrough |
+| 30 Dec | Full draft under 2,000 words; cover image |
+| 2 Jan | Final checks on the frozen entry; SHA at the top of the Writeup |
+| 3 Jan | Submit on Kaggle by 12:00 UTC; check the submitted state |
+| 4-5 Jan | Buffer. Hard deadline 5 Jan, 23:59 UTC. Fixes only |
+
+## 7. Budget and resources
+
+**Default: $0 new spend.** No paid API calls without the repo owner's
+written approval (see [`AGENTS.md`](../AGENTS.md#non-negotiables)). No
+paid route is approved. Electricity and storage still have a cost.
+
+**Resource arithmetic (estimates, not promises).** One dev slot, run
+serially: 6 CPUs and 16.25 GB RAM. Images: about 10 GB of base images
+plus 12 rubric world images at about 17 GB each, so **214 GB** before
+overhead; allow **250-300 GB** for full coverage, and build only the
+images we need at first. Worst case, one pass over the 29 dev tasks takes
+**174 hours** plus setup and grading. Two models once: **348 hours (14.5
+days)**. Twice: **696 hours (29 days)**. So many unconditional full sweeps
+are not realistic.
+
+**Organizer reference numbers (theirs, not ours).** The organizers ran
+each model-harness pair three times at high or max reasoning
+([notes §10](competition-notes.md#10-state-of-the-art)):
+
+| Model and reference harness | Dev score, cost per task | Hidden score, cost per task |
+|---|---|---|
+| Gemini 4 Neon, hermes | 0.599, $13.01 | 0.525, $18.13 |
+| Gemini 4 Hydrogen, pi | 0.502, $3.82 | - |
+| Gemini 3.8 Flash, claude-code | 0.303, $2.43 | 0.272, $2.61 |
+
+These do not predict our scores or our bill. At those sizes, eight
+reference-sized runs would cost about **$19-$104**, and two 29-task
+passes at $2.43-$3.82 per task about **$141-$222**, before judges,
+retries and setup. Our pilot has lower caps, so its scores are not
+comparable. Real entitlements, prices and hard caps decide. Token cost is
+`(uncached input x input rate + cache reads x read rate + output x output rate) / 1,000,000`,
+plus judge-token cost. For cache writes, replace their normal input charge
+with their write charge.
+
+The Google Cloud $300 trial is **not a model funding option for us**
+([notes §11.7](competition-notes.md#117-alternatives-and-their-costs)).
+
+## 8. Risks
 
 | Risk | Effect | What we do |
 |---|---|---|
-| Copilot cannot act as the model (route B fails) | No free practice model | Captain picks a fallback (Q5); plan already assumes this is likely |
-| No approved spend | No scored dev runs, so no artifacts and no entry | Ask Q5 now; Phase 0 |
-| Docker and WSL 2 on this PC | 6 CPUs and 16.25 GB needed per slot; may be too tight | Check free resources in Step 1; run one slot |
-| Disk: 17 GB world images; this PC has only `C:` | The install location may fill, or no good location exists | Captain picks the location (Q3); build only images for tasks we run |
-| Slow runs (up to 6 hours per task) | Few runs before the deadline | Use short subsets; run overnight |
-| Rule ambiguity (dataset pledge, model switching) | Possible disqualification | Follow the staff rulings in notes §9; disclose every model and judge in the writeup |
-| Only 38 days | Rushed writeup | Writeup schedule starts 12 Dec |
+| No lawful compatible endpoint at $0 | No scored dev runs, so no artifacts and no entry | `model-access-budget` decision; offline work continues; 8 Dec checkpoint |
+| This PC cannot host a slot (Docker VM about 2 GB, little free RAM, only `C:`) | No dev runs here | `runtime-location` decision; one slot only; build only the images we need |
+| The toolbox may fail a kit stage on Docker Desktop (for example nested Docker or memory) | No dev slot on this PC | Free toolbox test first; then more Docker memory or another Linux machine; WSL 2 last |
+| Dataset terms not reviewed | Possible rule breach | `data-permission` decision before any task data is used |
+| Slow runs (up to 6 hours per task) | Few runs before the deadline | Short capped pilots; 20 Dec scope check |
+| Rule ambiguity (dataset pledge, model switching) | Possible disqualification | Follow the staff rulings in notes §9; disclose every model and judge in the Writeup |
+| 33 days left | Rushed Writeup | Outline now; code freeze 29 Dec; 4-5 Jan buffer |
 
-## 7. Questions for the captain
+## 9. Owner decisions
 
-1. **Rules:** will you join the competition and accept the rules on Kaggle
-   (your account has not yet)?
-2. **Data:** will you request Hugging Face access to the dataset and make
-   an `HF_TOKEN`?
-3. **Install:** may we install WSL 2, Docker Desktop, `uv` and Harbor,
-   and where? This PC has only a `C:` drive, so the install location is
-   pending your decision.
-4. **Copilot:** which Copilot plan are you on (Free, Pro, Pro+ or Max)?
-   Will you turn off training and set the extra-usage budget to $0?
-5. **Dev model and spend:** Copilot is unlikely to work as the dev model
-   (notes §11). Which fallback do you approve: a paid Gemini API key with
-   a monthly cap, or another eligible option from notes §11.7? The Google
-   Cloud trial cannot fund our model calls (§4). What is the spending cap?
-6. **Final model:** are you happy to aim for a cheap model (Hydrogen or
-   Flash) rather than the top-scoring Neon?
-7. **Team:** solo, or will you add teammates (up to 5)?
-8. **Licence:** MIT or Apache-2.0 for our code? (The rules allow either.)
+The repo owner's open decisions and every gate are in
+[`readiness.md`](readiness.md), grouped under `data-permission`,
+`runtime-location`, `model-access-budget` and `submission-release`.
+Reversible choices (the fixture, one slot, the small loop, pilot order,
+candidate models) are not owner decisions.
+
+## Later ideas
+
+Not on the critical path. Follow [§2](#2-how-we-work) for reviews and
+practice tests. Only one supported improvement is kept (20-26 Dec).
+
+- A tool-call and time budget, with a rule to produce the deliverable
+  early (Gemma agents edited late; notes §12).
+- Plan, then verify against the task's own checks before `done` (the
+  `plan-verify` sample is a starting point).
+- Cheap engineering helpers in `/opt/harness` (unit conversion, a
+  calculator, file readers for drawings and spreadsheets) that fit in
+  2 CPUs and 4 GB.
+- Context compaction tuned for 6-hour tasks.
+- Prompt caching to cut cost (Claude needs explicit cache breakpoints).
+- A Copilot-runtime harness (route B in
+  [notes §11.5](competition-notes.md#115-ways-copilot-could-fit-ranked)).
+  Unproven; removed from the critical path on 3 Dec.
+
+**Final freeze reminders:** switch `model_api` to the chosen
+`google-cloud/<id>`; produce root `artifacts/` with `eval/run.py`; run
+`kit check` and `kit artifacts`; respect the artifact limits
+([notes §2](competition-notes.md#2-what-we-must-submit)); add the
+`LICENSE` and ple-submission App access once `submission-release` is
+decided.
 
 ## Change log
 
@@ -229,3 +279,29 @@ about 17 GB for each rubric world image built.
 - 2026-11-28: documentation housekeeping. Separated final and dev model
   rules, clarified entry requirements and replaced repeated details with
   pointers to their owner sections. No evaluation run.
+- 2026-12-03: synced to the 3 Dec plan. Joined confirmed; Docker engine
+  works on this PC, WSL 2 not installed. New first three work items, pilot
+  limits, ledger, scale rule, calendar with 8 Dec and 20 Dec checkpoints,
+  resource arithmetic and organizer reference numbers. Added the review
+  and practice-test method. Phase 0 and the captain questions became
+  [`readiness.md`](readiness.md); the Writeup outline moved to 3-5 Dec.
+  Copilot spike and the fixed 0.03 noise cutoff dropped. No evaluation
+  run.
+- 2026-12-03: work item 1 updated to the design two model reviews passed
+  ("go, with changes"). Arm A is the kit's `minimal` sample with
+  `taskbridge.py`, not `custom-openai`; acceptance is now protocol and
+  robustness tests against a mock evaluator; the arm B gate is capped and
+  reversible; practice tests are qualitative only. No evaluation run.
+- 2026-12-03: WSL 2 not planned for this PC; dev tools to run in a Linux
+  toolbox container on Docker Desktop (free test under way); WSL 2 is a
+  last-resort fallback. No evaluation run.
+- 2026-12-04: removed personal account and allowance attribution from the
+  Copilot notes. Corrected artifact manifest mismatches to warnings with
+  grading as is, distinct from possible fair-play disqualification. Gate
+  status and planned work are unchanged. No evaluation run.
+- 2026-12-04: clarified ledger token totals and cost accounting so cache
+  reads and writes are charged once at their own rates. Gate status and
+  planned work are unchanged. No evaluation run.
+- 2026-12-07: replaced conflicting review and practice-test timing
+  summaries with pointers to §2. Gate status and planned work are
+  unchanged. No evaluation run.

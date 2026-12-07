@@ -2,7 +2,9 @@
 
 Distilled reference so a future session does not have to re-read every
 official page. Every fact below links to its source. Sources were read on
-27-28 Nov 2026 unless a line says otherwise. Facts can change. When a
+27-28 Nov 2026 unless a line says otherwise; lines marked "3 Dec" were read
+on 3 Dec 2026, upstream files at the pinned `ple` revision
+[`5cf736f`][ple-pin] (main on 23 Nov 2026). Facts can change. When a
 source changes, update this file in the same change (see
 [`AGENTS.md`](../AGENTS.md#keep-in-sync-always-update)).
 
@@ -12,11 +14,13 @@ GitHub repo (with dev-set `artifacts/`) are both due then
 shows `2027-01-05 23:59:59`). Competition slug:
 `physical-engineerings-last-exam`.
 
-**Our entry status (28 Nov 2026).** The Kaggle CLI reports
-`userHasEntered False` for the captain's account. So the captain has **not
-joined or accepted the rules yet**. Each person needs their own Kaggle
-account and accepts for themselves ([Rules][k-rules]). This GitHub repo is
-private.
+**Our entry status (3 Dec 2026).** The repo owner **has joined**. The
+Kaggle CLI (`python -m kaggle competitions list -s
+physical-engineerings-last-exam --format json`) shows
+`userHasEntered: true` and `deadline: 2027-01-05T23:59:59` (it showed
+`False` on 28 Nov). Each person needs their own Kaggle account and
+accepts for themselves ([Rules][k-rules]). This GitHub repo is private.
+Gates still open are in [`readiness.md`](readiness.md).
 
 Main sources, used by short name below:
 
@@ -39,8 +43,15 @@ Main sources, used by short name below:
 - **Dates** ([Timeline][k-timeline]): start 9 Nov 2026. Final submission
   5 Jan 2027. Stage 1 judging done 19 Jan 2027 (top 100 advance). Stage 2
   done and winners announced 26 Jan 2027. All at 23:59 UTC.
+- **Join and team-merger deadline** (3 Dec): the Timeline publishes no
+  separate one. The Rules refer to an "Entry Deadline" whose date we did
+  not confirm ([Timeline][k-timeline]; [Rules][k-rules]). It no longer
+  matters for us: the repo owner has already joined.
 - **Teams**: at most 5 people. One submission per team. Team mergers are
   allowed ([Rules][k-rules]).
+- **Eligibility** (3 Dec): one account per person. Age, residency and
+  export-control rules apply, and employer consent where needed. Joining
+  does not by itself prove prize eligibility ([Rules][k-rules]).
 - **Prizes**: 1st $250,000, 2nd $100,000, 3rd $50,000 ([Rules][k-rules]).
 - **No private code sharing** outside the team. Public sharing on the forum
   is fine ([Rules][k-rules]).
@@ -52,8 +63,10 @@ Main sources, used by short name below:
   CC BY 4.0 for the writeup and docs ([Rules][k-rules] §5 "Winners'
   License"). The committed repo must
   carry an Apache-2.0 or MIT `LICENSE`
-  ([Submission Requirements][k-overview]). We have no `LICENSE` yet; see
-  [`plan.md`](plan.md#7-questions-for-the-captain).
+  ([Submission Requirements][k-overview]). The Rules summary names
+  Apache-2.0; the detailed clause also allows MIT (3 Dec). We have no
+  `LICENSE` yet; it is the `submission-release` decision in
+  [`readiness.md`](readiness.md#submission-release).
 
 ## 2. What we must submit
 
@@ -72,14 +85,28 @@ One **Kaggle Writeup** and one **GitHub commit**
   `uv run python eval/run.py ../pe-last-exam-agent`. It must pass
   `uv run python -m kit check ../pe-last-exam-agent` and
   `uv run python -m kit artifacts ../pe-last-exam-agent`. Run these from
-  the upstream `ple` checkout in WSL, with this entry repo next to it
+  the upstream `ple` checkout on Linux (this PC's plan: §9), with this
+  entry repo next to it
   ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
   The server can use any language; `serve` names its command
-  ([`kit/README.md`][ple-kit]). Our planned entry files are in
-  [plan Step 2](plan.md#phase-1---first-three-dispatchable-steps).
+  ([`kit/README.md`][ple-kit]). The kit does not require Python or any
+  particular file names. Our entry starts from the kit's `minimal` sample
+  and its `taskbridge.py` ([plan §3](plan.md#3-first-three-work-items)).
+- `uv run python -m kit validate ../pe-last-exam-agent` checks
+  `submission.yaml` only and needs no Docker. It does not replace
+  `kit check` or `kit artifacts` (3 Dec; [pinned `kit/README.md`][ple-kit-pin]).
 - `artifacts/`: an unpacked folder, at most 512 MiB and 10,000 files. No
   Git LFS and no symlinks ([Evaluation][k-overview]). Repo history must
   stay under 1 GiB ([Guide][guide]).
+- Per task (checked 4 Dec 2026; [pinned `docs/artifacts.md`][ple-artifacts-pin]): one
+  task folder at most 256 MiB and 2,000 deliverable files; one deliverable
+  file at most 95 MiB. A commit with no dev task holding usable artifacts
+  is refused rather than scored 0. A manifest mismatch, including
+  artifacts edited after export, gives a warning; the artifacts are then
+  graded as is. This is not permission to hand-edit exported artifacts.
+  Never hand-edit them or let the harness read them during a build or run.
+  Fair-play violations can lead to disqualification
+  ([pinned `docs/rules.md`][ple-rules-pin]).
 - A **private** repo must install the
   [ple-submission GitHub App](https://github.com/apps/ple-submission/installations/new)
   and be made public when the competition closes ([Submission
@@ -117,15 +144,19 @@ From the [Evaluation][k-overview] tab unless noted:
 - **56 hidden tasks**: 6 Structural, 9 Civil, 18 Electrical, 23 Mechanical.
 - **Build**: the evaluator clones our commit and runs `install` once in a
   `debian:bookworm` container. Limit: 30 minutes; `/opt/harness` at most
-  2 GiB compressed.
+  2 GiB compressed and 8 GiB unpacked. Internet is available only during
+  `install` (3 Dec; [pinned `kit/README.md`][ple-kit-pin]).
 - **Smoke test**: `serve` must bind `0.0.0.0:$PORT` within 120 s, write a
   test file and send `done`.
 - **Reproducibility**: it grades our committed dev `artifacts/` and re-runs
   a random dev sample live. Entries that fail this, or hard-code outputs,
   are disqualified.
-- **Per task**: an isolated container with 2 CPUs, 4 GB RAM, read-only
-  `/opt/harness`, a writable 1 GB `/tmp` and `$HOME`, and **6 hours**,
-  over a WebSocket. A task with no `done` or `error` frame scores 0.
+- **Per task**: our serve container gets 2 CPUs, 4 GB RAM, 512
+  processes, a read-only root and `/opt/harness`, a writable 1 GB `/tmp`
+  and `$HOME`, and **6 hours**, over a WebSocket. The task container is
+  separate, with its own resources (3 Dec;
+  [pinned `kit/README.md`][ple-kit-pin]; §9). A task with no `done` or
+  `error` frame scores 0.
 - **Grading**: verification scripts for numbers, CAD/IFC geometry and
   constraints. An LLM judge (Claude Opus 5.5) for open-ended work. Each
   task scores 0.0-1.0.
@@ -138,8 +169,10 @@ From the [Evaluation][k-overview] tab unless noted:
   **at least 0.138**. Ties break on the Stage 1 score, then the earlier
   submission.
 - **Faults**: evaluator faults and sponsored-endpoint rate limits or
-  outages are retried with no penalty. `HTTP 400` responses, crashes and
-  timeouts count against us.
+  outages are retried with no penalty. `HTTP 400` responses, crashes,
+  timeouts and exhausting our own resources (for example the egress
+  proxy's 256 MiB memory) count against us (3 Dec;
+  [pinned `docs/protocol.md`][ple-protocol-pin]).
 - **Network**: in Stage 2 the proxy blocks custom API keys, outside model
   servers and web search. Google pays for the model.
 
@@ -157,8 +190,10 @@ and how cache writes and retries are costed ([759266][f759266]).
 The submission's `model_api` must name one of **11** `google-cloud/<id>`
 models ([Evaluation][k-overview]; [`docs/models.md`][ple-models]). Gemini 4
 Carbon, Neon and Hydrogen were added after launch. Some text still says "8
-models" (the Evaluation tab's "Minimum Requirements" line). The model table
-itself lists 11.
+models" (the Evaluation tab's "Minimum Requirements" line, and the
+organizer [Guide][guide] on 3 Dec). The model table itself lists 11, and
+so does the Kaggle Overview on 3 Dec. Not every model on the research
+leaderboard is an eligible final model.
 
 Prices per million tokens, **fixed for the whole competition** (Addison
 Howard, forum [761530][f761530], 24 Nov 2026):
@@ -204,8 +239,10 @@ From the [Guide][guide], the [Agents][agents] page and the
   requests `exec`, `read_file`, `write_file` and `http` (MCP only), up to 8
   at once. Frames are up to 16 MiB; file content is base64. One-way
   messages: `log`, `usage`, `done{final_message}`, `error`. On `cancel` the
-  harness must still send `done`. More than 20 malformed frames end the
-  session ([Agents][agents]).
+  harness must still send `done`; the evaluator keeps the WebSocket open
+  for up to 10 seconds for it (3 Dec;
+  [pinned `docs/protocol.md`][ple-protocol-pin]). More than 20 malformed
+  frames end the session ([Agents][agents]).
 - **Fair play** ([`docs/rules.md`][ple-rules]): no hard-coded answers, no
   reading graders or our own artifacts during a run, no bypassing the
   egress proxy, no provider-hosted tools (they return `400`). Never log or
@@ -226,7 +263,9 @@ From the [Guide][guide], the [Agents][agents] page and the
   specs and local services, and no internet ([Leaderboard][lb-dev]).
 - Grading types: `checks` (scripts), `rubric` (LLM judge) and
   `checks-judge` (both) ([`docs/rules.md`][ple-rules]). Across all 85
-  tasks: 29 automatic, 42 judge, 14 both ([Data][k-data]).
+  tasks: 29 automatic, 42 judge, 14 both ([Data][k-data]). The 29 dev
+  tasks: 12 `checks`, 14 `rubric`, 3 both (3 Dec; public [HF dataset][hf]
+  card). Pure `checks` tasks need no judge.
 - Constraint tasks score `s = 0.4p + 0.6·G·O′`. Here `p` is the share of
   checks passed, `G` is a hard-constraint gate (breaking any hard
   constraint caps the item at 0.4), and `O′` is the objective compared with
@@ -251,7 +290,14 @@ From the [Guide][guide], the [Agents][agents] page and the
   to it. `kaggle competitions files` lists only a 55-byte `NOTE.md`.
 - Access needs a Hugging Face account, an access request and an
   `HF_TOKEN` ([`eval/README.md`][ple-eval]). We do not know whether the
-  captain has asked for access.
+  repo owner has asked for access.
+- On 3 Dec the signed-out [HF dataset][hf] card did not show the full
+  current access conditions, so the pledge above is the 28 Nov record, not
+  a fresh check. The repo owner reviews the current conditions himself
+  (`data-permission` in [`readiness.md`](readiness.md#data-permission)).
+- The required `artifacts/` do not permit publishing dataset files or
+  transcripts. Review figure excerpts and any optional trajectories before
+  release.
 - The organizers encourage testing open-source models on PLE (Rujun Han,
   forum [757453][f757453], 10 Nov). A thread asking what the "not expose"
   pledge covers ([762225][f762225], 27 Nov) has no answer yet.
@@ -273,14 +319,29 @@ From [`eval/README.md`][ple-eval] and [`docs/local-models.md`][ple-local]:
 - Each parallel slot needs **6 CPUs and 16.25 GB RAM** for the full dev set
   (task container 2-4 CPUs and 4-12 GB; serve and egress containers 2 CPUs
   and 4.25 GB).
-- On Windows, everything must run inside **WSL 2**, on the Linux file
-  system, with `git config core.autocrlf input`. Docker Desktop needs at
-  least 6 CPUs and 16.25 GB.
+- Upstream says that on Windows everything runs inside **WSL 2**, on the
+  Linux file system, with `git config core.autocrlf input`. Docker Desktop
+  needs at least 6 CPUs and 16.25 GB.
+- Why (accessed 4 Dec 2026): clones made with Git for Windows or kept on
+  `/mnt/c` often set `core.symlinks=false`, which `kit check` refuses, and
+  `core.autocrlf=true`, which turns shell scripts to CRLF line endings
+  that break under Linux `bash` ([`eval/README.md`][ple-eval-pin]). `kit`
+  keeps `0755`/`0644` file modes and builds on the local Docker daemon
+  ([`kit/README.md`][ple-kit-pin]).
+- **Our plan for this PC:** run the same Linux tools (git, `uv`, Harbor
+  0.20.0, the `kit`, the upstream checkout) inside one Linux container on
+  Docker Desktop, the "Linux toolbox". It is being tested at no cost.
+  WSL 2 is not planned; it is a last-resort fallback for the repo owner.
 - Worst case, one serial run of all 29 tasks at 6 hours each is 174 hours.
-- **This PC**: Docker is not installed, and nothing has been installed for
-  this project. The PC has only a `C:` drive, and the captain does not
-  normally install software on `C:`. So the install location is pending a
-  captain decision.
+- **This PC** (checked 3 Dec): Docker Desktop 4.101.0 is installed and its
+  engine works (Hyper-V engine; `docker run hello-world` passed). Its VM
+  has about 2 GB memory by default, far below one slot's 16.25 GB, and
+  little RAM was free when checked. WSL 2 is not installed and not
+  planned (see above). The PC has only a `C:` drive. Where images go
+  (about 214-300 GB) and how much memory Docker gets wait on the repo owner
+  (`runtime-location` in [`readiness.md`](readiness.md#runtime-location)).
+  This PC reports only an integrated AMD GPU; the 8 GB GPU in §11.7 is on
+  a separate laptop.
 
 ### Using a model of our own (local runs only)
 
@@ -316,7 +377,9 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
 - Making artifacts on a cheaper model and then switching `model_api` is
   accepted. Document both models in the writeup, and make sure the harness
   speaks the target model's API format (Addison Howard, [761330][f761330],
-  24 Nov).
+  24 Nov). Older kit wording on artifact and model consistency predates
+  this ruling (3 Dec). Keep the real provenance of every artifact and never
+  relabel outputs as coming from another model.
 - A personal subscription may serve the listed model. Entrants are asked
   to turn off provider training and data-sharing toggles (Arijit Ray,
   [757453][f757453], 19 Nov).
@@ -370,11 +433,11 @@ Other public work:
   [givemehat/ple-harness](https://github.com/givemehat/ple-harness) (not
   reviewed; licence not checked).
 
-## 11. Can our GitHub Copilot subscription be the dev model?
+## 11. Can a GitHub Copilot subscription be the dev model?
 
-The captain decided that practice and development model calls should use
-the GitHub Copilot subscription on his personal account (Vikas18597), not
-paid API keys. Here is what the evidence says.
+The plan is to use an existing GitHub Copilot subscription for practice
+and development model calls rather than paid API keys. Here is what the
+evidence says.
 
 ### Short answer
 
@@ -493,18 +556,16 @@ add its own prompt and tool overhead, so treat these as rough.
 
 - Pro ($15 of credits) covers about 4 Hydrogen tasks or about 12
   promo-Flash tasks a month. Max ($200) covers about 52 Hydrogen tasks.
-- Before the deadline we get the rest of November's credits plus the
-  December and January resets.
 - The rubric judge also costs tokens and cannot come from Copilot (it
   needs an endpoint). Start with the script-graded `checks` tasks, or use
   a disclosed local judge (§9).
-- We do not know the captain's Copilot plan (open question).
 
 **Verdict:** Copilot alone cannot produce the scored dev runs, the 2-model
 comparison or the committed `artifacts/` at a useful scale. If route B
 works, it *can* pay for small single-model experiments on Flash or
-Hydrogen. So the plan tests route B early and asks the captain to pick a
-fallback.
+Hydrogen. Since 3 Dec the plan keeps route B off the critical path; a
+lawful compatible endpoint is the `model-access-budget` gate in
+[`readiness.md`](readiness.md#model-access-budget).
 
 ### 11.7 Alternatives and their costs
 
@@ -520,7 +581,9 @@ fallback.
 ## 12. Lessons from our Gemma competition that transfer
 
 From our earlier agent-harness entry,
-[Vikas18597/gemma-dev-agent](https://github.com/Vikas18597/gemma-dev-agent):
+[Vikas18597/gemma-dev-agent](https://github.com/Vikas18597/gemma-dev-agent).
+These are lessons for how we work, not PLE evidence; their numbers do not
+set PLE thresholds:
 
 - **Run-to-run noise is large.** Our own runs spread by ±11 solved bugs
   out of 280. So we compared the means of at least two runs, and only
@@ -551,7 +614,7 @@ The task brief listed facts from an earlier, unverified skim. Results:
 | No internet at runtime; 2 CPUs, 4 GB RAM, 6 hours per task | Correct (plus read-only `/opt/harness` and 1 GB writable `/tmp` and `$HOME`) | [Evaluation][k-overview] |
 | Dev set 29 tasks; 956 MB dataset on Hugging Face | Correct (955,890,108 bytes; gated) | §8 |
 | Dev leader about 0.599 at about $13 per task | Correct: Gemini 4 Neon with hermes, 0.599 at $13.01 on dev. On the hidden set the same pair scores 0.525 at $18.13 | [Leaderboard][lb-dev] |
-| Development needs Docker and 6 CPUs / 16 GB RAM per slot | Correct (16.25 GB; plus WSL 2 on Windows) | §9 |
+| Development needs Docker and 6 CPUs / 16 GB RAM per slot | Correct (16.25 GB). Upstream adds WSL 2 on Windows; we plan a Linux toolbox container instead, §9 | §9 |
 | Open forum question on practice with a self-hosted or cheaper model | Now answered: allowed, if the writeup says so | [757726][f757726], [761330][f761330] |
 
 [k-overview]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview
@@ -568,7 +631,13 @@ The task brief listed facts from an earlier, unverified skim. Results:
 [ple-rules]: https://github.com/google-research/ple/blob/main/docs/rules.md
 [ple-eval]: https://github.com/google-research/ple/blob/main/eval/README.md
 [ple-kit]: https://github.com/google-research/ple/blob/main/kit/README.md
+[ple-eval-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/eval/README.md#platform-notes
 [ple-samples]: https://github.com/google-research/ple/tree/main/sample_submissions
+[ple-pin]: https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+[ple-kit-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/kit/README.md
+[ple-artifacts-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/artifacts.md
+[ple-rules-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/rules.md
+[ple-protocol-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/protocol.md
 [template]: https://github.com/physical-engineerings-last-exam/submission-template
 [hf]: https://huggingface.co/datasets/google/physical-engineerings-last-exam
 [f757453]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/757453

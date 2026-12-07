@@ -8,11 +8,11 @@ knowledge: rules, commands and sharp edges that should travel with the code.
 Our entry in the Kaggle **Agent Harness on Physical-Engineering's Last
 Exam** competition (`physical-engineerings-last-exam`, deadline
 **2027-01-05 23:59 UTC**). We build a harness (`submission.yaml`,
-`serve.py`, `harness.py`) that the official evaluator runs on engineering
+`serve.py`, `taskbridge.py`) that the official evaluator runs on engineering
 tasks. Only planning docs exist so far. Read
 [`docs/competition-notes.md`](docs/competition-notes.md) before changing
-anything that affects the entry; it is the cited spec. Status, phases and
-budget: [`docs/plan.md`](docs/plan.md). The official kit, evaluator and
+anything that affects the entry; it is the cited spec. Status, work items
+and budget: [`docs/plan.md`](docs/plan.md). The official kit, evaluator and
 samples live upstream in
 [google-research/ple](https://github.com/google-research/ple), not here.
 
@@ -35,12 +35,16 @@ samples live upstream in
 - **No private code sharing outside the team** (Kaggle rules). Do not route
   Copilot through unofficial proxies (notes §11.5).
 - Never accept the competition rules or dataset terms on the captain's
-  behalf.
+  behalf. Check [`docs/readiness.md`](docs/readiness.md) before any step
+  that uses task data, installs, spends or publishes.
+- Follow the review and practice-test method in
+  [`docs/plan.md` §2](docs/plan.md#2-how-we-work).
 
 ## Commands
 
-None in this repo yet. Upstream, from a `google-research/ple` checkout
-inside WSL 2, with this entry repo next to it:
+None in this repo yet. Upstream, from a `google-research/ple` checkout on
+Linux (on this PC, inside the Linux toolbox container), with this entry
+repo next to it:
 
 ```sh
 uv run python -m kit check ../pe-last-exam-agent        # entry validity
@@ -54,11 +58,15 @@ with `--env-file` from a gitignored file.
 
 ## Sharp edges
 
-- Dev runs need Docker, WSL 2 (Linux file system, `core.autocrlf input`) and
-  6 CPUs / 16.25 GB RAM per slot; rubric world images are about 17 GB each
-  (notes §9). This PC has only a `C:` drive and the captain avoids
-  installing there; the install location is pending a captain decision.
-  Install nothing until he decides.
+- Dev runs need Linux files (symlinks, LF line endings, file modes), a
+  local Docker engine and 6 CPUs / 16.25 GB RAM per slot; rubric world
+  images are about 17 GB each (notes §9). Upstream runs Windows work
+  inside WSL 2. Here WSL 2 is not planned (last-resort fallback); the same
+  tools are being tested in a Linux toolbox container on Docker Desktop.
+  Its VM has about 2 GB memory and there is only a `C:` drive. Nothing
+  gets installed on Windows; the toolbox test only downloads Linux images
+  into Docker. Memory and image storage wait for `runtime-location`
+  ([`docs/readiness.md`](docs/readiness.md)).
 - The serve container can reach **one** model host only, and the proxy
   drops connections silent for 30 minutes (notes §6, §9). Bypassing it is
   forbidden.
@@ -92,6 +100,7 @@ change**:
 
 - `docs/plan.md`: status, decisions, the "Last updated" line and the
   change log.
+- `docs/readiness.md`: gate labels and evidence when a gate changes.
 - `docs/competition-notes.md`: facts about the competition, the harness or
   the scorer, each with a source link.
 - `runs.md`: one row per evaluation run (date, SHA, model, tasks, judge,
