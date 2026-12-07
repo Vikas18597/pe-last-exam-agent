@@ -98,12 +98,15 @@ One **Kaggle Writeup** and one **GitHub commit**
 - `artifacts/`: an unpacked folder, at most 512 MiB and 10,000 files. No
   Git LFS and no symlinks ([Evaluation][k-overview]). Repo history must
   stay under 1 GiB ([Guide][guide]).
-- Per task (3 Dec; [pinned `docs/artifacts.md`][ple-artifacts-pin]): one
+- Per task (checked 4 Dec 2026; [pinned `docs/artifacts.md`][ple-artifacts-pin]): one
   task folder at most 256 MiB and 2,000 deliverable files; one deliverable
   file at most 95 MiB. A commit with no dev task holding usable artifacts
-  is refused rather than scored 0; artifacts edited after export are
-  refused. Never hand-edit exported artifacts, and the harness must never
-  read them during a run.
+  is refused rather than scored 0. A manifest mismatch, including
+  artifacts edited after export, gives a warning; the artifacts are then
+  graded as is. This is not permission to hand-edit exported artifacts.
+  Never hand-edit them or let the harness read them during a build or run.
+  Fair-play violations can lead to disqualification
+  ([pinned `docs/rules.md`][ple-rules-pin]).
 - A **private** repo must install the
   [ple-submission GitHub App](https://github.com/apps/ple-submission/installations/new)
   and be made public when the competition closes ([Submission
@@ -430,11 +433,11 @@ Other public work:
   [givemehat/ple-harness](https://github.com/givemehat/ple-harness) (not
   reviewed; licence not checked).
 
-## 11. Can our GitHub Copilot subscription be the dev model?
+## 11. Can a GitHub Copilot subscription be the dev model?
 
-The captain decided that practice and development model calls should use
-the GitHub Copilot subscription on his personal account (Vikas18597), not
-paid API keys. Here is what the evidence says.
+The plan is to use an existing GitHub Copilot subscription for practice
+and development model calls rather than paid API keys. Here is what the
+evidence says.
 
 ### Short answer
 
@@ -553,8 +556,6 @@ add its own prompt and tool overhead, so treat these as rough.
 
 - Pro ($15 of credits) covers about 4 Hydrogen tasks or about 12
   promo-Flash tasks a month. Max ($200) covers about 52 Hydrogen tasks.
-- Before the deadline we get the rest of November's credits plus the
-  December and January resets.
 - The rubric judge also costs tokens and cannot come from Copilot (it
   needs an endpoint). Start with the script-graded `checks` tasks, or use
   a disclosed local judge (§9).
@@ -635,6 +636,7 @@ The task brief listed facts from an earlier, unverified skim. Results:
 [ple-pin]: https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
 [ple-kit-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/kit/README.md
 [ple-artifacts-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/artifacts.md
+[ple-rules-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/rules.md
 [ple-protocol-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/protocol.md
 [template]: https://github.com/physical-engineerings-last-exam/submission-template
 [hf]: https://huggingface.co/datasets/google/physical-engineerings-last-exam

@@ -1,7 +1,7 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-03 (synced to the 3 Dec plan).**
-Deadline: **2027-01-05, 23:59 UTC** (33 days from today). Our own target
+**Last updated: 2026-12-04 (review corrections to the 3 Dec plan).**
+Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
 [`competition-notes.md`](competition-notes.md). Gates and owner decisions
@@ -292,3 +292,7 @@ decided.
 - 2026-12-03: WSL 2 not planned for this PC; dev tools to run in a Linux
   toolbox container on Docker Desktop (free test under way); WSL 2 is a
   last-resort fallback. No evaluation run.
+- 2026-12-04: removed personal account and allowance attribution from the
+  Copilot notes. Corrected artifact manifest mismatches to warnings with
+  grading as is, distinct from possible fair-play disqualification. Gate
+  status and planned work are unchanged. No evaluation run.
