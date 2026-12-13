@@ -42,8 +42,9 @@ samples live upstream in
 
 ## Experiment protocol (A/B prompt and harness changes)
 
-Every prompt or harness experiment follows the finalized **v2.1.0**
-protocol in [`docs/experiment-architecture.md`](docs/experiment-architecture.md).
+Every prompt or harness experiment follows the frozen **v2.1.0** protocol
+and its **v2.2.1** amendments in
+[`docs/experiment-architecture.md`](docs/experiment-architecture.md).
 Key operating rules:
 
 - **Frozen control & pre-score freeze (`CHK-1`):** Keep the control prompt
@@ -70,12 +71,12 @@ Key operating rules:
   lock recovery) and verify live Docker `MemAvailable` leaves
   `>= 1024 MiB` free after reserving the verifier and other containers'
   headroom.
-- **Failure classification & retries (`CHK-4`):** Classify runs strictly
+- **Failure classification & retries (`CHK-4`, amended by `v2.2.1` `R1`/`R2`/`R4` below):** Classify runs strictly
   top-to-bottom. Only positive transport, pre-exec Docker daemon or
-  verifier-harness evidence, or `OOMKilled == true`, qualifies as
-  `infra_failure_*` (regardless of partial output files); cap at `1`
-  same-concurrency retry with append-only ledger supersession, marking
-  persistent failure `MISSING_INFRA_UNRESOLVED`
+  verifier-harness evidence, or `OOMKilled == true` (non-solver under `R4`),
+  qualifies as `infra_failure_*` (regardless of partial output files); cap
+  at `1` same-concurrency retry with append-only ledger supersession,
+  marking persistent failure `MISSING_INFRA_UNRESOLVED`
   (never imputed as `0.0`). `solver_timeout`, `solver_failure_output_token_ceiling`
   and `solver_failure_zero_deliverables` are **solver failures** (scored,
   never retried as infra). In the container tool bridge, only read-only
@@ -100,6 +101,18 @@ Key operating rules:
   rubric tasks stay disabled for A/B testing until the judge passes
   calibration (`ICC(2,1) >= 0.85`, flip rate `<= 5%`, anchored
   `MAE <= 0.05`, `N >= 20`, judge model disjoint from solver models).
+- **`v2.2.1` bench amendments & idea intake:** Retryable Attempt 1 infra
+  failures re-run **both** arms together inside `<= 5.0 s` (`R2`);
+  verified pre-first-turn startup/transport disconnects retry as infra
+  while observed model mismatches still fail closed (`R1`); solver-caused
+  container OOM during solving scores `0.0` while host/daemon/verifier OOM
+  retries as infra (`R4`). Idea Intake changes one lever per hashed Idea
+  Card with deterministic guard/fresh-validation cells, leakage linting,
+  CAS control-epoch rollover, and mandatory tool-free 3-Model Decision
+  Council receipts (`claude-opus-5.5`, `gemini-4-neon`, `gpt-6.2-astra`)
+  logged before promotions, holdout confirmation/rollbacks, or spec
+  changes. Paid spend (`> $0`), Kaggle submissions, integrity overrides,
+  and destructive actions remain repo-owner-only.
 - **Score labels:** Never call a practice or proxy score an official dev or
   leaderboard score.
 
