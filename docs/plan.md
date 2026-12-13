@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-07 (documentation housekeeping).**
+**Last updated: 2026-12-13 (documented v2.1.0 experiment architecture).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -150,6 +150,12 @@ checks.
 
 ## 5. How we measure progress
 
+- **Experiment protocol:** paired A/A and A/B experiments follow the
+  finalized v2.1.0 architecture in
+  [`experiment-architecture.md`](experiment-architecture.md) (frozen
+  controls, concurrency matching, capacity guards, failure taxonomy,
+  score reconstruction, noise floor `tau`, confirmation repeats, holdout
+  isolation and judge calibration).
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
 - **Noise:** a change counts only if its gain is bigger than the spread
@@ -305,3 +311,7 @@ decided.
 - 2026-12-07: replaced conflicting review and practice-test timing
   summaries with pointers to §2. Gate status and planned work are
   unchanged. No evaluation run.
+- 2026-12-13: documented the finalized v2.1.0 paired experiment
+  architecture in [`experiment-architecture.md`](experiment-architecture.md)
+  and added concise operating rules to [`AGENTS.md`](../AGENTS.md). Gate
+  status and planned work are unchanged. No evaluation run.
