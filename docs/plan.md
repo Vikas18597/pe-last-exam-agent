@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-13 (documented v2.1.0 experiment architecture).**
+**Last updated: 2026-12-13 (aligned experiment arm labels with v2.1.0).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -79,18 +79,18 @@ first idea reviewed. On 3 Dec both reviewers said "go, with changes";
 |---|---|---|---|
 | 1 | 3-4 Dec; implementer | **Offline fixture with a verify-before-done gate.** Arms A and B (below), a local mock evaluator that checks frames with the kit's stdlib-only `kit/protocol.py`, and a scripted fake model. The invented room-heat sum `0.10 kg/s x 1000 J/(kg K) x 5 K = 500 W = 0.5 kW` is only test data. No PLE inputs, network, real model calls or new packages. | Protocol and robustness tests pass: only valid frames are sent; a cancel still ends with `done` and a summary within 10 s; a failed file write is reported, not a crash; several sessions at once without deadlock; an MCP stub works; model errors back off on 429 and 5xx and never resend an unchanged 400; per-model request rules hold (for example Claude rejects `temperature`, Gemini rejects `max` effort); usage totals are correct. Cap: one workday. Passing is a mock/smoke result, **not a PLE score**. |
 | 2 | 4-5 Dec; implementer and coordinator | **Readiness checklist and Writeup outline:** [`readiness.md`](readiness.md) and [`writeup-outline.md`](writeup-outline.md). Needs no environment work. | Every gate labelled confirmed, unknown or held; no task data exposed. If not done by 5 Dec, continue fixture and documentation only. |
-| 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks. Arm A is our reference harness. Arm B adds **only** a deliverable-verification gate. Same task revision, model, settings and budgets; paired seeds where supported. | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**, run one at a time. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
+| 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks. Arm B is our frozen reference harness (`ctrl`). Arm A (`treat`) adds **only** a deliverable-verification gate. Same task revision, model, settings and budgets; paired seeds where supported. | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**, run one at a time. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
 
 Notes on the work items:
 
-- **Arm A** is our copy of the kit's
+- **Arm B (`ctrl`, frozen control)** is our copy of the kit's
   [`minimal` sample](https://github.com/google-research/ple/tree/main/sample_submissions/minimal),
   reusing the official `sample_submissions/taskbridge.py` for the protocol
   (both Apache-2.0; keep their notices). We do not adapt `custom-openai`
   and do not rebuild the protocol. The entry sits at this repo's root, not
   a subfolder. The kit does not require Python or particular file names
   ([notes §2](competition-notes.md#2-what-we-must-submit)).
-- **Arm B** is the same code with only the verify-before-done gate
+- **Arm A (`treat`, candidate)** is the same code with only the verify-before-done gate
   switched on. The gate runs cheap file checks first, then at most a
   small, capped number of model fix rounds. It skips when time is short,
   keeps a copy of the files and restores it if a fix makes things worse,
@@ -98,8 +98,8 @@ Notes on the work items:
 - **The harness stays general.** It never does task-specific unit checks
   (fair play; [notes §6](competition-notes.md#6-the-harness-interface)).
   The room-heat sum exists only in the test fixture.
-- The offline A/B may script a unit-error reply to show that arm B catches
-  it. That proves the wiring works, **not** that B scores better or that
+- The offline A/B may script a unit-error reply to show that arm A catches
+  it. That proves the wiring works, **not** that A scores better than B or that
   we improved in the competition. A real pilot gets its own log.
 - Where a provider has no fixed seeds, pair the task and repetition
   numbers, alternate which arm runs first, and report the randomness
@@ -112,10 +112,10 @@ enforced; otherwise make no call. These are short diagnostic runs, not
 full six-hour benchmark results.
 
 **Scale rule:** first we need a clean smoke run, a correctly formatted
-finish and a known cost. Then grow to 4-6 paired tasks only if B raises
-the repeated mean score, adds no new hard-constraint or format failures,
-and stays under a ceiling set in advance (suggested: B costs at most
-1.25x A; this is not permission to spend). Gains smaller than the
+finish and a known cost. Then grow to 4-6 paired tasks only if A raises
+the repeated mean score over B, adds no new hard-constraint or format failures,
+and stays under a ceiling set in advance (suggested: A costs at most
+1.25x B; this is not permission to spend). Gains smaller than the
 run-to-run variation are inconclusive. Drop changes that hurt or cannot
 be reproduced, and do not keep sampling until a run looks good. A subset
 cannot support claims about all 29 dev tasks or the hidden set.
@@ -315,3 +315,7 @@ decided.
   architecture in [`experiment-architecture.md`](experiment-architecture.md)
   and added concise operating rules to [`AGENTS.md`](../AGENTS.md). Gate
   status and planned work are unchanged. No evaluation run.
+- 2026-12-13: aligned active pilot, fixture and scale-rule arm labels with
+  v2.1.0: A is treatment; B is frozen control. Historical entries above
+  retain their original labels. No readiness gate changed or evaluation
+  run executed.
