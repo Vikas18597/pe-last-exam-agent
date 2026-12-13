@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-13 (aligned experiment arm labels with v2.1.0).**
+**Last updated: 2026-12-13 (aligned experiment decision guidance with v2.1.0).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -112,12 +112,10 @@ enforced; otherwise make no call. These are short diagnostic runs, not
 full six-hour benchmark results.
 
 **Scale rule:** first we need a clean smoke run, a correctly formatted
-finish and a known cost. Then grow to 4-6 paired tasks only if A raises
-the repeated mean score over B, adds no new hard-constraint or format failures,
-and stays under a ceiling set in advance (suggested: A costs at most
-1.25x B; this is not permission to spend). Gains smaller than the
-run-to-run variation are inconclusive. Drop changes that hurt or cannot
-be reproduced, and do not keep sampling until a run looks good. A subset
+finish and a known cost. Then grow to 4-6 paired tasks only when the
+[campaign decision and efficiency gates](experiment-architecture.md#55-campaign-level-multi-cell-decision-rules-and-efficiency-guardrail)
+permit it, with no new hard-constraint or format failures and within a
+cost ceiling set in advance. This is not permission to spend. A subset
 cannot support claims about all 29 dev tasks or the hidden set.
 
 ## 4. Calendar
@@ -158,9 +156,9 @@ checks.
   isolation and judge calibration).
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
-- **Noise:** a change counts only if its gain is bigger than the spread
-  between our own repeated runs on the same tasks. There is no fixed
-  cutoff, and measurements from other competitions are not PLE evidence.
+- **Noise and confirmation:** use the
+  [noise-floor and replication rules](experiment-architecture.md#52-partition-into-ceiling-guardrail-c_guard-vs-active-tuning-c_tune).
+  Measurements from other competitions are not PLE evidence.
 - **Run log:** every evaluator run gets one row in `runs.md` (created with
   the first run): date, git SHA, model, task set, judge, number of runs,
   mean score, cost per task, tokens, wall time, notes. No task text. Raw
@@ -319,3 +317,6 @@ decided.
   v2.1.0: A is treatment; B is frozen control. Historical entries above
   retain their original labels. No readiness gate changed or evaluation
   run executed.
+- 2026-12-13: replaced stale noise and scale-rule summaries with pointers
+  to the authoritative experiment decision rules. No readiness gate
+  changed or evaluation run executed.
