@@ -72,9 +72,10 @@ Key operating rules:
   headroom.
 - **Failure classification & retries (`CHK-4`):** Classify runs strictly
   top-to-bottom. Only positive transport, pre-exec Docker daemon or
-  verifier-harness evidence qualifies as `infra_failure_*` (regardless of
-  partial output files); cap at `1` same-concurrency retry with append-only
-  ledger supersession, marking persistent failure `MISSING_INFRA_UNRESOLVED`
+  verifier-harness evidence, or `OOMKilled == true`, qualifies as
+  `infra_failure_*` (regardless of partial output files); cap at `1`
+  same-concurrency retry with append-only ledger supersession, marking
+  persistent failure `MISSING_INFRA_UNRESOLVED`
   (never imputed as `0.0`). `solver_timeout`, `solver_failure_output_token_ceiling`
   and `solver_failure_zero_deliverables` are **solver failures** (scored,
   never retried as infra). In the container tool bridge, only read-only
