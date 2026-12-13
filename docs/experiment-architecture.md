@@ -1,6 +1,7 @@
-# PLE Experiment Architecture (v2.1.0)
+# PLE Experiment Architecture (v2.1.0, extended by v2.2.1)
 
-**Version:** `2.1.0`
+**Version:** `2.1.0` (frozen bench protocol; extended by `v2.2.1` binding
+amendments, idea intake, and governance in §7)
 **Scope:** Isolated, paired A/A and A/B evaluation protocol for prompt and
 harness changes on the official `google-research/ple` 29-task dev benchmark
 (12 `checks` tasks and 17 judge-dependent `rubric` / `checks-judge` tasks;
@@ -361,3 +362,50 @@ confirmation-only holdout tasks (`CHK-7`).
 | **`CHK-6`** | Sub-metric score reconstruction within `1e-6` before any run counts as `valid_for_comparison = True` (including `(1.0, 0.0, 0.0)` weights for deterministic-only rubric tasks). | §4.1 Rule 5, §5.1; archived `metrics.json` |
 | **`CHK-7`** | Holdout guard blocking confirmation-only tasks (e.g. `roof-deck-design`, `frame-extension-method`) from tuning by both `task_id` and `instruction.md` SHA-256. | §1 (`T-5`); `holdout_registry.json` |
 | **`CHK-8`** | Judge calibration gate before enabling A/B testing on the 17 judge-dependent rubric tasks (`N >= 20` stratified frozen artifacts, `ICC(2,1) >= 0.85`, flip rate `<= 5%`, anchored `MAE <= 0.05`, `judge_model != solver_model`). | §1 (`T-4`); judge calibration record |
+
+---
+
+## 7. `v2.2.1` Bench Amendments, Idea Intake, and Multi-Model Governance
+
+The frozen `v2.2.1` research architecture extends the frozen `v2.1.0` paired
+A/B bench protocol above without modifying it in place, adding three binding
+protocol amendments (`R1`, `R2`, `R4` amending §4.1 and §4.3), an end-to-end
+idea intake loop, and a multi-model review layer:
+
+- **Paired infra retries (`R2`):** Any retryable infrastructure failure on
+  Attempt 1 invalidates the pair as a unit and re-runs **both** arms
+  together inside the `<= 5.0 s` simultaneous launch window at matched host
+  concurrency (`max 1` retry per logical slot), keeping primary contrasts
+  strictly paired while tracking all physical spend and tokens.
+- **Pre-first-turn startup disconnects (`R1`):** Verified transport,
+  container, or bridge failures occurring *before* the model executes its
+  first turn (positively evidenced by zero dispatched tool calls, zero
+  workspace artifacts, zero turn/token telemetry, and a `<= 120 s` startup
+  window) classify as retryable infrastructure failures rather than
+  `BLOCKED_MODEL_ROUTE`; any observed model mismatch or post-turn
+  attribution gap still fails closed immediately.
+- **Solver vs. infrastructure OOM attribution (`R4`):** Task containers
+  enforce finite memory limits with swap disabled. Confirmed solver-caused
+  container OOM kills during solving score `0.0` as a resource regression
+  (never retried), whereas host, Docker daemon, pre-solve, or verifier OOMs
+  classify as retryable infrastructure failures and unattributable
+  solver-phase OOMs fail closed.
+- **Disciplined Idea Intake and Multiplicity Control:** Each control epoch
+  begins with a fresh baseline `A/A` sweep. Official verifier outputs feed a
+  deterministic failure miner, single-lever write-once Idea Cards carry
+  payload-independent guard and fresh validation cells, hard per-epoch and
+  cumulative caps plus a conditional empirical-null FWER audit curb
+  cherry-picking, a multi-surface linter blocks holdout references and
+  task-specific leakage, and winning promotions advance a versioned
+  composite control manifest atomically via compare-and-swap (CAS).
+- **3-Model Decision Council and Delegation Boundaries:** Every promotion,
+  holdout confirmation/rollback, integrity adjudication, and future spec
+  revision requires independent, tool-free, served-model-verified review
+  across three distinct models (`claude-opus-5.5`, `gemini-4-neon`,
+  `gpt-6.2-astra`) logged in the intake ledger. Clean `$0` tuning promotions
+  and `$0` terminal holdout confirmation/rollbacks may proceed after
+  unanimous `3/3 APPROVE` council sign-off and passing all mechanical gates
+  with automatic safety-latch suspension on integrity or regression signals;
+  any paid spend (`> $0`), holdout-exhausted continuation, gated-data
+  external use, public/Kaggle submission, integrity-halt override, or
+  destructive action remains strictly reserved for the repo owner.
