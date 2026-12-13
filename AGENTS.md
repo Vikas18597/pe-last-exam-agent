@@ -40,6 +40,69 @@ samples live upstream in
 - Follow the review and practice-test method in
   [`docs/plan.md` §2](docs/plan.md#2-how-we-work).
 
+## Experiment protocol (A/B prompt and harness changes)
+
+Every prompt or harness experiment follows the finalized **v2.1.0**
+protocol in [`docs/experiment-architecture.md`](docs/experiment-architecture.md).
+Key operating rules:
+
+- **Frozen control & pre-score freeze (`CHK-1`):** Keep the control prompt
+  frozen. SHA-256 hash prompts, runner, container tool bridge, read-only
+  ledger evaluator, prospective plan and registries before any scores are
+  observed; pin runner SHA-256 at startup and re-verify before admission
+  and spawn. Pin requested models and verify `served_models == [requested_model]`
+  on every turn (`CHK-2`).
+- **Paired A/A & A/B within each `(model, task)` cell (`CHK-3`):** Launch
+  paired arms simultaneously (`skew <= 5.0 s`) on a pre-frozen 50/50
+  counterbalanced order (`A = treat`, `B = ctrl`).
+- **Concurrency default & matching:** Default concurrency is **2 pairs**.
+  **3 pairs** is allowed only when no other task containers are running on
+  the host (`len(E_ext) == 0`) and Docker headroom margin is `>= 1536 MiB`.
+  Within any `(model, task)` cell, A/A, A/B and any historical baseline
+  repeats used for noise calibration must run at the **same achieved
+  concurrency `c`**.
+- **Resource guards (`CHK-5`):** Reserve `220 MiB` per active solver
+  container, `max(700, peak + 50)` MiB per active verifier and `450 MiB`
+  host overhead per arm. Inventory **all** running task containers on the
+  host (experiment plus external, failing closed on inspect error) and
+  deduct unconsumed headroom. Before running `test.sh`, acquire the
+  host-wide verifier semaphore (`< 2` concurrent verifiers, with stale-PID
+  lock recovery) and verify live Docker `MemAvailable` leaves
+  `>= 1024 MiB` free after reserving the verifier and other containers'
+  headroom.
+- **Failure classification & retries (`CHK-4`):** Classify runs strictly
+  top-to-bottom. Only positive transport, pre-exec Docker daemon or
+  verifier-harness evidence, or `OOMKilled == true`, qualifies as
+  `infra_failure_*` (regardless of partial output files); cap at `1`
+  same-concurrency retry with append-only ledger supersession, marking
+  persistent failure `MISSING_INFRA_UNRESOLVED`
+  (never imputed as `0.0`). `solver_timeout`, `solver_failure_output_token_ceiling`
+  and `solver_failure_zero_deliverables` are **solver failures** (scored,
+  never retried as infra). In the container tool bridge, only read-only
+  `read_file` or a pre-exec Docker daemon error (`rc == 125` with daemon
+  stderr prefix) may retry once; non-idempotent `bash` and `write_file`
+  errors are returned as tool errors and never retried.
+- **Score reconstruction before counting (`CHK-6`):** Before any scored run
+  counts as valid, verify
+  `|reward - valid * (w_p * mean_p + w_h * hard_pass_rate + w_o * mean_objective)| <= 1e-6`
+  (default weights `(0.40, 0.30, 0.30)`; tasks reporting only a
+  deterministic rubric score such as `data-center-site-model` use
+  `(1.0, 0.0, 0.0)` with `mean_p` equal to that score and `valid = 1.0`).
+- **Noise floor, guardrails & confirmation repeats:** Partition cells into
+  ceiling guardrails (`C_guard`: baseline mean `>= 0.98`, `IQR <= 0.01`)
+  and active tuning (`C_tune`) with non-circular noise floor
+  `tau(m,t) = max(IQR_AA+hist(m,t,c), |r_A1 - r_A2|, 2 * Delta_grid(t), 0.020)`.
+  Confirm gains or losses only with **fresh repeats (`r >= 2`, `R_max = 3`)**
+  and enforce the campaign promotion and `<= 1.25x` wall-time/token
+  efficiency guardrails.
+- **Holdouts & judge gate (`CHK-7`, `CHK-8`):** Holdout tasks (blocked by
+  ID and instruction SHA-256) are **confirmation-only**. Judge-scored
+  rubric tasks stay disabled for A/B testing until the judge passes
+  calibration (`ICC(2,1) >= 0.85`, flip rate `<= 5%`, anchored
+  `MAE <= 0.05`, `N >= 20`, judge model disjoint from solver models).
+- **Score labels:** Never call a practice or proxy score an official dev or
+  leaderboard score.
+
 ## Commands
 
 None in this repo yet. Upstream, from a `google-research/ple` checkout on

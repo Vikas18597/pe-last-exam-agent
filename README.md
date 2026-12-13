@@ -36,6 +36,8 @@ Full rules, sources and research: [`docs/competition-notes.md`](docs/competition
   that gets more out of it.
 
 The plan, budget and open questions are in [`docs/plan.md`](docs/plan.md).
+Prompt and harness experiments follow
+[`docs/experiment-architecture.md`](docs/experiment-architecture.md).
 The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-agent/issues).
 
 ## Repo layout
@@ -45,6 +47,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `README.md` | This file |
 | `AGENTS.md` | Rules and memory for AI coding agents working here |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
+| `docs/experiment-architecture.md` | Paired A/A and A/B experiment protocol (v2.1.0): isolation, capacity guards, failure taxonomy, noise floor and decision gates |
 | `docs/plan.md` | Status, work items, calendar, budget, risks |
 | `docs/readiness.md` | Gates before scored runs and submission; the repo owner's open decisions |
 | `docs/writeup-outline.md` | Plan for each Stage 1 Writeup section |
