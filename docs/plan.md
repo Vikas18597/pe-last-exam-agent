@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-13 (aligned experiment decision guidance with v2.1.0).**
+**Last updated: 2026-12-14 (packaged clean Week-1 Stage-2 submission server on Wave 11 baseline).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -14,9 +14,12 @@ Issues; each work item below becomes one Issue when it starts.
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
-- **Entry:** planning only. There is no `submission.yaml`, server code,
-  `LICENSE`, `artifacts/` or `runs.md` yet. **We have no measured
-  baseline.** That is "not measured", not a score of 0.
+- **Entry:** Week-1 Stage-2 submission server (`submission.yaml`, `serve.py`,
+  `requirements.txt`, vendored `third_party/ple/`, minimal `harness/` wired
+  to the frozen Wave 11 `RETAIN_HYDROGEN` baseline with prefix-preserving
+  prompt caching) is packaged and verified offline (`unittest` + local
+  offline `kit check`). Root `LICENSE`, `artifacts/` and `runs.md` are
+  still held pending owner decisions and scored dev runs.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -320,3 +323,12 @@ decided.
 - 2026-12-13: replaced stale noise and scale-rule summaries with pointers
   to the authoritative experiment decision rules. No readiness gate
   changed or evaluation run executed.
+- 2026-12-14: packaged clean Week-1 Stage-2 submission server (`submission.yaml`,
+  `serve.py`, `requirements.txt`, `third_party/ple/`, minimal `harness/`)
+  faithful to the frozen Wave 11 `RETAIN_HYDROGEN` baseline
+  (`google-cloud/gemini-4-hydrogen`, `reasoning_effort=high`, frozen
+  `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving
+  prompt caching + explicit `cache_control` support). Verified offline with
+  unit tests and local fake-model `kit check` ($0 paid spend). Root
+  `LICENSE` remains held for owner decision; no readiness gate changed or
+  scored evaluation run executed.
