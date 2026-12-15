@@ -967,6 +967,68 @@ exec(compile(sys.argv[1], "<gate-worker>", "exec"))
                 self.assertIsNotNone(repair)
                 self.assertIsNone(meta["gate_error"])
 
+    def test_worker_guard_detachment_and_settrace_fallback_fail_open(self) -> None:
+        from harness import gate_bridge
+
+        bootstrap = """
+import csv, sys
+
+mode = sys.argv[2]
+real_reader = csv.reader
+
+if mode in ("detach_settrace", "settrace_oom") and hasattr(sys, "monitoring"):
+    delattr(sys, "monitoring")
+
+def wrapped_reader(*args, **kwargs):
+    if mode == "detach_monitoring":
+        mon = sys.monitoring
+        for tid in range(6):
+            if mon.get_tool(tid) == "pre_exit_gate_guard":
+                mon.set_events(tid, 0)
+    elif mode == "detach_settrace":
+        sys.settrace(None)
+    elif mode == "settrace_oom":
+        raise MemoryError()
+    return real_reader(*args, **kwargs)
+
+csv.reader = wrapped_reader
+exec(compile(sys.argv[1], "<gate-worker>", "exec"))
+"""
+        modes = ["detach_settrace", "settrace_oom"]
+        if hasattr(sys, "monitoring"):
+            modes.insert(0, "detach_monitoring")
+
+        async def scenario(ws: Path, mode: str) -> None:
+            (ws / "result.csv").write_bytes(b"load,units\n42,kN\n")
+            session = _WorkspaceSession(ws, "Guard check")
+            bridge = PreExitGateBridge()
+            create = asyncio.create_subprocess_exec
+
+            async def inject(executable, *args, **kwargs):
+                return await create(
+                    executable, *args[:-1], bootstrap, args[-1], mode, **kwargs
+                )
+
+            with (
+                patch.object(gate_bridge, "_roots_for", return_value=("/app",)),
+                patch.object(asyncio, "create_subprocess_exec", side_effect=inject),
+            ):
+                ok, findings, repair, meta = await bridge.inspect(
+                    session, {}, "Done /app/result.csv", gate_turns_used=0
+                )
+            self.assertTrue(ok)
+            self.assertEqual(findings, [])
+            self.assertIsNone(repair)
+            if mode == "settrace_oom":
+                self.assertIn("RESOURCE_LIMIT", meta["gate_error"])
+            else:
+                self.assertIn("GUARD_LOST", meta["gate_error"])
+                self.assertNotIn("RESOURCE_LIMIT", meta["gate_error"])
+
+        for mode in modes:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                asyncio.run(scenario(Path(tmp), mode))
+
 
 if __name__ == "__main__":
     unittest.main()
