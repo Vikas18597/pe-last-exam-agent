@@ -45,6 +45,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | Path | What |
 |---|---|
 | `README.md` | This file |
+| `LICENSE` | Apache License 2.0 (repo owner approved 2026-12-15) |
 | `AGENTS.md` | Rules and memory for AI coding agents working here |
 | `submission.yaml` | Stage-2 submission manifest pinned to `google-cloud/gemini-4-hydrogen` (`REASONING_EFFORT=high`) |
 | `serve.py` | Stage-2 harness WebSocket server entry point |
@@ -83,10 +84,6 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
-- `LICENSE`: MIT or Apache-2.0, the repo owner's choice (Apache-2.0
-  recommended; see [`docs/readiness.md`](docs/readiness.md#submission-release)).
-  Required before submission (only `third_party/ple/LICENSE` is committed
-  for vendored PLE kit files).
 - The run log `runs.md`: created with the first evaluation run.
 - The Writeup itself: only its outline exists
   ([`docs/writeup-outline.md`](docs/writeup-outline.md)).

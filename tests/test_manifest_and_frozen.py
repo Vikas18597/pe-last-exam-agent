@@ -72,12 +72,16 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
         self.assertEqual(prompt_text.encode("utf-8"), prompt_bytes)
         self.assertEqual(verified_gate, gate_bytes)
 
-    def test_root_license_held_for_captain_decision_and_no_legacy_verify_gate(self) -> None:
-        self.assertFalse(
-            (ROOT / "LICENSE").exists(),
-            "Root LICENSE must not be committed until captain decides Apache-2.0 vs MIT",
+    def test_root_apache2_license_and_no_legacy_verify_gate(self) -> None:
+        root_license = ROOT / "LICENSE"
+        vendored_license = ROOT / "third_party" / "ple" / "LICENSE"
+        self.assertTrue(root_license.is_file(), "Root Apache-2.0 LICENSE must exist")
+        self.assertTrue(vendored_license.is_file())
+        self.assertEqual(
+            root_license.read_bytes(),
+            vendored_license.read_bytes(),
+            "Root LICENSE must match standard Apache License 2.0 text (LF)",
         )
-        self.assertTrue((ROOT / "third_party" / "ple" / "LICENSE").is_file())
         self.assertFalse(
             (ROOT / "harness" / "verify_gate.py").exists(),
             "Legacy pre-Wave-3 verify_gate.py must not be ported",

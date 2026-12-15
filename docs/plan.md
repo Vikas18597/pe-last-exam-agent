@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-14 (packaged clean Week-1 Stage-2 submission server on Wave 11 baseline).**
+**Last updated: 2026-12-15 (added Apache-2.0 root LICENSE after owner approval; packaged clean Week-1 Stage-2 submission server).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -18,8 +18,9 @@ Issues; each work item below becomes one Issue when it starts.
   `requirements.txt`, vendored `third_party/ple/`, minimal `harness/` wired
   to the frozen Wave 11 `RETAIN_HYDROGEN` baseline with prefix-preserving
   prompt caching) is packaged and verified offline (`unittest` + local
-  offline `kit check`). Root `LICENSE`, `artifacts/` and `runs.md` are
-  still held pending owner decisions and scored dev runs.
+  offline `kit check`), and root `LICENSE` (Apache-2.0, approved
+  2026-12-15) is committed. `artifacts/` and `runs.md` are still held
+  pending scored dev runs.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -332,3 +333,7 @@ decided.
   unit tests and local fake-model `kit check` ($0 paid spend). Root
   `LICENSE` remains held for owner decision; no readiness gate changed or
   scored evaluation run executed.
+- 2026-12-15: repo owner approved Apache-2.0 for root `LICENSE`; added
+  root `LICENSE`, confirmed the `Licence: Apache-2.0 or MIT` gate in
+  [`readiness.md`](readiness.md), and updated `README.md`. No scored
+  evaluation run executed.
