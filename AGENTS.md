@@ -8,8 +8,8 @@ knowledge: rules, commands and sharp edges that should travel with the code.
 Our entry in the Kaggle **Agent Harness on Physical-Engineering's Last
 Exam** competition (`physical-engineerings-last-exam`, deadline
 **2027-01-05 23:59 UTC**). We build a harness (`submission.yaml`,
-`serve.py`, `taskbridge.py`) that the official evaluator runs on engineering
-tasks. Only planning docs exist so far. Read
+`serve.py`, `third_party/ple/taskbridge.py`, `harness/`) that the official
+evaluator runs on engineering tasks. Read
 [`docs/competition-notes.md`](docs/competition-notes.md) before changing
 anything that affects the entry; it is the cited spec. Status, work items
 and budget: [`docs/plan.md`](docs/plan.md). The official kit, evaluator and
@@ -118,7 +118,14 @@ Key operating rules:
 
 ## Commands
 
-None in this repo yet. Upstream, from a `google-research/ple` checkout on
+From this repo root (offline unit tests covering submission server,
+prompt caching, protocol, frozen Wave 11 contracts, and `tests/garage/`):
+
+```sh
+python -m unittest discover -s tests
+```
+
+Upstream, from a `google-research/ple` checkout on
 Linux (on this PC, inside the Linux toolbox container), with this entry
 repo next to it:
 

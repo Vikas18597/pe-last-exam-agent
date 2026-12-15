@@ -64,8 +64,8 @@ Main sources, used by short name below:
   License"). The committed repo must
   carry an Apache-2.0 or MIT `LICENSE`
   ([Submission Requirements][k-overview]). The Rules summary names
-  Apache-2.0; the detailed clause also allows MIT (3 Dec). We have no
-  `LICENSE` yet; it is the `submission-release` decision in
+  Apache-2.0; the detailed clause also allows MIT (3 Dec). Our licence is
+  in the root [`LICENSE`](../LICENSE); owner approval is recorded under
   [`readiness.md`](readiness.md#submission-release).
 
 ## 2. What we must submit
@@ -90,8 +90,9 @@ One **Kaggle Writeup** and one **GitHub commit**
   ([`kit/README.md`][ple-kit]; [`eval/README.md`][ple-eval]).
   The server can use any language; `serve` names its command
   ([`kit/README.md`][ple-kit]). The kit does not require Python or any
-  particular file names. Our entry starts from the kit's `minimal` sample
-  and its `taskbridge.py` ([plan §3](plan.md#3-first-three-work-items)).
+  particular file names. Our entry uses the kit's `minimal` task bridge;
+  its provenance and integrity checks are documented in
+  [`third_party/ple/README.md`](../third_party/ple/README.md).
 - `uv run python -m kit validate ../pe-last-exam-agent` checks
   `submission.yaml` only and needs no Docker. It does not replace
   `kit check` or `kit artifacts` (3 Dec; [pinned `kit/README.md`][ple-kit-pin]).
@@ -247,6 +248,42 @@ From the [Guide][guide], the [Agents][agents] page and the
   reading graders or our own artifacts during a run, no bypassing the
   egress proxy, no provider-hosted tools (they return `400`). Never log or
   keep hidden-task content.
+- **Our packaged runtime** (15 Dec; [agent](../harness/agent.py),
+  [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
+  startup verifies the frozen prompt and gate hashes, without override hooks.
+  History is append-only, schemas are sorted, and tools execute sequentially.
+  Context overflow fails without rewriting history; terminal model errors,
+  incomplete output and blank final replies end with an explicit error.
+  The frozen gate evaluates read-only workspace metadata and file bytes in a
+  bounded server-side async worker subprocess, without sending
+  snapshots or final replies in container commands. Probes stay below the
+  pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/5cf736f8/kit/relay.py);
+  metadata is paginated and incomplete scans are rejected. Files above the
+  protocol's single-read limit use compressed chunks with bounded decompression
+  validation and raw fallback, subject to the
+  [bridge's file, total-read and decompressed-byte budgets](../harness/gate_bridge.py).
+  Uncited dangling symlinks are skipped; cited missing files follow the
+  [frozen gate's rules](../harness/pre_exit_gate.py).
+  The gate is enforced when its baseline is available and time permits, with
+  at most one repair pass. Snapshot or inspection failures fail open, but are
+  reported as unavailable or `gate_error`, never as successful inspections;
+  they do not request repairs. Worker timeout and cancellation
+  cleanup keeps stdout/stderr draining after kill, with bounded pipe closure and
+  reaping if draining stalls ([gate bridge](../harness/gate_bridge.py)).
+  Address-space limiting uses `RLIMIT_AS` where supported; it is not available
+  on Windows. ZIP decompression has a separate byte limit.
+  Memory exhaustion while executing frozen rules aborts the whole worker as
+  `RESOURCE_LIMIT`, rather than reporting format defects or retaining partial
+  template baselines ([worker adapter](../harness/gate_bridge.py)).
+  Prompt caching is selected automatically by model, without policy overrides:
+  Hydrogen uses implicit prefixes and Claude always receives explicit ephemeral
+  breakpoints. Assistant messages retain thought signatures and signed thinking
+  blocks, and cache telemetry is logged per turn and episode
+  ([request rules](../harness/model_rules.py); [agent](../harness/agent.py)).
+  Only `MODEL_NAME` and `REASONING_EFFORT` configure
+  [`Settings.from_env`](../harness/config.py); output-token, wrap-up and tool-timeout
+  budgets use its fixed defaults. Legacy budget variables and
+  `PROMPT_CACHE_CONTROL` are ignored.
 - **Samples** in [`sample_submissions/`][ple-samples]: `minimal`,
   `custom-openai` (OpenAI Chat Completions on any model, with context
   compaction and deadline handling), `plan-verify`, `hermes-opus`,

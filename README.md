@@ -45,26 +45,45 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | Path | What |
 |---|---|
 | `README.md` | This file |
+| `LICENSE` | Apache License 2.0; approval evidence is in [readiness](docs/readiness.md#submission-release) |
 | `AGENTS.md` | Rules and memory for AI coding agents working here |
+| `submission.yaml` | Stage-2 submission manifest pinned to `google-cloud/gemini-4-hydrogen` (`REASONING_EFFORT=high`) |
+| `serve.py` | Stage-2 harness WebSocket server entry point |
+| `requirements.txt` | Pinned runtime dependencies (`openai`, `websockets`) |
+| `third_party/ple/` | Verbatim vendored PLE kit files (`protocol.py`, `taskbridge.py`, `LICENSE`) |
+| `harness/` | Minimal Wave 11 baseline harness (frozen `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving prompt caching) |
+| `tools/garage/` | Idea Intake & Decision Council tooling (v2.2.1) |
+| `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, and `tests/garage/` |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
-| `docs/experiment-architecture.md` | Paired A/A and A/B experiment protocol (v2.1.0): isolation, capacity guards, failure taxonomy, noise floor and decision gates |
+| `docs/experiment-architecture.md` | Paired A/A and A/B experiment protocol (v2.1.0 + v2.2.1): isolation, capacity guards, failure taxonomy, noise floor and decision gates |
 | `docs/plan.md` | Status, work items, calendar, budget, risks |
 | `docs/readiness.md` | Gates before scored runs and submission; the repo owner's open decisions |
 | `docs/writeup-outline.md` | Plan for each Stage 1 Writeup section |
 
-Planned entry files live at the repo root: `submission.yaml` and
-`serve.py`, copied from the kit's `minimal` sample with its
-`taskbridge.py`. The sample and its licence notice are covered in
-[plan §3](docs/plan.md#3-first-three-work-items).
-
 ## How to run things
 
-Nothing runs yet. The official tools live in
-[google-research/ple](https://github.com/google-research/ple). Once the
-dev environment exists (the dev slot in [plan §4](docs/plan.md#4-calendar):
-a Linux toolbox container on Docker Desktop, with `uv` and Harbor), the
-main commands run from a checkout of that repo, with this entry repo next
-to it. These are Linux paths inside that environment ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
+The evaluator installs and starts the server using [`submission.yaml`](submission.yaml).
+In an environment already provisioned with its runtime dependencies and
+evaluator-compatible model proxy settings, the entry point is:
+
+```sh
+python serve.py
+```
+
+This starts the WebSocket server, not an evaluation. Runtime settings, caching
+and gate behavior are described in [notes §6](docs/competition-notes.md#6-the-harness-interface).
+Task-data access and model calls still require the [readiness gates](docs/readiness.md).
+
+Run the offline unit test suite from the repo root (requires `websockets` and `pyyaml`; zero API calls):
+
+```sh
+python -m unittest discover -s tests
+```
+
+The official evaluator tools live in
+[google-research/ple](https://github.com/google-research/ple). Inside the
+Linux toolbox container (`ple-practice`), with this entry repo next to a
+`google-research/ple` checkout ([kit commands](https://github.com/google-research/ple/blob/main/kit/README.md#checking-an-entry-locally);
 [dev runs](https://github.com/google-research/ple/blob/main/eval/README.md#run-the-dev-set)):
 
 ```sh
@@ -75,14 +94,12 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 ## Deliberately not here yet
 
-- Root entry files (`submission.yaml`, `serve.py`, `taskbridge.py`): plan
-  [§3](docs/plan.md#3-first-three-work-items).
-- The offline fixture (plan work item 1): invented problems only.
+- Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,
+  prompt-cache policy overrides, arbitrary turn caps and model-family overrides
+  beyond Hydrogen/Claude: deliberately excluded from this package. See
+  [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
-- `LICENSE`: MIT or Apache-2.0, the repo owner's choice (Apache-2.0
-  recommended; see [`docs/readiness.md`](docs/readiness.md#submission-release)).
-  Required before submission.
 - The run log `runs.md`: created with the first evaluation run.
 - The Writeup itself: only its outline exists
   ([`docs/writeup-outline.md`](docs/writeup-outline.md)).

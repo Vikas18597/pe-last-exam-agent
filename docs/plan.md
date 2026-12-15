@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-13 (aligned experiment decision guidance with v2.1.0).**
+**Last updated: 2026-12-15 (packaging documentation housekeeping).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -10,13 +10,18 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (3 Dec 2026)
+## Status (15 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
-- **Entry:** planning only. There is no `submission.yaml`, server code,
-  `LICENSE`, `artifacts/` or `runs.md` yet. **We have no measured
-  baseline.** That is "not measured", not a score of 0.
+- **Entry:** the Week-1 Stage-2 server packages the frozen Wave 11
+  `RETAIN_HYDROGEN` baseline. Offline unit tests and a local fake-model
+  `kit check` have been run; these are not scored dev evidence.
+  `artifacts/` and `runs.md` still await the first scored dev runs.
+  Licence approval is recorded in [readiness](readiness.md#submission-release).
+- **Packaging review:** current runtime behavior and safety limits are owned by
+  [notes §6](competition-notes.md#6-the-harness-interface), not the original
+  pilot design below.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -47,10 +52,9 @@ Issues; each work item below becomes one Issue when it starts.
 
 **Strategy:** one model. The harness inspects the inputs, produces the
 deliverable early, checks units, constraints and file format, and
-finishes inside its budget. Gemini 4 Hydrogen is a candidate
-quality-for-cost model and Gemini 3.8 Flash a cheaper comparator, if we
-get lawful access. Neither is a commitment; the model choice is
-reversible and is not an owner gate.
+finishes inside its budget. The packaged model and reasoning level are pinned
+in [`submission.yaml`](../submission.yaml). A different model requires a
+separate experiment; it is not an owner gate.
 
 ## 2. How we work
 
@@ -71,39 +75,28 @@ Set by the repo owner on 3 Dec.
 
 Work item 1 (offline fixture with a verify-before-done gate) was the
 first idea reviewed. On 3 Dec both reviewers said "go, with changes";
-§3 has the reviewed design.
+§3 tracks its implementation and the later packaging decision.
 
 ## 3. First three work items
 
 | # | Dates and owner | Output | Acceptance and stop rule |
 |---|---|---|---|
-| 1 | 3-4 Dec; implementer | **Offline fixture with a verify-before-done gate.** Arms A and B (below), a local mock evaluator that checks frames with the kit's stdlib-only `kit/protocol.py`, and a scripted fake model. The invented room-heat sum `0.10 kg/s x 1000 J/(kg K) x 5 K = 500 W = 0.5 kW` is only test data. No PLE inputs, network, real model calls or new packages. | Protocol and robustness tests pass: only valid frames are sent; a cancel still ends with `done` and a summary within 10 s; a failed file write is reported, not a crash; several sessions at once without deadlock; an MCP stub works; model errors back off on 429 and 5xx and never resend an unchanged 400; per-model request rules hold (for example Claude rejects `temperature`, Gemini rejects `max` effort); usage totals are correct. Cap: one workday. Passing is a mock/smoke result, **not a PLE score**. |
+| 1 | 3-4 Dec; implementer | **Offline fixture with a verify-before-done gate**, now implemented by the packaged baseline with a [local mock evaluator](../tests/mock_evaluator.py) and [scripted fake model](../tests/fakes.py). Invented inputs only; no PLE data, external network or real model calls. | The [offline tests](../tests/) cover protocol, cancellation, session isolation, MCP, model errors, gate behavior and cache accounting. Runtime contracts are in [notes §6](competition-notes.md#6-the-harness-interface). Passing is a mock/smoke result, **not a PLE score**. |
 | 2 | 4-5 Dec; implementer and coordinator | **Readiness checklist and Writeup outline:** [`readiness.md`](readiness.md) and [`writeup-outline.md`](writeup-outline.md). Needs no environment work. | Every gate labelled confirmed, unknown or held; no task data exposed. If not done by 5 Dec, continue fixture and documentation only. |
-| 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks. Arm B is our frozen reference harness (`ctrl`). Arm A (`treat`) adds **only** a deliverable-verification gate. Same task revision, model, settings and budgets; paired seeds where supported. | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**, run one at a time. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
+| 3 | Earliest 5 Dec, only after every gate it needs is clear; evaluator operator | **Tiny dev pilot.** One, at most two, safe public dev `checks` tasks, comparing a preregistered single-lever candidate with the frozen packaged control under the [experiment protocol](experiment-architecture.md). | At most 2 tasks x 2 arms x 2 repetitions = **8 task runs**. Pair launch, concurrency and ordering follow the protocol. Start with one pair. Stop at once for doubt about terms, an incompatible endpoint, an exhausted included allowance, any unexpected charge, a protocol error or an unsafe task. |
 
 Notes on the work items:
 
-- **Arm B (`ctrl`, frozen control)** is our copy of the kit's
-  [`minimal` sample](https://github.com/google-research/ple/tree/main/sample_submissions/minimal),
-  reusing the official `sample_submissions/taskbridge.py` for the protocol
-  (both Apache-2.0; keep their notices). We do not adapt `custom-openai`
-  and do not rebuild the protocol. The entry sits at this repo's root, not
-  a subfolder. The kit does not require Python or particular file names
-  ([notes §2](competition-notes.md#2-what-we-must-submit)).
-- **Arm A (`treat`, candidate)** is the same code with only the verify-before-done gate
-  switched on. The gate runs cheap file checks first, then at most a
-  small, capped number of model fix rounds. It skips when time is short,
-  keeps a copy of the files and restores it if a fix makes things worse,
-  and reports its extra tokens.
+- **Packaged control:** the original 3 Dec gate-on/gate-off pilot design is
+  superseded by the frozen Wave 11 package; see
+  [runtime behavior](competition-notes.md#6-the-harness-interface).
+- **Future comparisons:** construct and freeze the candidate and control
+  according to the [experiment protocol](experiment-architecture.md). The
+  submission server itself is not an A/B campaign runner.
 - **The harness stays general.** It never does task-specific unit checks
   (fair play; [notes §6](competition-notes.md#6-the-harness-interface)).
-  The room-heat sum exists only in the test fixture.
-- The offline A/B may script a unit-error reply to show that arm A catches
-  it. That proves the wiring works, **not** that A scores better than B or that
-  we improved in the competition. A real pilot gets its own log.
-- Where a provider has no fixed seeds, pair the task and repetition
-  numbers, alternate which arm runs first, and report the randomness
-  honestly.
+- Offline scripted defects prove the fixture's wiring, **not** a score gain.
+  A real pilot gets its own log.
 
 **Pilot limits, per trial and identical across arms:** 30 minutes, 20
 tool calls, 24k cumulative input tokens and 4k output tokens. Cash cap
@@ -261,17 +254,15 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   calculator, file readers for drawings and spreadsheets) that fit in
   2 CPUs and 4 GB.
 - Context compaction tuned for 6-hour tasks.
-- Prompt caching to cut cost (Claude needs explicit cache breakpoints).
 - A Copilot-runtime harness (route B in
   [notes §11.5](competition-notes.md#115-ways-copilot-could-fit-ranked)).
   Unproven; removed from the critical path on 3 Dec.
 
-**Final freeze reminders:** switch `model_api` to the chosen
-`google-cloud/<id>`; produce root `artifacts/` with `eval/run.py`; run
+**Final freeze reminders:** verify the pinned model in
+[`submission.yaml`](../submission.yaml); produce root `artifacts/` with `eval/run.py`; run
 `kit check` and `kit artifacts`; respect the artifact limits
-([notes §2](competition-notes.md#2-what-we-must-submit)); add the
-`LICENSE` and ple-submission App access once `submission-release` is
-decided.
+([notes §2](competition-notes.md#2-what-we-must-submit)); confirm the remaining
+[`submission-release` gates](readiness.md#submission-release).
 
 ## Change log
 
@@ -320,3 +311,51 @@ decided.
 - 2026-12-13: replaced stale noise and scale-rule summaries with pointers
   to the authoritative experiment decision rules. No readiness gate
   changed or evaluation run executed.
+- 2026-12-14: packaged clean Week-1 Stage-2 submission server (`submission.yaml`,
+  `serve.py`, `requirements.txt`, `third_party/ple/`, minimal `harness/`)
+  faithful to the frozen Wave 11 `RETAIN_HYDROGEN` baseline
+  (`google-cloud/gemini-4-hydrogen`, `reasoning_effort=high`, frozen
+  `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving
+  prompt caching + explicit `cache_control` support). Verified offline with
+  unit tests and local fake-model `kit check` ($0 paid spend). Root
+  `LICENSE` remains held for owner decision; no readiness gate changed or
+  scored evaluation run executed.
+- 2026-12-15: repo owner approved Apache-2.0 for root `LICENSE`; added
+  root `LICENSE`, confirmed the `Licence: Apache-2.0 or MIT` gate in
+  [`readiness.md`](readiness.md), and updated `README.md`. No scored
+  evaluation run executed.
+- 2026-12-15: addressed seven packaging review findings: removed context
+  compaction and unused runtime modes, rejected incomplete model replies,
+  preserved snapshot-unavailable and gate-error status, sorted combined tool
+  schemas, and connected protocol tests to observed results. Frozen prompt,
+  frozen gate and vendored kit files remain unchanged. No readiness gate
+  changed, paid API call made or evaluation run executed.
+- 2026-12-15: addressed five follow-up packaging findings: moved frozen gate
+  evaluation into server memory behind bounded read-only probes and file reads,
+  propagated terminal model errors in main and repair loops, rejected explicit
+  invalid MCP arguments before initialization, and removed unused model-family
+  branches and reasoning-disable aliases. Frozen artifacts and vendored kit
+  files remain unchanged. No readiness gate changed, paid API call made or
+  evaluation run executed.
+- 2026-12-15: corrected worker cleanup to drain stdout/stderr after kill, with
+  bounded transport closure and reaping when draining stalls. Removed prompt-cache
+  policy overrides from settings, request shaping and the submission environment;
+  Claude always receives explicit ephemeral breakpoints and Hydrogen uses implicit
+  prefix caching. Added offline regressions for buffered output and model-selected
+  caching. Frozen artifact hashes and vendored kit files remain unchanged. No
+  readiness gate changed, paid API call made or evaluation run executed.
+  Focused offline checks passed 28 of 29 tests, including both new regressions
+  and frozen contracts. The existing >10 MB chunked-read test exhausted its
+  30-second gate budget on this Windows host after 142 container probe/chunk
+  commands; a focused diagnostic reproduced the worker timeout. That path is
+  unchanged, and no gate budget was relaxed.
+- 2026-12-15: distinguished worker memory exhaustion from deliverable defects and
+  partial template snapshots at the frozen gate's execution boundary. Added
+  offline fault-injection coverage for JSON/CSV/TSV decoding, parsing and template
+  assembly, ZIP construction/checking/reads, and a Linux memory-limit regression.
+  Buffered cleanup coverage now consumes more than 1 MiB before cancellation or
+  timeout. Frozen artifacts remain untouched. No readiness gate changed, paid
+  API call made or evaluation run executed.
+- 2026-12-15: corrected stale licence, pilot-design and vendoring references;
+  replaced duplicate runtime summaries with pointers to notes §6 and documented
+  the server entry point. No readiness gate changed or evaluation run executed.

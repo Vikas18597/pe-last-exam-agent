@@ -1,0 +1,12 @@
+# Keep submission code, manifests, shell scripts, vendored PLE kit files, and
+# frozen Wave 11 artifacts strictly LF so Linux kit check and SHA-256 pins match
+# identically on Windows and Linux.
+.gitattributes text eol=lf
+LICENSE text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+requirements.txt text eol=lf
+harness/prompts/*.txt text eol=lf
+third_party/ple/* text eol=lf

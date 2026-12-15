@@ -1,6 +1,6 @@
 # Readiness checklist
 
-**Last updated: 2026-12-03.** One row per gate between us and a scored
+**Last updated: 2026-12-15.** One row per gate between us and a scored
 dev run or a valid submission. It replaces the old plan's "Phase 0" and
 "Questions for the captain". Plan steps are in [`plan.md`](plan.md);
 facts and sources in [`competition-notes.md`](competition-notes.md).
@@ -69,11 +69,12 @@ alone is not enough.
 ## `submission-release`
 
 The repo owner authorizes the licence, the App access, going public at
-close and the submission itself. No publication or grant is assumed.
+close and the submission itself. Licence approval is recorded below;
+the remaining access and publication decisions still need authorization.
 
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
-| Licence: Apache-2.0 or MIT | **held** | Owner decision. Recommended: **Apache-2.0**; the Rules summary names it, and the detailed clause also allows MIT ([notes §1](competition-notes.md#1-timeline-and-entry-rules)) | Release |
+| Licence: Apache-2.0 or MIT | **confirmed** | Owner approved **Apache-2.0** on 2026-12-15; root `LICENSE` committed ([notes §1](competition-notes.md#1-timeline-and-entry-rules)) | Nothing now |
 | ple-submission GitHub App installed for this repo only | **held** | Owner decision. Needed because the repo is private ([notes §2](competition-notes.md#2-what-we-must-submit)) | Release |
 | Repo made public when the competition closes | **held** | Owner decision (notes §2) | Release |
 | Team and prize eligibility | **held** | Owner confirmation needed if relevant. Joining does not prove prize eligibility (notes §1) | Release |

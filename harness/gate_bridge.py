@@ -1,0 +1,684 @@
+"""Read-only task-container view for the frozen gate, evaluated in a bounded worker."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+from pathlib import Path
+import posixpath
+import shlex
+import sys
+from typing import Any
+import zlib
+
+from harness import VENDOR_DIR  # noqa: F401
+from harness import pre_exit_gate
+import protocol
+import taskbridge
+
+PRE_EXIT_GATE_PATH = Path(__file__).resolve().parent / "pre_exit_gate.py"
+PRE_EXIT_GATE_SHA256 = (
+    "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
+)
+RELAY_MAX_ARG_BYTES = 100_000
+METADATA_PAGE_BYTES = 64_000
+MAX_METADATA_PAGES = 256
+CHUNK_RAW_BYTES = 72_000
+CHUNK_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_FILE_READ_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_GATE_BYTES = 128 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+WORKER_MEMORY_BYTES = 512 * 1024 * 1024
+WORKER_CLEANUP_TIMEOUT_S = 1.0
+
+_PROBE = """
+import json, os, stat, sys
+req = json.loads(sys.argv[1])
+offset = req["offset"]
+limit = req["limit"]
+prune = set(req["prune"])
+def fail(exc):
+    raise exc
+def stat_entry(fp):
+    try:
+        st = os.stat(fp)
+    except OSError:
+        return None
+    return [
+        st.st_size, st.st_mtime_ns, os.path.realpath(fp),
+        stat.S_ISREG(st.st_mode),
+    ]
+def stream():
+    for root in req["roots"]:
+        try:
+            root_st = os.stat(root)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(root_st.st_mode):
+            continue
+        for dp, dns, fns in os.walk(root, onerror=fail):
+            dns[:] = sorted(d for d in dns if d not in prune and not d.startswith("."))
+            for fn in sorted(fns):
+                if not fn.startswith("."):
+                    yield ("w", os.path.join(dp, fn))
+    for fp in req["cited"]:
+        yield ("c", fp)
+entries = []
+size = 64
+idx = 0
+done = True
+for kind, fp in stream():
+    if idx < offset:
+        idx += 1
+        continue
+    item = [kind, fp, stat_entry(fp)]
+    item_bytes = len(json.dumps(item).encode("utf-8")) + 2
+    if size + item_bytes > limit:
+        if not entries:
+            raise RuntimeError("workspace metadata entry exceeds page limit")
+        done = False
+        break
+    entries.append(item)
+    size += item_bytes
+    idx += 1
+print(json.dumps({"entries": entries, "done": done, "next_offset": idx}))
+"""
+
+_READ_CHUNK = """
+import base64, json, os, sys, zlib
+req = json.loads(sys.argv[1])
+with open(req["path"], "rb") as fh:
+    st = os.fstat(fh.fileno())
+    if st.st_size != req["size"] or st.st_mtime_ns != req["mtime_ns"]:
+        raise RuntimeError("file changed during read")
+    fh.seek(req["offset"])
+    chunk = fh.read(req["source_length"])
+comp = zlib.compress(chunk, 1)
+if len(comp) <= req["max_encoded_bytes"]:
+    payload = comp
+    encoding = "zlib"
+    raw_len = len(chunk)
+else:
+    payload = chunk[:req["max_encoded_bytes"]]
+    encoding = "raw"
+    raw_len = len(payload)
+print(json.dumps({
+    "data_b64": base64.b64encode(payload).decode("ascii"),
+    "encoding": encoding,
+    "raw_len": raw_len,
+}))
+"""
+
+_WORKER = """
+import base64, io, json, posixpath, sys, zipfile, zlib
+from types import SimpleNamespace
+
+class _GateResourceLimitError(BaseException):
+    pass
+
+def _apply_memory_limit(limit_bytes):
+    if not limit_bytes or limit_bytes <= 0:
+        return
+    try:
+        import resource
+    except ImportError:
+        return
+    if not hasattr(resource, "RLIMIT_AS"):
+        return
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        target = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+        if soft != resource.RLIM_INFINITY:
+            target = min(target, soft)
+        resource.setrlimit(resource.RLIMIT_AS, (target, hard))
+    except (OSError, ValueError):
+        pass
+
+class _BoundedZipFile:
+    def __init__(self, raw, mode, max_bytes):
+        self._zf = zipfile.ZipFile(io.BytesIO(raw), mode)
+        self._max_bytes = max_bytes
+        self._read_total = 0
+        declared = sum(max(0, zi.file_size) for zi in self._zf.infolist())
+        if declared > self._max_bytes:
+            self._zf.close()
+            raise _GateResourceLimitError("zip archive exceeds decompressed byte limit")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._zf.close()
+        return False
+
+    def infolist(self):
+        return self._zf.infolist()
+
+    def testzip(self):
+        tested = 0
+        for zi in self._zf.infolist():
+            try:
+                with self._zf.open(zi, "r") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        tested += len(chunk)
+                        if tested > self._max_bytes:
+                            raise _GateResourceLimitError(
+                                "zip archive exceeds decompressed byte limit"
+                            )
+            except (zipfile.BadZipFile, zlib.error, RuntimeError):
+                return zi.filename
+        return None
+
+    def read(self, name):
+        buf = bytearray()
+        with self._zf.open(name, "r") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                self._read_total += len(chunk)
+                if self._read_total > self._max_bytes:
+                    raise _GateResourceLimitError(
+                        "zip archive exceeds decompressed byte limit"
+                    )
+                buf.extend(chunk)
+        return bytes(buf)
+
+def main():
+    req = json.loads(sys.stdin.read())
+    _apply_memory_limit(req.get("worker_memory_bytes"))
+    files = req["files"]
+    walked = req["walked"]
+    contents = {fp: base64.b64decode(b64) for fp, b64 in req["contents_b64"].items()}
+    max_decompressed = req["max_decompressed_bytes"]
+
+    gate = {"__name__": "pre_exit_gate_memory"}
+    exec(compile(req["gate_source"], "pre_exit_gate.py", "exec"), gate)
+
+    paths = SimpleNamespace(**vars(posixpath))
+    paths.realpath = lambda fp: files[fp][2] if fp in files else posixpath.normpath(fp)
+    paths.isfile = lambda fp: fp in files and bool(files[fp][3])
+
+    def _stat(fp):
+        if fp not in files:
+            raise FileNotFoundError(fp)
+        return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
+
+    gate["os"] = SimpleNamespace(path=paths, stat=_stat)
+    gate["_walk"] = lambda _roots: iter(walked)
+    gate["Path"] = lambda fp: SimpleNamespace(read_bytes=lambda: contents[fp])
+    gate["zipfile"] = SimpleNamespace(
+        **{
+            **vars(zipfile),
+            "ZipFile": lambda fp, mode="r": _BoundedZipFile(
+                contents[fp], mode, max_decompressed
+            ),
+        }
+    )
+
+    def _resource_guard(frame, event, arg):
+        if frame.f_globals is not gate:
+            return None
+        frame.f_trace_lines = False
+        if event == "exception" and isinstance(arg[1], MemoryError):
+            raise _GateResourceLimitError("worker memory exhausted")
+        return _resource_guard
+
+    sys.settrace(_resource_guard)
+    try:
+        if req["action"] == "snapshot":
+            result = gate["snapshot_workspace"](req["roots"])
+        else:
+            result = gate["inspect_workspace"](
+                req["roots"], req["input_snapshot"], req["final_reply"]
+            )
+    finally:
+        sys.settrace(None)
+    sys.stdout.write(json.dumps(result))
+
+try:
+    main()
+except (MemoryError, _GateResourceLimitError) as exc:
+    sys.stderr.write(f"RESOURCE_LIMIT: {exc}\\n")
+    sys.exit(2)
+"""
+
+
+def verify_pre_exit_gate_hash() -> bytes:
+    """Returns gate bytes after asserting the frozen Wave 11 SHA-256."""
+    data = PRE_EXIT_GATE_PATH.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != PRE_EXIT_GATE_SHA256:
+        raise RuntimeError(
+            f"pre_exit_gate.py SHA-256 mismatch: {actual} != {PRE_EXIT_GATE_SHA256}"
+        )
+    return data
+
+
+def _roots_for(workdir: str | None) -> tuple[str, ...]:
+    roots = list(pre_exit_gate.DEFAULT_ROOTS)
+    if workdir and workdir.startswith("/") and workdir not in ("/", *roots):
+        roots.append(workdir)
+    return tuple(roots)
+
+
+def _extract_json(output: str) -> dict[str, Any]:
+    text = output.strip()
+    if not text:
+        raise RuntimeError("pre_exit_gate returned empty output")
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        last_line = text.splitlines()[-1].strip()
+        parsed = json.loads(last_line)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("pre_exit_gate output is not a JSON object")
+    return parsed
+
+
+def _is_valid_stat_info(info: Any) -> bool:
+    return (
+        isinstance(info, list)
+        and len(info) == 4
+        and type(info[0]) is int
+        and info[0] >= 0
+        and type(info[1]) is int
+        and isinstance(info[2], str)
+        and isinstance(info[3], bool)
+    )
+
+
+def _build_python_cmd(script: str, request: dict[str, Any]) -> str:
+    cmd = (
+        "PY=$(command -v python3 || command -v python) && "
+        f'"$PY" -I -B -c {shlex.quote(script)} '
+        f"{shlex.quote(json.dumps(request))}"
+    )
+    if len(shlex.quote(cmd).encode("utf-8")) >= RELAY_MAX_ARG_BYTES // 2:
+        raise RuntimeError("pre_exit_gate probe exceeds relay argument limit")
+    return cmd
+
+
+class PreExitGateBridge:
+    """Runs untouched gate rules over an isolated view inside a bounded worker."""
+
+    def __init__(self):
+        self._gate_source = verify_pre_exit_gate_hash().decode("utf-8")
+
+    @staticmethod
+    def _remaining(deadline: float, timeout_sec: float) -> float:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError(f"pre_exit_gate timed out after {timeout_sec}s")
+        return remaining
+
+    async def _run_container_json(
+        self,
+        session: Any,
+        script: str,
+        request: dict[str, Any],
+        deadline: float,
+        timeout_sec: float,
+    ) -> dict[str, Any]:
+        cmd = _build_python_cmd(script, request)
+        remaining = self._remaining(deadline, timeout_sec)
+        exec_timeout = max(1, int(remaining))
+        async with asyncio.timeout(remaining):
+            res = await session.exec(cmd, timeout_sec=exec_timeout)
+        if res.get("timed_out"):
+            raise TimeoutError(f"pre_exit_gate timed out after {timeout_sec}s")
+        if res.get("truncated"):
+            raise RuntimeError("pre_exit_gate output was truncated")
+        if res.get("exit_code") != 0:
+            raise RuntimeError(
+                f"pre_exit_gate exited with status {res.get('exit_code')}"
+            )
+        return _extract_json(str(res.get("output", "")))
+
+    async def _collect_metadata(
+        self,
+        session: Any,
+        roots: list[str],
+        cited: list[str],
+        deadline: float,
+        timeout_sec: float,
+    ) -> tuple[list[str], dict[str, list[Any]]]:
+        walked: list[str] = []
+        files: dict[str, list[Any]] = {}
+        offset = 0
+        prune = sorted(pre_exit_gate.PRUNE_DIRS)
+        page_limit = min(METADATA_PAGE_BYTES, protocol.MAX_OUTPUT_BYTES - 4_000)
+
+        for _ in range(MAX_METADATA_PAGES):
+            page = await self._run_container_json(
+                session,
+                _PROBE,
+                {
+                    "roots": roots,
+                    "cited": cited,
+                    "prune": prune,
+                    "offset": offset,
+                    "limit": page_limit,
+                },
+                deadline,
+                timeout_sec,
+            )
+            entries = page.get("entries")
+            done = page.get("done")
+            next_offset = page.get("next_offset")
+            if (
+                not isinstance(entries, list)
+                or type(done) is not bool
+                or type(next_offset) is not int
+                or next_offset < offset
+                or (not done and next_offset <= offset)
+            ):
+                raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
+
+            for item in entries:
+                if (
+                    not isinstance(item, list)
+                    or len(item) != 3
+                    or item[0] not in ("w", "c")
+                    or not isinstance(item[1], str)
+                    or (item[2] is not None and not _is_valid_stat_info(item[2]))
+                ):
+                    raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
+                kind, fp, info = item
+                if kind == "w":
+                    walked.append(fp)
+                if info is not None:
+                    files[fp] = info
+
+            if done:
+                return walked, files
+            offset = next_offset
+
+        raise RuntimeError("pre_exit_gate workspace metadata exceeded page limit")
+
+    async def _read_file_bounded(
+        self,
+        session: Any,
+        fp: str,
+        info: list[Any],
+        deadline: float,
+        timeout_sec: float,
+    ) -> bytes:
+        size, mtime_ns = info[0], info[1]
+        if size <= protocol.MAX_READ_BYTES:
+            remaining = self._remaining(deadline, timeout_sec)
+            async with asyncio.timeout(remaining):
+                raw = await session.read_file(fp)
+            if len(raw) != size:
+                raise RuntimeError("pre_exit_gate file changed during read")
+            return raw
+
+        buf = bytearray()
+        offset = 0
+        while offset < size:
+            source_length = min(CHUNK_SOURCE_BYTES, size - offset)
+            max_encoded_bytes = min(CHUNK_RAW_BYTES, source_length)
+            page = await self._run_container_json(
+                session,
+                _READ_CHUNK,
+                {
+                    "path": fp,
+                    "offset": offset,
+                    "source_length": source_length,
+                    "max_encoded_bytes": max_encoded_bytes,
+                    "size": size,
+                    "mtime_ns": mtime_ns,
+                },
+                deadline,
+                timeout_sec,
+            )
+            data_b64 = page.get("data_b64")
+            encoding = page.get("encoding")
+            raw_len = page.get("raw_len")
+            if (
+                not isinstance(data_b64, str)
+                or encoding not in ("zlib", "raw")
+                or type(raw_len) is not int
+                or raw_len <= 0
+                or raw_len > source_length
+            ):
+                raise RuntimeError("pre_exit_gate chunk payload is invalid")
+            decoded = base64.b64decode(data_b64, validate=True)
+            if len(decoded) > max_encoded_bytes:
+                raise RuntimeError("pre_exit_gate chunk payload is invalid")
+            if encoding == "zlib":
+                decompressor = zlib.decompressobj()
+                try:
+                    chunk = decompressor.decompress(decoded, raw_len)
+                    tail = decompressor.flush()
+                except zlib.error as exc:
+                    raise RuntimeError("pre_exit_gate chunk payload is invalid") from exc
+                if (
+                    tail
+                    or decompressor.unconsumed_tail
+                    or not decompressor.eof
+                    or len(chunk) != raw_len
+                ):
+                    raise RuntimeError("pre_exit_gate chunk payload is invalid")
+            else:
+                if len(decoded) != raw_len:
+                    raise RuntimeError("pre_exit_gate file changed during read")
+                chunk = decoded
+            buf.extend(chunk)
+            offset += len(chunk)
+        if len(buf) != size:
+            raise RuntimeError("pre_exit_gate file changed during read")
+        return bytes(buf)
+
+    async def _run_worker(
+        self,
+        session: Any,
+        worker_request: dict[str, Any],
+        deadline: float,
+        timeout_sec: float,
+    ) -> dict[str, Any]:
+        cancel_event = getattr(session, "cancelled", None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise taskbridge.Cancelled()
+        self._remaining(deadline, timeout_sec)
+        stdin_bytes = json.dumps(worker_request).encode("utf-8")
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _WORKER,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        comm_task = asyncio.create_task(proc.communicate(stdin_bytes))
+        cancel_task = (
+            asyncio.create_task(cancel_event.wait())
+            if cancel_event is not None
+            else None
+        )
+        try:
+            wait_set = {comm_task} | ({cancel_task} if cancel_task is not None else set())
+            while not comm_task.done():
+                rem = self._remaining(deadline, timeout_sec)
+                done, _ = await asyncio.wait(
+                    wait_set,
+                    timeout=rem,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    raise TimeoutError(
+                        f"pre_exit_gate worker timed out after {timeout_sec}s"
+                    )
+                if comm_task in done:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    raise taskbridge.Cancelled()
+                if cancel_task is not None:
+                    wait_set.discard(cancel_task)
+            stdout, stderr = comm_task.result()
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(comm_task), timeout=WORKER_CLEANUP_TIMEOUT_S
+                )
+            except (Exception, asyncio.CancelledError):
+                proc._transport.close()
+                comm_task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            comm_task, proc.wait(), return_exceptions=True
+                        ),
+                        timeout=WORKER_CLEANUP_TIMEOUT_S,
+                    )
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
+            raise
+        finally:
+            if cancel_task is not None:
+                cancel_task.cancel()
+                try:
+                    await cancel_task
+                except BaseException:
+                    pass
+
+        if proc.returncode != 0:
+            detail = stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"pre_exit_gate worker failed: {detail[:300]}")
+        return _extract_json(stdout.decode("utf-8", "replace"))
+
+    async def exec_readonly(
+        self,
+        session: Any,
+        payload: dict[str, Any],
+        timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        cited = sorted({
+            match.group(1).rstrip(".")
+            for match in pre_exit_gate.CITED_RE.finditer(payload.get("final_reply", ""))
+            if not pre_exit_gate._is_scratch(match.group(1).rstrip("."))
+            and "/.../" not in match.group(1)
+        })
+        deadline = asyncio.get_running_loop().time() + timeout_sec
+        walked, files = await self._collect_metadata(
+            session,
+            list(payload["roots"]),
+            cited,
+            deadline,
+            timeout_sec,
+        )
+
+        contents_b64: dict[str, str] = {}
+        total_read_bytes = 0
+        previous = payload.get("input_snapshot", {}).get("files", {})
+        snapshot = payload["action"] == "snapshot"
+        for fp in dict.fromkeys([*walked, *cited]):
+            info = files.get(fp)
+            if info is None or not info[3] or info[0] == 0:
+                continue
+            ext = posixpath.splitext(fp)[1].lower()
+            if snapshot:
+                if (
+                    ext not in (".json", ".csv", ".tsv")
+                    or info[0] > pre_exit_gate.MAX_TMPL_BYTES
+                ):
+                    continue
+            elif (
+                pre_exit_gate._is_scratch(fp)
+                or ext not in (".json", ".csv", ".tsv", ".zip")
+                or (info[2] in previous and previous[info[2]][:2] == info[:2])
+            ):
+                continue
+            if (
+                info[0] > MAX_FILE_READ_BYTES
+                or total_read_bytes + info[0] > MAX_TOTAL_GATE_BYTES
+            ):
+                raise RuntimeError("pre_exit_gate file exceeds server memory budget")
+            raw = await self._read_file_bounded(session, fp, info, deadline, timeout_sec)
+            total_read_bytes += len(raw)
+            contents_b64[fp] = base64.b64encode(raw).decode("ascii")
+
+        worker_request = {
+            "gate_source": self._gate_source,
+            "action": payload["action"],
+            "roots": list(payload["roots"]),
+            "walked": walked,
+            "files": files,
+            "contents_b64": contents_b64,
+            "input_snapshot": payload.get("input_snapshot") or {},
+            "final_reply": payload.get("final_reply") or "",
+            "max_decompressed_bytes": MAX_DECOMPRESSED_BYTES,
+            "worker_memory_bytes": WORKER_MEMORY_BYTES,
+        }
+        return await self._run_worker(session, worker_request, deadline, timeout_sec)
+
+    async def snapshot(self, session: Any) -> dict[str, Any] | None:
+        """Captures the initial read-only workspace snapshot before Turn 1."""
+        roots = _roots_for(getattr(session, "workdir", None))
+        try:
+            return await self.exec_readonly(
+                session,
+                {"action": "snapshot", "roots": list(roots)},
+            )
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            await session.log(
+                f"pre_exit_gate snapshot failed open ({type(exc).__name__})"
+            )
+            return None
+
+    async def inspect(
+        self,
+        session: Any,
+        input_snapshot: dict[str, Any] | None,
+        final_reply: str,
+        *,
+        gate_turns_used: int,
+    ) -> tuple[bool, list[str], str | None, dict[str, Any]]:
+        """Runs inspection in a bounded worker, then formats repair results locally."""
+        if input_snapshot is None:
+            return True, [], None, {"skipped": "snapshot_unavailable"}
+        roots = _roots_for(getattr(session, "workdir", None))
+        error: Exception | None = None
+        result: dict[str, Any] = {}
+        if gate_turns_used < pre_exit_gate.MAX_GATE_TURNS:
+            try:
+                result = await self.exec_readonly(
+                    session,
+                    {
+                        "action": "inspect",
+                        "roots": list(roots),
+                        "input_snapshot": input_snapshot,
+                        "final_reply": final_reply,
+                    },
+                )
+            except (taskbridge.Cancelled, asyncio.CancelledError):
+                raise
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                error = exc
+
+        def _sync_exec(_payload: dict[str, Any], _timeout: int) -> dict[str, Any]:
+            if error is not None:
+                raise error
+            return result
+
+        return pre_exit_gate.run_pre_exit_gate(
+            _sync_exec,
+            input_snapshot,
+            final_reply,
+            gate_turns_used,
+            roots=roots,
+        )

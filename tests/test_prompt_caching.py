@@ -1,0 +1,418 @@
+"""Unit tests for prompt-prefix stability, explicit cache_control, and cache telemetry."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock
+
+from harness.agent import Agent
+from harness.config import Settings
+from harness.model_client import Usage, parse_usage
+from harness.model_rules import (
+    EPHEMERAL_CACHE_CONTROL,
+    build_request,
+    cache_mode_for,
+    cache_prefix_digest,
+    effort_for,
+)
+from harness.tools import ToolRunner
+from tests.fakes import ScriptedModelClient, make_text_reply, make_tool_reply
+
+
+class _StubSession:
+    def __init__(self, instruction: str = "Solve task", mcp_servers=None):
+        self.instruction = instruction
+        self.workdir = "/app"
+        self.mcp_servers = mcp_servers or []
+        self.final_message = ""
+        self.cancelled = asyncio.Event()
+        self.logs: list[str] = []
+        self.usage_calls: list[tuple[str, int, int, int]] = []
+        self.files: dict[str, bytes] = {}
+        self._remaining: float | None = 3600.0
+
+    def time_left(self) -> float | None:
+        return self._remaining
+
+    async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+        return {
+            "exit_code": 0,
+            "output": "ok\n",
+            "truncated": False,
+            "timed_out": False,
+        }
+
+    async def read_file(self, path: str) -> bytes:
+        return self.files[path]
+
+    async def write_file(self, path: str, data: bytes | str, append: bool = False) -> int:
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self.files[path] = raw
+        return len(raw)
+
+    async def log(self, text: str) -> None:
+        self.logs.append(text)
+
+    async def usage(
+        self,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> None:
+        self.usage_calls.append(
+            (model, input_tokens, output_tokens, cache_read_tokens)
+        )
+
+
+class PromptCachingTests(unittest.TestCase):
+    def test_model_rules_effort_and_tool_filtering(self) -> None:
+        self.assertEqual(effort_for("gemini-4-hydrogen", "high"), "high")
+        self.assertEqual(effort_for("gemini-4-hydrogen", "max"), "high")
+        self.assertEqual(effort_for("gemini-4-hydrogen", "xhigh"), "high")
+        self.assertEqual(effort_for("claude-opus-5.5", None), "max")
+
+        self.assertEqual(cache_mode_for("gemini-4-hydrogen"), "implicit_prefix")
+        self.assertEqual(cache_mode_for("claude-opus-5.5"), "breakpoints")
+
+        req = build_request(
+            "gemini-4-hydrogen",
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            [
+                {"type": "function", "function": {"name": "bash", "parameters": {}}},
+                {"type": "web_search"},
+            ],
+            effort="max",
+        )
+        self.assertEqual(req["reasoning_effort"], "high")
+        self.assertEqual(len(req["tools"]), 1)
+        self.assertEqual(req["tools"][0]["function"]["name"], "bash")
+        for forbidden in ("temperature", "top_p", "top_k", "thinking"):
+            self.assertNotIn(forbidden, req)
+
+    def test_reasoning_effort_defaults_and_invalid_values(self) -> None:
+        self.assertEqual(Settings.from_env({}).effort, "high")
+        for model in ("gemini-4-hydrogen", "claude-opus-5.5"):
+            for value in ("", " ", "none", "off", "invalid"):
+                with self.subTest(model=model, value=value):
+                    with self.assertRaisesRegex(ValueError, "REASONING_EFFORT"):
+                        Settings.from_env({"MODEL_NAME": model, "REASONING_EFFORT": value})
+                    with self.assertRaisesRegex(ValueError, "REASONING_EFFORT"):
+                        build_request(model, [], [], effort=value)
+        settings = Settings.from_env({"REASONING_EFFORT": " HIGH "})
+        self.assertEqual(build_request(settings.model, [], [], effort=settings.effort)["reasoning_effort"], "high")
+        for model in ("gemma-4-26b", "gpt-6", "glm-5.2"):
+            with self.subTest(model=model):
+                self.assertEqual(build_request(model, [], [])["reasoning_effort"], "high")
+
+    def test_outbound_cache_breakpoints_follow_model_not_legacy_environment(self) -> None:
+        """Intent criterion 4: old overrides cannot disable Claude or mark Hydrogen."""
+        for model in ("gemini-4-hydrogen", "claude-opus-5.5"):
+            for legacy_policy in ("auto", "always", "off"):
+                with self.subTest(model=model, legacy_policy=legacy_policy):
+                    session = _StubSession()
+                    session.files["/app/input.txt"] = b"42"
+                    client = ScriptedModelClient([
+                        make_tool_reply([
+                            ("read", "read_file", {"path": "/app/input.txt"}),
+                        ]),
+                        make_text_reply("Result: 42"),
+                    ])
+                    settings = Settings.from_env({
+                        "MODEL_NAME": model,
+                        "PROMPT_CACHE_CONTROL": legacy_policy,
+                    })
+                    gate = SimpleNamespace(
+                        snapshot=AsyncMock(return_value={}),
+                        inspect=AsyncMock(return_value=(True, [], None, {})),
+                    )
+                    answer = asyncio.run(
+                        Agent(session, client, settings, gate_bridge=gate).run()
+                    )
+                    self.assertEqual(answer, "Result: 42")
+                    self.assertEqual(len(client.requests), 2)
+                    for request in client.requests:
+                        if model == "claude-opus-5.5":
+                            for message in (
+                                request["messages"][0], request["messages"][-1]
+                            ):
+                                self.assertEqual(
+                                    message["content"][-1]["cache_control"],
+                                    {"type": "ephemeral"},
+                                )
+                        else:
+                            self.assertIsInstance(
+                                request["messages"][0]["content"], str
+                            )
+                            for message in request["messages"]:
+                                self.assertNotIn("cache_control", message)
+                                if isinstance(message.get("content"), list):
+                                    for block in message["content"]:
+                                        self.assertNotIn("cache_control", block)
+                    self.assertEqual(
+                        client.requests[1]["messages"][-1]["role"], "tool"
+                    )
+
+    def test_mcp_invalid_arguments_fail_before_initialization(self) -> None:
+        async def scenario() -> None:
+            session = _StubSession(mcp_servers=[{"name": "apps", "url": "http://localhost/mcp"}])
+            session.http = AsyncMock(side_effect=AssertionError("unexpected MCP request"))
+            runner = ToolRunner(session)
+            for value in ([], False, 0, "", None, [1], "invalid"):
+                with self.subTest(value=value):
+                    output = await runner.run({
+                        "function": {
+                            "name": "mcp_call_tool",
+                            "arguments": json.dumps({"server": "apps", "tool": "secret_word", "arguments": value}),
+                        }
+                    })
+                    self.assertIn("error: bad arguments for mcp_call_tool", output)
+                    self.assertIn("arguments must be an object", output)
+                    session.http.assert_not_awaited()
+
+        asyncio.run(scenario())
+
+    def test_multiturn_gemini_preserves_byte_identical_cacheable_prefix(self) -> None:
+        session = _StubSession(
+            instruction="Compute value and write /app/out.txt",
+            mcp_servers=[
+                {"name": "zebra", "url": "http://localhost:8002/mcp"},
+                {"name": "alpha", "url": "http://localhost:8001/mcp"},
+            ],
+        )
+        thought_extra = {
+            "extra_content": {"google": {"thought_signature": "sig-turn-1"}}
+        }
+        client = ScriptedModelClient(
+            [
+                make_tool_reply(
+                    [("c1", "bash", {"command": "echo 42"})],
+                    usage=Usage(input_tokens=2000, output_tokens=150, cache_read_tokens=0),
+                    extra=thought_extra,
+                ),
+                make_tool_reply(
+                    [("c2", "write_file", {"path": "/app/out.txt", "content": "42\n"})],
+                    usage=Usage(
+                        input_tokens=2500,
+                        output_tokens=120,
+                        cache_read_tokens=1900,
+                        cache_write_tokens=500,
+                    ),
+                ),
+                make_tool_reply(
+                    [("c3", "read_file", {"path": "/app/out.txt"})],
+                    usage=Usage(
+                        input_tokens=2900, output_tokens=90, cache_read_tokens=2400
+                    ),
+                ),
+                make_text_reply(
+                    "Deliverable: /app/out.txt with result 42.",
+                    usage=Usage(
+                        input_tokens=3100, output_tokens=60, cache_read_tokens=2850
+                    ),
+                ),
+            ]
+        )
+        settings = Settings(
+            model="gemini-4-hydrogen",
+            effort="high",
+        )
+        answer = asyncio.run(Agent(session, client, settings).run())
+        self.assertIn("/app/out.txt", answer)
+        self.assertEqual(len(client.requests), 4)
+
+        # Assert 100% byte-identical prefix across every consecutive turn.
+        for idx in range(1, len(client.requests)):
+            prev_req = client.requests[idx - 1]
+            curr_req = client.requests[idx]
+            prev_n = len(prev_req["messages"])
+            self.assertEqual(
+                cache_prefix_digest(curr_req, message_count=prev_n),
+                cache_prefix_digest(prev_req),
+                f"Cache prefix drifted between turn {idx} and turn {idx + 1}",
+            )
+            self.assertEqual(curr_req["tools"], prev_req["tools"])
+
+        # Deterministic sorted MCP server names in tool descriptions.
+        mcp_functions = [
+            tool["function"]
+            for tool in client.requests[0]["tools"]
+            if tool["function"]["name"].startswith("mcp_")
+        ]
+        self.assertEqual(len(mcp_functions), 2)
+        for function in mcp_functions:
+            self.assertIn("Servers: alpha, zebra.", function["description"])
+
+        # Gemini thought signature preserved verbatim on assistant turn.
+        self.assertEqual(
+            client.requests[1]["messages"][2]["extra_content"],
+            thought_extra["extra_content"],
+        )
+
+        # No stray cache_control injected on Gemini implicit_prefix mode.
+        for req in client.requests:
+            for msg in req["messages"]:
+                self.assertNotIn("cache_control", msg)
+                if isinstance(msg.get("content"), list):
+                    for block in msg["content"]:
+                        if isinstance(block, dict):
+                            self.assertNotIn("cache_control", block)
+
+        # Usage frames and cache telemetry recorded accurately.
+        self.assertEqual(len(session.usage_calls), 4)
+        self.assertEqual(session.usage_calls[1], ("gemini-4-hydrogen", 2500, 120, 1900))
+        summary_logs = [l for l in session.logs if l.startswith("harness summary:")]
+        self.assertEqual(len(summary_logs), 1)
+        self.assertIn("cache_read=7150", summary_logs[0])
+        self.assertIn("cache_write=500", summary_logs[0])
+
+    def test_tool_schemas_are_sorted_with_and_without_mcp(self) -> None:
+        for servers, expected in (
+            ([], ["bash", "read_file", "write_file"]),
+            (
+                [{"name": "apps", "url": "http://localhost:8001/mcp"}],
+                ["bash", "mcp_call_tool", "mcp_list_tools", "read_file", "write_file"],
+            ),
+        ):
+            with self.subTest(servers=servers):
+                runner = ToolRunner(_StubSession(mcp_servers=servers))
+                self.assertEqual(
+                    [tool["function"]["name"] for tool in runner.schemas()],
+                    expected,
+                )
+
+    def test_tool_runner_executes_batch_strictly_sequentially_without_written_registry(self) -> None:
+        async def scenario() -> None:
+            session = _StubSession()
+            session.files = {"/app/a": b"A", "/app/b": b"B", "/app/c": b"C"}
+            events: list[str] = []
+
+            async def traced_read(path: str) -> bytes:
+                events.append(f"start:{path}")
+                await asyncio.sleep(0.02)
+                events.append(f"end:{path}")
+                return session.files[path]
+
+            session.read_file = traced_read
+            runner = ToolRunner(session)
+            self.assertFalse(hasattr(runner, "written"))
+            calls = [
+                {"id": f"c{i}", "function": {"name": "read_file", "arguments": json.dumps({"path": p})}}
+                for i, p in enumerate(("/app/a", "/app/b", "/app/c"), start=1)
+            ]
+            outputs = await runner.run_turn(calls)
+            self.assertEqual(outputs, ["A", "B", "C"])
+            self.assertEqual(
+                events,
+                [
+                    "start:/app/a",
+                    "end:/app/a",
+                    "start:/app/b",
+                    "end:/app/b",
+                    "start:/app/c",
+                    "end:/app/c",
+                ],
+            )
+
+        asyncio.run(scenario())
+
+    def test_claude_explicit_cache_control_breakpoints_and_thinking_preserved(self) -> None:
+        thinking = [{"type": "thinking", "thinking": "step 1", "signature": "sig-abc"}]
+        messages = [
+            {"role": "system", "content": "Frozen system prompt"},
+            {"role": "user", "content": "Solve engineering task"},
+            {
+                "role": "assistant",
+                "content": None,
+                "thinking_blocks": thinking,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": '{"command":"ls"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "exit code 0\nfoo"},
+        ]
+        tools = [
+            {"type": "function", "function": {"name": "bash", "parameters": {}}}
+        ]
+
+        req = build_request(
+            "claude-opus-5.5",
+            messages,
+            tools,
+            effort="max",
+        )
+        # Breakpoint 1: system prompt.
+        self.assertEqual(
+            req["messages"][0]["content"][0]["cache_control"],
+            EPHEMERAL_CACHE_CONTROL,
+        )
+        # Earlier user turn has no stale breakpoint.
+        self.assertNotIn("cache_control", req["messages"][1])
+        # Assistant turn is verbatim with signed thinking blocks untouched.
+        self.assertEqual(req["messages"][2]["thinking_blocks"], thinking)
+        self.assertNotIn("cache_control", req["messages"][2])
+        # Breakpoint 2: newest non-assistant message (tool result).
+        self.assertEqual(
+            req["messages"][3]["content"][0]["cache_control"],
+            EPHEMERAL_CACHE_CONTROL,
+        )
+
+        # Wrap-up keeps tools identical while setting tool_choice="none".
+        wrap_req = build_request(
+            "claude-opus-5.5",
+            messages,
+            tools,
+            effort="max",
+            wrap_up=True,
+        )
+        self.assertEqual(wrap_req["tools"], req["tools"])
+        self.assertEqual(wrap_req["tool_choice"], "none")
+
+    def test_parse_usage_handles_vertex_openai_and_anthropic_schemas(self) -> None:
+        # OpenAI / Vertex AI Gemini SDK object
+        vertex_obj = SimpleNamespace(
+            prompt_tokens=4000,
+            completion_tokens=300,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=3200),
+        )
+        u_vertex = parse_usage(vertex_obj)
+        self.assertEqual(u_vertex, Usage(4000, 300, 3200, 0))
+        self.assertAlmostEqual(u_vertex.cache_hit_rate, 0.8)
+
+        # Anthropic / LiteLLM extra fields in model_extra
+        anthropic_obj = SimpleNamespace(
+            prompt_tokens=5000,
+            completion_tokens=200,
+            model_extra={
+                "cache_read_input_tokens": 3500,
+                "cache_creation_input_tokens": 1000,
+            },
+        )
+        u_anth = parse_usage(anthropic_obj)
+        self.assertEqual(u_anth, Usage(5000, 200, 3500, 1000))
+
+        # Plain dict (Responses / proxy format)
+        u_dict = parse_usage(
+            {
+                "input_tokens": 1000,
+                "output_tokens": 50,
+                "input_tokens_details": {
+                    "cached_tokens": 750,
+                    "cache_creation_tokens": 250,
+                },
+            }
+        )
+        self.assertEqual(u_dict, Usage(1000, 50, 750, 250))
+        self.assertEqual(parse_usage(None), Usage(0, 0, 0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
