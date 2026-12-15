@@ -842,6 +842,7 @@ exec(compile(sys.argv[1], "<gate-worker>", "exec"))
                 self.assertGreater(len(payload), protocol.MAX_READ_BYTES)
                 (ws / "big.csv").write_bytes(payload)
                 session.read_calls.clear()
+                session.exec_calls.clear()
                 ok, findings, repair, meta = asyncio.run(
                     bridge.inspect(session, snapshot, "Wrote /app/big.csv", gate_turns_used=0)
                 )
@@ -852,6 +853,42 @@ exec(compile(sys.argv[1], "<gate-worker>", "exec"))
             self.assertIsNotNone(repair)
             self.assertIsNone(meta["gate_error"])
             self.assertNotIn("/app/big.csv", session.read_calls)
+            self.assertGreaterEqual(len(session.exec_calls), 6)
+
+    def test_chunked_read_raw_fallback_for_incompressible_archive(self) -> None:
+        from harness import gate_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            session = _WorkspaceSession(ws, "Incompressible zip")
+            bridge = PreExitGateBridge()
+            with (
+                patch.object(gate_bridge, "_roots_for", return_value=("/app",)),
+                patch.object(protocol, "MAX_READ_BYTES", 256),
+                patch.object(gate_bridge, "CHUNK_RAW_BYTES", 128),
+                patch.object(gate_bridge, "CHUNK_SOURCE_BYTES", 512),
+            ):
+                snapshot = asyncio.run(bridge.snapshot(session))
+                self.assertIsNotNone(snapshot)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                    zf.writestr("noise.bin", os.urandom(600))
+                    zf.writestr("bad.json", b'{"load_kn": "TBD"}')
+                (ws / "bundle.zip").write_bytes(buf.getvalue())
+                session.read_calls.clear()
+                session.exec_calls.clear()
+                ok, findings, repair, meta = asyncio.run(
+                    bridge.inspect(session, snapshot, "Wrote /app/bundle.zip", gate_turns_used=0)
+                )
+            self.assertFalse(ok)
+            self.assertEqual(
+                findings,
+                ["NULL_OR_NAN: /app/bundle.zip::bad.json:$.load_kn (placeholder 'TBD')"],
+            )
+            self.assertIsNotNone(repair)
+            self.assertIsNone(meta["gate_error"])
+            self.assertNotIn("/app/bundle.zip", session.read_calls)
+            self.assertGreaterEqual(len(session.exec_calls), 5)
 
     def test_dangling_symlinks_do_not_abort_snapshot_or_inspection(self) -> None:
         from harness import gate_bridge

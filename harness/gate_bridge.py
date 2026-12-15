@@ -11,6 +11,7 @@ import posixpath
 import shlex
 import sys
 from typing import Any
+import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness import pre_exit_gate
@@ -25,6 +26,7 @@ RELAY_MAX_ARG_BYTES = 100_000
 METADATA_PAGE_BYTES = 64_000
 MAX_METADATA_PAGES = 256
 CHUNK_RAW_BYTES = 72_000
+CHUNK_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_FILE_READ_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_GATE_BYTES = 128 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -85,15 +87,28 @@ print(json.dumps({"entries": entries, "done": done, "next_offset": idx}))
 """
 
 _READ_CHUNK = """
-import base64, json, os, sys
+import base64, json, os, sys, zlib
 req = json.loads(sys.argv[1])
 with open(req["path"], "rb") as fh:
     st = os.fstat(fh.fileno())
     if st.st_size != req["size"] or st.st_mtime_ns != req["mtime_ns"]:
         raise RuntimeError("file changed during read")
     fh.seek(req["offset"])
-    chunk = fh.read(req["length"])
-print(json.dumps({"data_b64": base64.b64encode(chunk).decode("ascii")}))
+    chunk = fh.read(req["source_length"])
+comp = zlib.compress(chunk, 1)
+if len(comp) <= req["max_encoded_bytes"]:
+    payload = comp
+    encoding = "zlib"
+    raw_len = len(chunk)
+else:
+    payload = chunk[:req["max_encoded_bytes"]]
+    encoding = "raw"
+    raw_len = len(payload)
+print(json.dumps({
+    "data_b64": base64.b64encode(payload).decode("ascii"),
+    "encoding": encoding,
+    "raw_len": raw_len,
+}))
 """
 
 _WORKER = """
@@ -406,14 +421,16 @@ class PreExitGateBridge:
         buf = bytearray()
         offset = 0
         while offset < size:
-            length = min(CHUNK_RAW_BYTES, size - offset)
+            source_length = min(CHUNK_SOURCE_BYTES, size - offset)
+            max_encoded_bytes = min(CHUNK_RAW_BYTES, source_length)
             page = await self._run_container_json(
                 session,
                 _READ_CHUNK,
                 {
                     "path": fp,
                     "offset": offset,
-                    "length": length,
+                    "source_length": source_length,
+                    "max_encoded_bytes": max_encoded_bytes,
                     "size": size,
                     "mtime_ns": mtime_ns,
                 },
@@ -421,11 +438,37 @@ class PreExitGateBridge:
                 timeout_sec,
             )
             data_b64 = page.get("data_b64")
-            if not isinstance(data_b64, str):
+            encoding = page.get("encoding")
+            raw_len = page.get("raw_len")
+            if (
+                not isinstance(data_b64, str)
+                or encoding not in ("zlib", "raw")
+                or type(raw_len) is not int
+                or raw_len <= 0
+                or raw_len > source_length
+            ):
                 raise RuntimeError("pre_exit_gate chunk payload is invalid")
-            chunk = base64.b64decode(data_b64, validate=True)
-            if not chunk or len(chunk) > length:
-                raise RuntimeError("pre_exit_gate file changed during read")
+            decoded = base64.b64decode(data_b64, validate=True)
+            if len(decoded) > max_encoded_bytes:
+                raise RuntimeError("pre_exit_gate chunk payload is invalid")
+            if encoding == "zlib":
+                decompressor = zlib.decompressobj()
+                try:
+                    chunk = decompressor.decompress(decoded, raw_len)
+                    tail = decompressor.flush()
+                except zlib.error as exc:
+                    raise RuntimeError("pre_exit_gate chunk payload is invalid") from exc
+                if (
+                    tail
+                    or decompressor.unconsumed_tail
+                    or not decompressor.eof
+                    or len(chunk) != raw_len
+                ):
+                    raise RuntimeError("pre_exit_gate chunk payload is invalid")
+            else:
+                if len(decoded) != raw_len:
+                    raise RuntimeError("pre_exit_gate file changed during read")
+                chunk = decoded
             buf.extend(chunk)
             offset += len(chunk)
         if len(buf) != size:
