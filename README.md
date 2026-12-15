@@ -74,11 +74,18 @@ This starts the WebSocket server, not an evaluation. Runtime settings, caching
 and gate behavior are described in [notes §6](docs/competition-notes.md#6-the-harness-interface).
 Task-data access and model calls still require the [readiness gates](docs/readiness.md).
 
-Run the offline unit test suite from the repo root (requires `websockets` and `pyyaml`; zero API calls):
+For offline tests, install runtime dependencies plus the test-only `pyyaml`
+and `pytest` packages, then run both suites from the repo root (zero API calls):
 
 ```sh
-python -m unittest discover -s tests
+python -m pip install -r requirements.txt pyyaml pytest
+python -m unittest discover -s tests -v
+python -m pytest -v
 ```
+
+Invoke pytest as a module so the repo root stays on its import path on Linux.
+Test-only dependencies stay out of `requirements.txt` to keep the serve bundle
+lean. Automated runs are configured in the [CI workflow](.github/workflows/ci.yml).
 
 The official evaluator tools live in
 [google-research/ple](https://github.com/google-research/ple). Inside the
