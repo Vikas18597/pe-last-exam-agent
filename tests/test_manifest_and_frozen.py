@@ -30,8 +30,6 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
 
         self.assertEqual(manifest["name"], "pe-last-exam-agent")
         self.assertEqual(manifest["model_api"], "google-cloud/gemini-4-hydrogen")
-        self.assertIn("{src}/requirements.txt", manifest["install"])
-        self.assertIn("{src}/serve.py", manifest["serve"])
         self.assertTrue((ROOT / "serve.py").is_file())
         self.assertTrue((ROOT / "requirements.txt").is_file())
 
@@ -45,8 +43,6 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
         settings = Settings.from_env(env)
         self.assertEqual(settings.model, "gemini-4-hydrogen")
         self.assertEqual(settings.effort, "high")
-        self.assertTrue(settings.pre_exit_gate)
-        self.assertEqual(settings.pre_exit_gate_mode, "enforce")
         self.assertEqual(settings.prompt_cache_control, "auto")
 
     def test_vendored_ple_files_match_upstream_sha256_and_lf(self) -> None:

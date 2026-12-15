@@ -90,50 +90,49 @@ class PreExitGateBridge:
         res = await session.exec(cmd, timeout_sec=timeout_sec)
         if res.get("timed_out"):
             raise TimeoutError(f"pre_exit_gate timed out after {timeout_sec}s")
+        if res.get("truncated"):
+            raise RuntimeError("pre_exit_gate output was truncated")
         if res.get("exit_code") != 0:
             raise RuntimeError(
                 f"pre_exit_gate exited with status {res.get('exit_code')}"
             )
         return _extract_json(str(res.get("output", "")))
 
-    async def snapshot(self, session: Any) -> dict[str, Any]:
+    async def snapshot(self, session: Any) -> dict[str, Any] | None:
         """Captures the initial read-only workspace snapshot before Turn 1."""
         roots = _roots_for(getattr(session, "workdir", None))
         try:
-            data = await self.exec_readonly(
+            return await self.exec_readonly(
                 session,
                 {"action": "snapshot", "roots": list(roots)},
                 timeout_sec=pre_exit_gate.GATE_TIMEOUT_S,
             )
-            return data if isinstance(data, dict) else {}
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except Exception as exc:  # pylint: disable=broad-exception-caught
             await session.log(
                 f"pre_exit_gate snapshot failed open ({type(exc).__name__})"
             )
-            return {}
+            return None
 
     async def inspect(
         self,
         session: Any,
-        input_snapshot: dict[str, Any],
+        input_snapshot: dict[str, Any] | None,
         final_reply: str,
         *,
         gate_turns_used: int,
-        mode: str = "enforce",
     ) -> tuple[bool, list[str], str | None, dict[str, Any]]:
         """Runs frozen `pre_exit_gate.run_pre_exit_gate` over `session.exec`."""
+        if input_snapshot is None:
+            return True, [], None, {"skipped": "snapshot_unavailable"}
         roots = _roots_for(getattr(session, "workdir", None))
-        if mode not in ("enforce", "shadow") or (
-            gate_turns_used >= pre_exit_gate.MAX_GATE_TURNS
-        ):
+        if gate_turns_used >= pre_exit_gate.MAX_GATE_TURNS:
             return pre_exit_gate.run_pre_exit_gate(
                 lambda _p, _t: {},
                 input_snapshot,
                 final_reply,
                 gate_turns_used,
-                mode=mode,
                 roots=roots,
             )
 
@@ -164,6 +163,5 @@ class PreExitGateBridge:
             input_snapshot,
             final_reply,
             gate_turns_used,
-            mode=mode,
             roots=roots,
         )

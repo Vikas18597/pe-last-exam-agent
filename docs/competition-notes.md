@@ -247,6 +247,12 @@ From the [Guide][guide], the [Agents][agents] page and the
   reading graders or our own artifacts during a run, no bypassing the
   egress proxy, no provider-hosted tools (they return `400`). Never log or
   keep hidden-task content.
+- **Our packaged runtime** (15 Dec; [agent](../harness/agent.py),
+  [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
+  history is append-only, schemas are sorted, and context overflow or
+  incomplete model output ends with an explicit error. The frozen gate is
+  enforced when its baseline is available; snapshot or inspection failures
+  are reported distinctly, without requesting repairs from an unknown baseline.
 - **Samples** in [`sample_submissions/`][ple-samples]: `minimal`,
   `custom-openai` (OpenAI Chat Completions on any model, with context
   compaction and deadline handling), `plan-verify`, `hermes-opus`,

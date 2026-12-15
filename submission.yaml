@@ -24,6 +24,4 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "high"
-  PRE_EXIT_GATE: "on"
-  PRE_EXIT_GATE_MODE: "enforce"
   PROMPT_CACHE_CONTROL: "auto"

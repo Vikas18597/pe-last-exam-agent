@@ -136,6 +136,7 @@ class ToolRunner:
                 if names:
                     entry["function"]["description"] += f" Servers: {names}."
                 tools.append(entry)
+        tools.sort(key=lambda tool: tool["function"]["name"])
         return tools
 
     def schemas(self) -> list[dict[str, Any]]:

@@ -3,8 +3,7 @@
 Preserves a byte-identical cacheable prompt prefix across turns:
 - Static frozen `system_baseline.txt`
 - Deterministic immutable tool schema list (`ToolRunner.schemas()`)
-- Strictly append-only conversation history (no rotating timestamps or
-  in-place mutations during normal solving)
+- Strictly append-only conversation history
 - Bounded read-only `pre_exit_gate.py` completion check (at most 1 repair pass)
 """
 
@@ -21,7 +20,7 @@ from harness import VENDOR_DIR  # noqa: F401
 from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge, verify_pre_exit_gate_hash
 from harness.model_client import ModelClient, ModelError, ModelReply, Usage
-from harness.model_rules import build_request, cache_mode_for, fingerprint
+from harness.model_rules import build_request, cache_mode_for
 from harness.tools import ToolRunner
 import taskbridge
 
@@ -34,14 +33,13 @@ SYSTEM_PROMPT_SHA256 = (
 
 RETRY_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
 CONTEXT_FULL_RE = re.compile(
-    r"context.{0,40}(length|limit|window|too long|exceed)"
+    r"context.{0,40}(length|limit|window|too long|exceed|overflow)"
     r"|prompt is too long"
     r"|maximum context"
     r"|token limit"
     r"|too many tokens",
     re.IGNORECASE,
 )
-CUT_KEEP = 600
 WRAP_UP_NOTE = (
     "Time is almost up. Stop calling tools and write your concise final "
     "summary of every deliverable, its absolute path, and the key results."
@@ -62,31 +60,6 @@ def load_system_prompt() -> str:
 def verify_frozen_artifacts() -> tuple[str, bytes]:
     """Fail-fast startup verification of frozen Wave 11 prompt and gate files."""
     return load_system_prompt(), verify_pre_exit_gate_hash()
-
-
-def _shorten_oldest_tools(messages: list[dict[str, Any]]) -> int:
-    """Emergency context-full recovery: trims the older half of long tool outputs."""
-    long_indices = [
-        idx
-        for idx, msg in enumerate(messages)
-        if msg.get("role") == "tool"
-        and isinstance(msg.get("content"), str)
-        and len(msg["content"]) > 2 * CUT_KEEP
-    ]
-    if not long_indices:
-        return 0
-    to_cut = long_indices[: max(1, len(long_indices) // 2)]
-    for idx in to_cut:
-        text = messages[idx]["content"]
-        messages[idx] = {
-            **messages[idx],
-            "content": (
-                f"{text[:CUT_KEEP]}\n"
-                "[... cut to fit context; re-run the tool if needed ...]\n"
-                f"{text[-CUT_KEEP:]}"
-            ),
-        }
-    return len(to_cut)
 
 
 async def _sleep_cancelable(session: Any, seconds: float) -> None:
@@ -118,9 +91,9 @@ class Agent:
             load_system_prompt() if system_prompt is None else system_prompt
         )
         self.tools = ToolRunner(session, exec_timeout_sec=settings.exec_timeout_sec)
-        self.gate_bridge = gate_bridge
-        if self.gate_bridge is None and settings.pre_exit_gate:
-            self.gate_bridge = PreExitGateBridge()
+        self.gate_bridge = (
+            PreExitGateBridge() if gate_bridge is None else gate_bridge
+        )
         self.usage = Usage()
         self.turns = 0
         self.last_text = ""
@@ -135,33 +108,24 @@ class Agent:
         )
         await self.session.log(
             f"harness start: model={self.settings.model} "
-            f"effort={self.settings.effort} cache_mode={cache_mode} "
-            f"pre_exit_gate={self.settings.pre_exit_gate}"
+            f"effort={self.settings.effort} cache_mode={cache_mode}"
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": self.session.instruction},
         ]
         try:
-            input_snapshot: dict[str, Any] = {}
-            if self.settings.pre_exit_gate and self.gate_bridge is not None:
-                input_snapshot = await self.gate_bridge.snapshot(self.session)
+            input_snapshot = await self.gate_bridge.snapshot(self.session)
 
             final = await self._work(messages)
 
-            if (
-                self.settings.pre_exit_gate
-                and self.gate_bridge is not None
-                and not self.session.cancelled.is_set()
-                and not self._in_wrap_up()
-            ):
+            if not self.session.cancelled.is_set() and not self._in_wrap_up():
                 gate_ok, findings, repair_prompt, meta = (
                     await self.gate_bridge.inspect(
                         self.session,
                         input_snapshot,
                         final,
                         gate_turns_used=0,
-                        mode=self.settings.pre_exit_gate_mode,
                     )
                 )
                 codes = sorted(
@@ -172,18 +136,30 @@ class Agent:
                     }
                 )
                 checked_count = len(meta.get("checked_files") or [])
-                await self.session.log(
-                    "pre_exit_gate: "
-                    f"ok={gate_ok} mode={self.settings.pre_exit_gate_mode} "
-                    f"checked={checked_count} "
-                    f"findings={len(findings)} "
-                    f"codes={','.join(codes) or 'none'}"
-                )
+                if meta.get("gate_error"):
+                    error_type = str(meta["gate_error"]).split(":", 1)[0]
+                    await self.session.log(
+                        f"pre_exit_gate: gate_error={error_type}"
+                    )
+                elif meta.get("skipped"):
+                    await self.session.log(
+                        f"pre_exit_gate: skipped={meta['skipped']}"
+                    )
+                else:
+                    await self.session.log(
+                        f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
+                        f"findings={len(findings)} "
+                        f"codes={','.join(codes) or 'none'}"
+                    )
                 if not gate_ok and repair_prompt:
                     messages.append({"role": "user", "content": repair_prompt})
                     final = await self._work(messages)
 
             return final or self.last_text
+        except ModelError as exc:
+            self.session.final_message = ""
+            await self.session.log(f"harness failed: {exc}")
+            raise
         except taskbridge.Cancelled:
             await self.session.log("harness cancelled; returning latest summary")
             return self.last_text
@@ -202,12 +178,6 @@ class Agent:
         while True:
             if self.session.cancelled.is_set():
                 raise taskbridge.Cancelled()
-            if (
-                self.settings.max_turns is not None
-                and self.turns >= self.settings.max_turns
-            ):
-                return self.last_text
-
             wrap_up = forced_wrap_up or self._in_wrap_up()
             if wrap_up and not wrap_up_prompted:
                 messages.append({"role": "user", "content": WRAP_UP_NOTE})
@@ -240,6 +210,14 @@ class Agent:
                 f"tool_calls={len(reply.tool_calls)}"
             )
 
+            expected_finish = "tool_calls" if reply.tool_calls else "stop"
+            if reply.finish_reason != expected_finish:
+                raise ModelError(
+                    None,
+                    "incomplete model output "
+                    f"(finish_reason={reply.finish_reason!r})",
+                )
+
             if reply.content:
                 self.last_text = reply.content
                 self.session.final_message = reply.content
@@ -265,7 +243,6 @@ class Agent:
         self, messages: list[dict[str, Any]], *, wrap_up: bool
     ) -> ModelReply | None:
         waits = iter(RETRY_WAITS)
-        last_400_fp: str | None = None
 
         while True:
             request = build_request(
@@ -277,25 +254,17 @@ class Agent:
                 max_output_tokens=self.settings.max_output_tokens,
                 cache_policy=self.settings.prompt_cache_control,
             )
-            fp = fingerprint(request)
-            if last_400_fp is not None and fp == last_400_fp:
-                await self.session.log("model 400: request unchanged, stopping")
-                return None
-
             try:
                 return await self._call_cancelable(request, wrap_up=wrap_up)
             except ModelError as exc:
                 status = exc.status
                 if status == 400:
-                    last_400_fp = fp
                     detail = f"{exc} {exc.body}"
                     if CONTEXT_FULL_RE.search(detail):
-                        cut = _shorten_oldest_tools(messages)
-                        if cut > 0:
-                            await self.session.log(
-                                f"context full (400): shortened {cut} old tool results"
-                            )
-                            continue
+                        raise ModelError(
+                            400,
+                            "model context overflow; stopping without rewriting history",
+                        ) from exc
                     await self.session.log(
                         f"non-retryable model error (status=400): {str(exc)[:200]}"
                     )

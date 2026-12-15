@@ -32,10 +32,6 @@ def family(model: str) -> str:
         return "gpt"
     if "glm-" in low:
         return "glm"
-    if "deepseek" in low:
-        return "deepseek"
-    if "qwen" in low:
-        return "qwen"
     return "other"
 
 
@@ -45,7 +41,7 @@ def effort_for(model: str, requested: str | None = None) -> str | None:
     if requested is None:
         if fam == "gemini":
             return "high"
-        if fam in ("claude", "glm", "deepseek") or "gpt-6" in model.lower():
+        if fam in ("claude", "glm") or "gpt-6" in model.lower():
             return "max"
         return "high"
 
@@ -196,10 +192,4 @@ def cache_prefix_digest(
         "messages": prefix_msgs,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def fingerprint(request: dict[str, Any]) -> str:
-    """Returns a canonical SHA-256 of the entire outgoing model request."""
-    canonical = json.dumps(request, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

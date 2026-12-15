@@ -17,6 +17,7 @@ from harness.model_rules import (
     cache_prefix_digest,
     effort_for,
 )
+from harness.tools import ToolRunner
 from tests.fakes import ScriptedModelClient, make_text_reply, make_tool_reply
 
 
@@ -139,7 +140,6 @@ class PromptCachingTests(unittest.TestCase):
         settings = Settings(
             model="gemini-4-hydrogen",
             effort="high",
-            pre_exit_gate=False,
             prompt_cache_control="auto",
         )
         answer = asyncio.run(Agent(session, client, settings).run())
@@ -159,8 +159,14 @@ class PromptCachingTests(unittest.TestCase):
             self.assertEqual(curr_req["tools"], prev_req["tools"])
 
         # Deterministic sorted MCP server names in tool descriptions.
-        mcp_desc = client.requests[0]["tools"][-1]["function"]["description"]
-        self.assertIn("Servers: alpha, zebra.", mcp_desc)
+        mcp_functions = [
+            tool["function"]
+            for tool in client.requests[0]["tools"]
+            if tool["function"]["name"].startswith("mcp_")
+        ]
+        self.assertEqual(len(mcp_functions), 2)
+        for function in mcp_functions:
+            self.assertIn("Servers: alpha, zebra.", function["description"])
 
         # Gemini thought signature preserved verbatim on assistant turn.
         self.assertEqual(
@@ -185,6 +191,20 @@ class PromptCachingTests(unittest.TestCase):
         self.assertIn("cache_read=7150", summary_logs[0])
         self.assertIn("cache_write=500", summary_logs[0])
 
+    def test_tool_schemas_are_sorted_with_and_without_mcp(self) -> None:
+        for servers, expected in (
+            ([], ["bash", "read_file", "write_file"]),
+            (
+                [{"name": "apps", "url": "http://localhost:8001/mcp"}],
+                ["bash", "mcp_call_tool", "mcp_list_tools", "read_file", "write_file"],
+            ),
+        ):
+            with self.subTest(servers=servers):
+                runner = ToolRunner(_StubSession(mcp_servers=servers))
+                self.assertEqual(
+                    [tool["function"]["name"] for tool in runner.schemas()],
+                    expected,
+                )
     def test_claude_explicit_cache_control_breakpoints_and_thinking_preserved(self) -> None:
         thinking = [{"type": "thinking", "thinking": "step 1", "signature": "sig-abc"}]
         messages = [

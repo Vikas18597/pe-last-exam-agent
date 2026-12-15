@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness.agent import Agent
@@ -60,7 +61,7 @@ def _run_gate_command_locally(cmd: str, cwd: Path) -> dict[str, Any]:
 class _WorkspaceSession:
     """In-process session backed by a real temporary directory mapped to `/app`."""
 
-    def __init__(self, workspace: Path, instruction: str, *, fail_exec: bool = False):
+    def __init__(self, workspace: Path, instruction: str):
         self.workspace = workspace
         self.workdir = "/app"
         self.instruction = instruction
@@ -70,7 +71,6 @@ class _WorkspaceSession:
         self.logs: list[str] = []
         self.usage_calls: list[tuple[str, int, int, int]] = []
         self.exec_calls: list[str] = []
-        self.fail_exec = fail_exec
 
     def _map_path(self, path: str) -> Path:
         if path.startswith("/app/"):
@@ -86,8 +86,6 @@ class _WorkspaceSession:
         if self.cancelled.is_set():
             raise taskbridge.Cancelled()
         self.exec_calls.append(command)
-        if self.fail_exec:
-            return {"exit_code": 1, "output": "boom", "truncated": False, "timed_out": False}
         if "__PLE_GATE_REQ__" in command:
             return _run_gate_command_locally(command, self.workspace)
         return {"exit_code": 0, "output": "ok\n", "truncated": False, "timed_out": False}
@@ -143,7 +141,7 @@ class PreExitGateIntegrationTests(unittest.TestCase):
                         make_text_reply(f"Completed deliverable at {out_file}."),
                     ]
                 )
-                settings = Settings(pre_exit_gate=True, pre_exit_gate_mode="enforce")
+                settings = Settings()
                 answer = asyncio.run(Agent(session, client, settings).run())
                 self.assertIn("Completed deliverable", answer)
                 # Exactly 2 model turns (write + summary), 0 repair turns!
@@ -177,7 +175,9 @@ class PreExitGateIntegrationTests(unittest.TestCase):
                         make_text_reply(f"Repaired and verified {out_file}."),
                     ]
                 )
-                settings = Settings(pre_exit_gate=True, pre_exit_gate_mode="enforce")
+                settings = Settings.from_env(
+                    {"PRE_EXIT_GATE": "off", "PRE_EXIT_GATE_MODE": "shadow", "MAX_TURNS": "1"}
+                )
                 answer = asyncio.run(Agent(session, client, settings).run())
                 self.assertIn("Repaired", answer)
                 self.assertEqual(len(client.requests), 4)
@@ -200,56 +200,81 @@ class PreExitGateIntegrationTests(unittest.TestCase):
             finally:
                 gate_bridge._roots_for = orig
 
-    def test_shadow_mode_and_fail_open_and_toggle_off(self) -> None:
+    def test_snapshot_and_inspection_failures_are_reported_without_repair(self) -> None:
         from harness import gate_bridge
 
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp)
-            orig = self._patch_roots(ws)
-            try:
-                out_file = "/app/bad.json"
-                # Shadow mode: detects defect but does NOT trigger repair turn.
-                session_shadow = _WorkspaceSession(ws, "Shadow")
-                client_shadow = ScriptedModelClient(
-                    [
-                        make_tool_reply([("c1", "write_file", {"path": out_file, "content": "{not json"})]),
-                        make_text_reply(f"Wrote {out_file}"),
-                    ]
-                )
-                asyncio.run(
-                    Agent(
-                        session_shadow,
-                        client_shadow,
-                        Settings(pre_exit_gate=True, pre_exit_gate_mode="shadow"),
-                    ).run()
-                )
-                self.assertEqual(len(client_shadow.requests), 2)
-                self.assertTrue(
-                    any("pre_exit_gate: ok=True mode=shadow" in l and "INVALID_JSON" in l for l in session_shadow.logs)
-                )
+        failures = (
+            {"exit_code": 1, "output": "boom"},
+            {"exit_code": 0, "output": '{"files":', "truncated": True},
+            {"exit_code": 0, "output": "{}", "truncated": True},
+            {"exit_code": 0, "output": "not JSON"},
+            {"exit_code": 0, "output": "", "timed_out": True},
+        )
+        for stage in ("snapshot", "inspect"):
+            for failed_result in failures:
+                with self.subTest(stage=stage, result=failed_result), tempfile.TemporaryDirectory() as tmp:
+                    ws = Path(tmp)
+                    orig = self._patch_roots(ws)
+                    try:
+                        (ws / "untouched.json").write_bytes(b"")
+                        session = _WorkspaceSession(ws, "Write a valid deliverable")
+                        real_exec = session.exec
+                        failed_at = 1 if stage == "snapshot" else 2
 
-                # Fail-open on container exec failure.
-                session_err = _WorkspaceSession(ws, "FailOpen", fail_exec=True)
-                client_err = ScriptedModelClient([make_text_reply("All done")])
-                ans = asyncio.run(
-                    Agent(
-                        session_err,
-                        client_err,
-                        Settings(pre_exit_gate=True, pre_exit_gate_mode="enforce"),
-                    ).run()
-                )
-                self.assertEqual(ans, "All done")
-                self.assertEqual(len(client_err.requests), 1)
+                        async def exec_with_failure(command, timeout_sec=120):
+                            if gate_exec.await_count == failed_at:
+                                return failed_result
+                            return await real_exec(command, timeout_sec)
 
-                # Toggle off: zero gate exec calls.
-                session_off = _WorkspaceSession(ws, "Off")
-                client_off = ScriptedModelClient([make_text_reply("Quick done")])
-                asyncio.run(
-                    Agent(session_off, client_off, Settings(pre_exit_gate=False)).run()
+                        client = ScriptedModelClient(
+                            [
+                                make_tool_reply([
+                                    ("c1", "write_file", {"path": "result.json", "content": '{"load_kn":125.4}'})
+                                ]),
+                                make_text_reply("Completed /app/result.json."),
+                            ]
+                        )
+                        with patch.object(session, "exec", new=AsyncMock(side_effect=exec_with_failure)) as gate_exec:
+                            answer = asyncio.run(Agent(session, client, Settings()).run())
+                        self.assertEqual(answer, "Completed /app/result.json.")
+                        self.assertEqual(len(client.requests), 2)
+                        self.assertEqual(gate_exec.await_count, failed_at)
+                        self.assertEqual((ws / "untouched.json").read_bytes(), b"")
+                        self.assertEqual(json.loads((ws / "result.json").read_bytes()), {"load_kn": 125.4})
+                        status = (
+                            "pre_exit_gate: skipped=snapshot_unavailable"
+                            if stage == "snapshot"
+                            else "pre_exit_gate: gate_error="
+                        )
+                        self.assertTrue(any(line.startswith(status) for line in session.logs))
+                        self.assertFalse(any("pre_exit_gate: ok=True" in line for line in session.logs))
+                    finally:
+                        gate_bridge._roots_for = orig
+
+    def test_empty_snapshot_still_enforces_the_gate(self) -> None:
+        async def scenario() -> None:
+            bridge = PreExitGateBridge()
+            session = _WorkspaceSession(Path("."), "Check deliverables")
+            with patch.object(
+                bridge,
+                "exec_readonly",
+                new=AsyncMock(side_effect=[
+                    {},
+                    {"findings": ["INVALID_JSON: /app/result.json"], "checked_files": ["/app/result.json"]},
+                ]),
+            ) as execute:
+                snapshot = await bridge.snapshot(session)
+                self.assertEqual(snapshot, {})
+                ok, findings, repair, meta = await bridge.inspect(
+                    session, snapshot, "Done", gate_turns_used=0
                 )
-                self.assertEqual(session_off.exec_calls, [])
-            finally:
-                gate_bridge._roots_for = orig
+                self.assertFalse(ok)
+                self.assertEqual(findings, ["INVALID_JSON: /app/result.json"])
+                self.assertIsNotNone(repair)
+                self.assertIsNone(meta["gate_error"])
+                self.assertEqual(execute.await_count, 2)
+
+        asyncio.run(scenario())
 
     def test_cancellation_propagates_out_of_gate_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -259,6 +284,8 @@ class PreExitGateIntegrationTests(unittest.TestCase):
             bridge = PreExitGateBridge()
             with self.assertRaises(taskbridge.Cancelled):
                 asyncio.run(bridge.snapshot(session))
+            with self.assertRaises(taskbridge.Cancelled):
+                asyncio.run(bridge.inspect(session, {}, "Done", gate_turns_used=0))
 
 
 if __name__ == "__main__":
