@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 import unittest
 from typing import Any
+from unittest.mock import AsyncMock
 
 from harness.agent import Agent
 from harness.config import Settings
@@ -73,7 +75,6 @@ class PromptCachingTests(unittest.TestCase):
         self.assertEqual(effort_for("gemini-4-hydrogen", "max"), "high")
         self.assertEqual(effort_for("gemini-4-hydrogen", "xhigh"), "high")
         self.assertEqual(effort_for("claude-opus-5.5", None), "max")
-        self.assertIsNone(effort_for("gemini-4-hydrogen", "off"))
 
         self.assertEqual(cache_mode_for("gemini-4-hydrogen", "auto"), "implicit_prefix")
         self.assertEqual(cache_mode_for("claude-opus-5.5", "auto"), "breakpoints")
@@ -95,6 +96,40 @@ class PromptCachingTests(unittest.TestCase):
         self.assertEqual(req["tools"][0]["function"]["name"], "bash")
         for forbidden in ("temperature", "top_p", "top_k", "thinking"):
             self.assertNotIn(forbidden, req)
+
+    def test_reasoning_effort_defaults_and_invalid_values(self) -> None:
+        self.assertEqual(Settings.from_env({}).effort, "high")
+        for model in ("gemini-4-hydrogen", "claude-opus-5.5"):
+            for value in ("", " ", "none", "off", "invalid"):
+                with self.subTest(model=model, value=value):
+                    with self.assertRaisesRegex(ValueError, "REASONING_EFFORT"):
+                        Settings.from_env({"MODEL_NAME": model, "REASONING_EFFORT": value})
+                    with self.assertRaisesRegex(ValueError, "REASONING_EFFORT"):
+                        build_request(model, [], [], effort=value)
+        settings = Settings.from_env({"REASONING_EFFORT": " HIGH "})
+        self.assertEqual(build_request(settings.model, [], [], effort=settings.effort)["reasoning_effort"], "high")
+        for model in ("gemma-4-26b", "gpt-6", "glm-5.2"):
+            with self.subTest(model=model):
+                self.assertEqual(build_request(model, [], [])["reasoning_effort"], "high")
+
+    def test_mcp_invalid_arguments_fail_before_initialization(self) -> None:
+        async def scenario() -> None:
+            session = _StubSession(mcp_servers=[{"name": "apps", "url": "http://localhost/mcp"}])
+            session.http = AsyncMock(side_effect=AssertionError("unexpected MCP request"))
+            runner = ToolRunner(session)
+            for value in ([], False, 0, "", None, [1], "invalid"):
+                with self.subTest(value=value):
+                    output = await runner.run({
+                        "function": {
+                            "name": "mcp_call_tool",
+                            "arguments": json.dumps({"server": "apps", "tool": "secret_word", "arguments": value}),
+                        }
+                    })
+                    self.assertIn("error: bad arguments for mcp_call_tool", output)
+                    self.assertIn("arguments must be an object", output)
+                    session.http.assert_not_awaited()
+
+        asyncio.run(scenario())
 
     def test_multiturn_gemini_preserves_byte_identical_cacheable_prefix(self) -> None:
         session = _StubSession(

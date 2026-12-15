@@ -143,7 +143,10 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 [
                     make_tool_reply([("m1", "mcp_list_tools", {"server": "apps"})]),
                     make_tool_reply(
-                        [("m2", "mcp_call_tool", {"server": "apps", "tool": "secret_word", "arguments": {}})]
+                        [
+                            ("m2", "mcp_call_tool", {"server": "apps", "tool": "secret_word"}),
+                            ("m3", "mcp_call_tool", {"server": "apps", "tool": "secret_word", "arguments": {}}),
+                        ]
                     ),
                     make_text_reply("MCP lookup complete."),
                 ]
@@ -159,12 +162,16 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 self.assertEqual(result["type"], "done")
                 self.assertEqual(
                     [request["method"] for request in rpc_requests],
-                    ["initialize", "notifications/initialized", "tools/list", "tools/call"],
+                    ["initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call"],
                 )
                 self.assertTrue(all(request["jsonrpc"] == "2.0" for request in rpc_requests))
                 self.assertEqual(rpc_requests[2]["params"], {})
                 self.assertEqual(
                     rpc_requests[3]["params"],
+                    {"name": "secret_word", "arguments": {}},
+                )
+                self.assertEqual(
+                    rpc_requests[4]["params"],
                     {"name": "secret_word", "arguments": {}},
                 )
                 self.assertEqual(
@@ -176,8 +183,12 @@ class ProtocolAndErrorTests(unittest.TestCase):
                     }],
                 )
                 self.assertEqual(
-                    client.requests[2]["messages"][-1],
+                    client.requests[2]["messages"][-2],
                     {"role": "tool", "tool_call_id": "m2", "content": "QUARTZ-42"},
+                )
+                self.assertEqual(
+                    client.requests[2]["messages"][-1],
+                    {"role": "tool", "tool_call_id": "m3", "content": "QUARTZ-42"},
                 )
             finally:
                 server.close()
@@ -280,13 +291,53 @@ class ProtocolAndErrorTests(unittest.TestCase):
             try:
                 ev = MockEvaluator()
                 result = await ev.run_task(url, "Bad request test")
-                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["type"], "error")
+                self.assertIn("invalid request schema", result["message"])
                 self.assertEqual(len(client.requests), 1)
             finally:
                 server.close()
                 await server.wait_closed()
 
         asyncio.run(scenario_400_stop())
+
+    def test_terminal_errors_do_not_publish_stale_main_repair_or_wrap_up_summaries(self) -> None:
+        async def scenario(phase: str, status: int | None, message: str) -> None:
+            stale = (
+                make_text_reply("Original defective summary.")
+                if phase == "repair"
+                else make_tool_reply([("c1", "bash", {"command": "true"})], content="Working summary.")
+            )
+            failures = [ModelError(status, message)]
+            if status is None or status == 503:
+                failures.append(ModelError(status, message))
+            steps = failures if phase == "wrap_up" else [stale, *failures]
+            client = ScriptedModelClient(steps)
+            gate = PreExitGateBridge()
+            gate.snapshot = AsyncMock(return_value={})
+            gate.inspect = AsyncMock(return_value=(False, ["INVALID_JSON: /app/result.json"], "Repair JSON.", {}))
+            server, url = await _run_server(make_handler(client, Settings(), gate_bridge=gate))
+            try:
+                limits = {"agent_timeout_sec": 60} if phase == "wrap_up" else None
+                with patch("harness.agent.RETRY_WAITS", (0.0,)):
+                    result = await MockEvaluator().run_task(url, "Complete deliverables", limits=limits)
+                self.assertEqual(result["type"], "error")
+                self.assertIn(message, result["message"])
+                self.assertNotIn("final_message", result)
+                self.assertEqual(len(client.requests), len(steps))
+                self.assertEqual(gate.inspect.await_count, 1 if phase == "repair" else 0)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        for phase in ("main", "repair", "wrap_up"):
+            for status, message in (
+                (400, "invalid request schema"),
+                (401, "unauthorized"),
+                (503, "service unavailable"),
+                (None, "model returned empty choices"),
+            ):
+                with self.subTest(phase=phase, status=status):
+                    asyncio.run(scenario(phase, status, message))
 
     def test_incomplete_replies_never_publish_or_execute_in_any_loop(self) -> None:
         async def scenario(phase: str, has_tools: bool, reason: str) -> None:

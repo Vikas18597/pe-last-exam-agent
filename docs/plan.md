@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-15 (corrected submission history, completion and gate contracts after review).**
+**Last updated: 2026-12-15 (bounded gate transport and terminal model errors after review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -21,10 +21,12 @@ Issues; each work item below becomes one Issue when it starts.
   offline `kit check`), and root `LICENSE` (Apache-2.0, approved
   2026-12-15) is committed. `artifacts/` and `runs.md` are still held
   pending scored dev runs.
-- **Packaging review:** context overflow stops without changing history;
-  incomplete replies cannot publish summaries or execute tools. The enforced
-  gate distinguishes unavailable snapshots and inspection errors from passes.
-  Complete tool schemas are sorted; unused runtime modes are removed.
+- **Packaging review:** terminal model errors and incomplete replies cannot
+  publish stale summaries. The frozen gate compares read-only workspace views
+  in server memory; snapshots and final replies never enter container commands.
+  Bounded probes reject incomplete scans, and unavailable gates remain distinct
+  from passes. MCP arguments are checked before initialization; model-specific
+  compatibility is limited to Hydrogen and Claude, without reasoning opt-outs.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -347,3 +349,10 @@ decided.
   schemas, and connected protocol tests to observed results. Frozen prompt,
   frozen gate and vendored kit files remain unchanged. No readiness gate
   changed, paid API call made or evaluation run executed.
+- 2026-12-15: addressed five follow-up packaging findings: moved frozen gate
+  evaluation into server memory behind bounded read-only probes and file reads,
+  propagated terminal model errors in main and repair loops, rejected explicit
+  invalid MCP arguments before initialization, and removed unused model-family
+  branches and reasoning-disable aliases. Frozen artifacts and vendored kit
+  files remain unchanged. No readiness gate changed, paid API call made or
+  evaluation run executed.

@@ -233,11 +233,13 @@ class ToolRunner:
             ]
             return clip(json.dumps(brief), MCP_CATALOG_CHARS)
         if name == "mcp_call_tool":
-            client = await self._client(self._text(args, "server"))
-            arguments = args.get("arguments") or {}
+            arguments = args.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise TypeError("arguments must be an object")
-            result = await client.call_tool(self._text(args, "tool"), arguments)
+            server = self._text(args, "server")
+            tool = self._text(args, "tool")
+            client = await self._client(server)
+            result = await client.call_tool(tool, arguments)
             return clip(_mcp_text(result), MAX_BASH_CHARS)
         return f"error: there is no tool named {name!r}"
 

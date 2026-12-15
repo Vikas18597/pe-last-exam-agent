@@ -190,9 +190,6 @@ class Agent:
                     forced_wrap_up = True
                     continue
                 return self.last_text
-            if reply is None:
-                return self.last_text
-
             self.turns += 1
             self.usage.add(reply.usage)
             await self.session.usage(
@@ -241,7 +238,7 @@ class Agent:
 
     async def _call_with_recovery(
         self, messages: list[dict[str, Any]], *, wrap_up: bool
-    ) -> ModelReply | None:
+    ) -> ModelReply:
         waits = iter(RETRY_WAITS)
 
         while True:
@@ -268,7 +265,7 @@ class Agent:
                     await self.session.log(
                         f"non-retryable model error (status=400): {str(exc)[:200]}"
                     )
-                    return None
+                    raise
 
                 retryable = (
                     status is None
@@ -280,7 +277,7 @@ class Agent:
                     await self.session.log(
                         f"model error (status={status}): stopping after retries"
                     )
-                    return None
+                    raise
 
                 if exc.retry_after is not None:
                     wait = min(max(wait, exc.retry_after), 60.0)

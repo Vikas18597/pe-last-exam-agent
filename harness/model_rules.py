@@ -1,7 +1,7 @@
 """Per-model request shaping and deterministic prompt-caching rules.
 
 Matches PLE `kit/model_proxy` and upstream `docs/models.md`:
-- Vertex AI Gemini (`gemini-4-hydrogen`) and OpenAI cache static prefixes
+- Vertex AI Gemini (`gemini-4-hydrogen`) caches static prefixes
   automatically whenever the prefix `(model, tools, messages[:k])` is 100%
   byte-identical across turns (`implicit_prefix` mode).
 - Claude requires explicit `cache_control: {"type": "ephemeral"}` breakpoints
@@ -20,34 +20,27 @@ import json
 from typing import Any
 
 EPHEMERAL_CACHE_CONTROL = {"type": "ephemeral"}
+VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 def family(model: str) -> str:
     low = model.lower()
     if "claude" in low:
         return "claude"
-    if "gemini" in low or "gemma" in low:
+    if "gemini-4-hydrogen" in low:
         return "gemini"
-    if "gpt-" in low or low.startswith("gpt"):
-        return "gpt"
-    if "glm-" in low:
-        return "glm"
     return "other"
 
 
-def effort_for(model: str, requested: str | None = None) -> str | None:
+def effort_for(model: str, requested: str | None = None) -> str:
     """Returns a proxy-valid `reasoning_effort` value for `model`."""
     fam = family(model)
     if requested is None:
-        if fam == "gemini":
-            return "high"
-        if fam in ("claude", "glm") or "gpt-6" in model.lower():
-            return "max"
-        return "high"
+        return "max" if fam == "claude" else "high"
 
     cleaned = requested.strip().lower()
-    if cleaned in ("", "none", "off"):
-        return None
+    if cleaned not in VALID_EFFORTS:
+        raise ValueError(f"invalid REASONING_EFFORT: {requested!r}")
     if fam == "gemini" and cleaned in ("xhigh", "max"):
         return "high"
     return cleaned
@@ -169,9 +162,7 @@ def build_request(
         req["tools"] = clean_tools
         req["tool_choice"] = "none" if wrap_up else "auto"
 
-    resolved_effort = effort_for(model, effort)
-    if resolved_effort is not None:
-        req["reasoning_effort"] = resolved_effort
+    req["reasoning_effort"] = effort_for(model, effort)
 
     return req
 

@@ -249,10 +249,14 @@ From the [Guide][guide], the [Agents][agents] page and the
   keep hidden-task content.
 - **Our packaged runtime** (15 Dec; [agent](../harness/agent.py),
   [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
-  history is append-only, schemas are sorted, and context overflow or
-  incomplete model output ends with an explicit error. The frozen gate is
-  enforced when its baseline is available; snapshot or inspection failures
-  are reported distinctly, without requesting repairs from an unknown baseline.
+  history is append-only, schemas are sorted, and terminal model errors or
+  incomplete output end with an explicit error. The frozen gate evaluates
+  read-only workspace metadata and file bytes in server memory, without sending
+  snapshots or final replies in container commands. Probes stay below the
+  pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/5cf736f8/kit/relay.py);
+  incomplete scans are rejected. The gate is enforced when its baseline is
+  available; snapshot or inspection failures are reported distinctly, without
+  requesting repairs from an unknown baseline.
 - **Samples** in [`sample_submissions/`][ple-samples]: `minimal`,
   `custom-openai` (OpenAI Chat Completions on any model, with context
   compaction and deadline handling), `plan-verify`, `hermes-opus`,

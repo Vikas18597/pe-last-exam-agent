@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import io
 import json
 from pathlib import Path
-import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from typing import Any
 from unittest.mock import AsyncMock, patch
+import zipfile
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness.agent import Agent
@@ -25,34 +26,64 @@ from tests.fakes import ScriptedModelClient, make_text_reply, make_tool_reply
 
 
 def _run_gate_command_locally(cmd: str, cwd: Path) -> dict[str, Any]:
-    """Executes the exact base64 script + heredoc stdin command with local Python.
+    """Executes probe argv with a POSIX namespace mapped to a local workspace."""
+    argv = shlex.split(cmd.split(" && ", 1)[1])
+    request = json.loads(argv[-1])
 
-    Works identically on Windows and Linux without needing bash, while proving
-    the exact frozen `pre_exit_gate.py` bytes and JSON CLI execute cleanly.
-    """
-    b64_match = re.search(r"'([A-Za-z0-9+/=]+)'\s*<<'__PLE_GATE_REQ__'\n([A-Za-z0-9+/=\s]+)\n__PLE_GATE_REQ__", cmd)
-    if not b64_match:
-        raise AssertionError(f"Unexpected gate command format: {cmd[:200]}")
-    script_bytes = base64.b64decode(b64_match.group(1))
-    req_bytes = base64.b64decode(b64_match.group(2).strip())
+    def local(path: str) -> str:
+        if path == "/app":
+            return str(cwd)
+        if path.startswith("/app/"):
+            return str(cwd / path[len("/app/"):])
+        raise AssertionError(f"Unexpected container path: {path}")
+
+    request["roots"] = [local(path) for path in request["roots"]]
+    request["cited"] = [local(path) for path in request["cited"]]
+    runner = """
+import os, sys
+def audit(event, args):
+    if event == "open":
+        path, mode, flags = args
+        if (mode and any(c in mode for c in "wax+")) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            raise RuntimeError("gate attempted a filesystem write")
+    if event in ("os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.system", "subprocess.Popen"):
+        raise RuntimeError("gate attempted a mutating operation")
+sys.addaudithook(audit)
+program = sys.argv.pop(1)
+exec(compile(program, "<container-probe>", "exec"))
+"""
     proc = subprocess.run(
         [
             sys.executable,
             "-I",
+            "-B",
             "-c",
-            "import sys; exec(compile(sys.argv[1],'pre_exit_gate.py','exec'))",
-            script_bytes.decode("utf-8"),
+            runner,
+            argv[-2],
+            json.dumps(request),
         ],
-        input=req_bytes,
         capture_output=True,
         cwd=str(cwd),
         timeout=15,
         check=False,
     )
+    output = proc.stdout.decode("utf-8", "replace")
+    if proc.returncode == 0:
+        view = json.loads(output)
+
+        def remote(path: str) -> str:
+            relative = Path(path).relative_to(cwd)
+            return "/app" if not relative.parts else f"/app/{relative.as_posix()}"
+
+        view["walked"] = [remote(path) for path in view["walked"]]
+        view["files"] = {
+            remote(path): [info[0], info[1], remote(info[2]), info[3]]
+            for path, info in view["files"].items()
+        }
+        output = json.dumps(view)
     return {
         "exit_code": proc.returncode,
-        "output": proc.stdout.decode("utf-8", "replace")
-        + proc.stderr.decode("utf-8", "replace"),
+        "output": output + proc.stderr.decode("utf-8", "replace"),
         "truncated": False,
         "timed_out": False,
     }
@@ -71,6 +102,8 @@ class _WorkspaceSession:
         self.logs: list[str] = []
         self.usage_calls: list[tuple[str, int, int, int]] = []
         self.exec_calls: list[str] = []
+        self.read_calls: list[str] = []
+        self._upload = AsyncMock(side_effect=AssertionError("relay attempted to stage a command"))
 
     def _map_path(self, path: str) -> Path:
         if path.startswith("/app/"):
@@ -86,11 +119,14 @@ class _WorkspaceSession:
         if self.cancelled.is_set():
             raise taskbridge.Cancelled()
         self.exec_calls.append(command)
-        if "__PLE_GATE_REQ__" in command:
+        if len(command.encode("utf-8")) >= 100_000:
+            await self._upload(command)
+        if command.startswith("PY="):
             return _run_gate_command_locally(command, self.workspace)
         return {"exit_code": 0, "output": "ok\n", "truncated": False, "timed_out": False}
 
     async def read_file(self, path: str) -> bytes:
+        self.read_calls.append(path)
         return self._map_path(path).read_bytes()
 
     async def write_file(self, path: str, data: bytes | str, append: bool = False) -> int:
@@ -116,12 +152,12 @@ class _WorkspaceSession:
 
 
 class PreExitGateIntegrationTests(unittest.TestCase):
-    def _patch_roots(self, workspace: Path):
-        """Returns a context-like pair to point gate roots at `workspace`."""
+    def _patch_roots(self):
+        """Maps the container root to the subprocess workspace."""
         from harness import gate_bridge
 
         orig = gate_bridge._roots_for
-        gate_bridge._roots_for = lambda _wd: (str(workspace),)
+        gate_bridge._roots_for = lambda _wd: ("/app",)
         return orig
 
     def test_valid_deliverable_passes_without_extra_repair_turn(self) -> None:
@@ -129,7 +165,7 @@ class PreExitGateIntegrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            orig = self._patch_roots(ws)
+            orig = self._patch_roots()
             try:
                 out_file = "/app/result.json"
                 session = _WorkspaceSession(ws, f"Write {out_file}")
@@ -157,7 +193,7 @@ class PreExitGateIntegrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            orig = self._patch_roots(ws)
+            orig = self._patch_roots()
             try:
                 out_file = "/app/report.json"
                 local_file = ws / "report.json"
@@ -209,12 +245,15 @@ class PreExitGateIntegrationTests(unittest.TestCase):
             {"exit_code": 0, "output": "{}", "truncated": True},
             {"exit_code": 0, "output": "not JSON"},
             {"exit_code": 0, "output": "", "timed_out": True},
+            {"exit_code": 0, "output": "{}"},
+            {"exit_code": 0, "output": '{"walked":["/app/result.json"],"files":{}}'},
+            {"exit_code": 0, "output": '{"walked":[],"files":{"/app/result.json":[1]}}'},
         )
         for stage in ("snapshot", "inspect"):
             for failed_result in failures:
                 with self.subTest(stage=stage, result=failed_result), tempfile.TemporaryDirectory() as tmp:
                     ws = Path(tmp)
-                    orig = self._patch_roots(ws)
+                    orig = self._patch_roots()
                     try:
                         (ws / "untouched.json").write_bytes(b"")
                         session = _WorkspaceSession(ws, "Write a valid deliverable")
@@ -286,6 +325,105 @@ class PreExitGateIntegrationTests(unittest.TestCase):
                 asyncio.run(bridge.snapshot(session))
             with self.assertRaises(taskbridge.Cancelled):
                 asyncio.run(bridge.inspect(session, {}, "Done", gate_turns_used=0))
+
+    def test_large_snapshot_and_reply_never_stage_or_write_in_task_container(self) -> None:
+        """PLE relay's pinned 100,000-byte staging boundary is never reached."""
+        from harness import gate_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "template.json").write_text(json.dumps({f"key_{i:04d}": i for i in range(3800)}))
+            session = _WorkspaceSession(ws, "Check deliverables")
+            bridge = PreExitGateBridge()
+            with patch.object(gate_bridge, "_roots_for", return_value=("/app",)):
+                snapshot = asyncio.run(bridge.snapshot(session))
+                self.assertIsNotNone(snapshot)
+                self.assertGreater(len(json.dumps(snapshot).encode("utf-8")), 90_000)
+                self.assertLess(len(json.dumps(snapshot).encode("utf-8")), 100_000)
+                (ws / "result.json").write_bytes(b'{"load_kn":"TBD"}')
+                before = {path.name: path.read_bytes() for path in ws.iterdir()}
+                reply = "SERVER_ONLY_REPLY " * 10_000 + "/app/result.json"
+                ok, findings, repair, meta = asyncio.run(
+                    bridge.inspect(session, snapshot, reply, gate_turns_used=0)
+                )
+            self.assertFalse(ok)
+            self.assertEqual(findings, ["NULL_OR_NAN: /app/result.json:$.load_kn (placeholder 'TBD')"])
+            self.assertIsNotNone(repair)
+            self.assertIsNone(meta["gate_error"])
+            self.assertEqual(len(session.exec_calls), 2)
+            self.assertTrue(all(len(command.encode("utf-8")) < 100_000 for command in session.exec_calls))
+            self.assertTrue(all("SERVER_ONLY_REPLY" not in command and "key_0000" not in command for command in session.exec_calls))
+            session._upload.assert_not_awaited()
+            self.assertEqual(session.read_calls, ["/app/template.json", "/app/result.json"])
+            self.assertEqual({path.name: path.read_bytes() for path in ws.iterdir()}, before)
+
+    def test_probe_argument_limit_rejects_before_dispatch(self) -> None:
+        async def scenario() -> None:
+            session = _WorkspaceSession(Path("."), "Check deliverables")
+            bridge = PreExitGateBridge()
+            for payload in (
+                {"action": "snapshot", "roots": ["/app/" + "x" * 100_000]},
+                {"action": "snapshot", "roots": ["/app/" + "'" * 3000]},
+                {"action": "inspect", "roots": ["/app"], "input_snapshot": {}, "final_reply": "/app/" + "x" * 100_000 + ".json"},
+            ):
+                with self.subTest(action=payload["action"]):
+                    with self.assertRaisesRegex(RuntimeError, "relay argument limit"):
+                        await bridge.exec_readonly(session, payload)
+            self.assertEqual(session.exec_calls, [])
+            session._upload.assert_not_awaited()
+            capped = await bridge.inspect(session, {}, "Done", gate_turns_used=1)
+            self.assertEqual(capped, (True, [], None, {"skipped": "max_gate_turns_reached"}))
+            self.assertEqual(session.exec_calls, [])
+
+        asyncio.run(scenario())
+
+    def test_server_memory_view_preserves_templates_archives_and_cited_files(self) -> None:
+        from harness import gate_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "example.json").write_bytes(b'{"load":1,"units":"kN","note":"baseline"}')
+            (ws / "example.csv").write_bytes(b"item,load,units\nA,1,kN\n")
+            session = _WorkspaceSession(ws, "Check deliverables")
+            bridge = PreExitGateBridge()
+            with patch.object(gate_bridge, "_roots_for", return_value=("/app",)):
+                snapshot = asyncio.run(bridge.snapshot(session))
+                self.assertIsNotNone(snapshot)
+                (ws / "report.json").write_bytes(b'{"load":"TBD","units":"kN"}')
+                (ws / "report.csv").write_bytes(b"item,load\nA,NaN\n")
+                (ws / ".hidden").mkdir()
+                (ws / ".hidden" / "report.json").write_bytes(b"{")
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr("empty.txt", b"")
+                    bundle.writestr("table.tsv", "x\ty\n1\tTBD\n")
+                (ws / "bundle.zip").write_bytes(archive.getvalue())
+                session.read_calls.clear()
+                ok, findings, repair, meta = asyncio.run(
+                    bridge.inspect(
+                        session, snapshot,
+                        "Done /app/.hidden/report.json and /app/missing.txt",
+                        gate_turns_used=0,
+                    )
+                )
+            self.assertFalse(ok)
+            self.assertIsNotNone(repair)
+            self.assertIsNone(meta["gate_error"])
+            invalid_json = [finding for finding in findings if finding.startswith("INVALID_JSON: /app/.hidden/report.json ")]
+            self.assertEqual(len(invalid_json), 1)
+            self.assertEqual(set(findings) - set(invalid_json), {
+                "MISSING_OR_EMPTY: /app/bundle.zip::empty.txt",
+                "CSV_DEFECT: /app/bundle.zip::table.tsv (placeholder/NaN at row 2 col y)",
+                "CSV_DEFECT: /app/report.csv (placeholder/NaN at row 2 col load)",
+                "MISSING_KEY: /app/report.csv:units (vs example.csv)",
+                "NULL_OR_NAN: /app/report.json:$.load (placeholder 'TBD')",
+                "MISSING_KEY: /app/report.json:note (vs example.json)",
+                "MISSING_OR_EMPTY: /app/missing.txt",
+            })
+            self.assertEqual(len(findings), 8)
+            self.assertEqual(set(session.read_calls), {
+                "/app/bundle.zip", "/app/report.csv", "/app/report.json", "/app/.hidden/report.json",
+            })
 
 
 if __name__ == "__main__":
