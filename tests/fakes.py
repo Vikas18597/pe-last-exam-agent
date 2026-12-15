@@ -75,7 +75,9 @@ class ScriptedModelClient:
     async def complete(self, request: dict[str, Any]) -> ModelReply:
         self.requests.append(copy.deepcopy(request))
         if not self._steps:
-            return make_text_reply("fallback complete")
+            raise AssertionError(
+                f"ScriptedModelClient exhausted after {len(self.requests)} request(s)"
+            )
         step = self._steps.pop(0)
         if callable(step):
             result = step(copy.deepcopy(request))

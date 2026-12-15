@@ -454,6 +454,26 @@ class ProtocolAndErrorTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_scripted_model_client_raises_when_exhausted(self) -> None:
+        async def scenario() -> None:
+            empty = ScriptedModelClient([])
+            with self.assertRaisesRegex(
+                AssertionError, r"ScriptedModelClient exhausted after 1 request\(s\)"
+            ):
+                await empty.complete({"messages": []})
+            self.assertEqual(len(empty.requests), 1)
+
+            single = ScriptedModelClient([make_text_reply("ok")])
+            reply = await single.complete({"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(reply.content, "ok")
+            with self.assertRaisesRegex(
+                AssertionError, r"ScriptedModelClient exhausted after 2 request\(s\)"
+            ):
+                await single.complete({"messages": []})
+            self.assertEqual(len(single.requests), 2)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
