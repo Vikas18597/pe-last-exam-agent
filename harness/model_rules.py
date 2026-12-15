@@ -46,13 +46,8 @@ def effort_for(model: str, requested: str | None = None) -> str:
     return cleaned
 
 
-def cache_mode_for(model: str, policy: str = "auto") -> str:
-    """Resolves prompt-caching mode: `breakpoints`, `implicit_prefix`, or `off`."""
-    normalized = (policy or "auto").strip().lower()
-    if normalized == "always":
-        return "breakpoints"
-    if normalized == "off":
-        return "off"
+def cache_mode_for(model: str) -> str:
+    """Resolves automatic prompt caching: `breakpoints` or `implicit_prefix`."""
     if family(model) == "claude":
         return "breakpoints"
     return "implicit_prefix"
@@ -146,10 +141,9 @@ def build_request(
     effort: str | None = None,
     wrap_up: bool = False,
     max_output_tokens: int = 32_000,
-    cache_policy: str = "auto",
 ) -> dict[str, Any]:
     """Builds a deterministic, cache-friendly Chat Completions request."""
-    mode = cache_mode_for(model, cache_policy)
+    mode = cache_mode_for(model)
     req: dict[str, Any] = {
         "model": model,
         "messages": _prepare_messages(messages, mode=mode),

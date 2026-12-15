@@ -533,6 +533,110 @@ class PreExitGateIntegrationTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 asyncio.run(scenario(mode))
 
+    def test_buffered_worker_output_is_drained_or_closed_during_bounded_cleanup(self) -> None:
+        """Intent criterion 5: pipe backpressure must not defeat worker deadlines."""
+        from harness import gate_bridge
+
+        async def scenario(mode: str, stream: str, resume_drain: bool) -> None:
+            session = _WorkspaceSession(Path("."), "Buffered worker")
+            bridge = PreExitGateBridge()
+            spawned: list[asyncio.subprocess.Process] = []
+            release = asyncio.Event()
+            drained = asyncio.Event()
+            real_create = asyncio.create_subprocess_exec
+            worker = (
+                "import sys, time; "
+                f"sys.{stream}.buffer.write(b'x' * (1024 * 1024)); "
+                f"sys.{stream}.buffer.flush(); time.sleep(30)"
+            )
+
+            async def capture_proc(*args, **kwargs):
+                proc = await real_create(*args, **kwargs)
+                spawned.append(proc)
+                communicate = proc.communicate
+                kill = proc.kill
+                await asyncio.wait_for(
+                    getattr(proc, stream).readexactly(1), timeout=2.0
+                )
+                await asyncio.sleep(0.05)
+
+                async def delayed_communicate(data):
+                    nonlocal timer
+                    loop = asyncio.get_running_loop()
+                    if mode == "session_cancel":
+                        timer = loop.call_later(0.05, session.cancelled.set)
+                    elif mode == "task_cancel":
+                        timer = loop.call_later(0.05, runner.cancel)
+                    await release.wait()
+                    result = await communicate(data)
+                    drained.set()
+                    return result
+
+                def kill_and_release():
+                    kill()
+                    if resume_drain:
+                        release.set()
+
+                proc.communicate = delayed_communicate
+                proc.kill = kill_and_release
+                return proc
+
+            runner = None
+            timer = None
+            try:
+                with (
+                    patch.object(gate_bridge, "_WORKER", worker),
+                    patch.object(asyncio, "create_subprocess_exec", side_effect=capture_proc),
+                ):
+                    loop = asyncio.get_running_loop()
+                    timeout = 0.5 if mode == "timeout" else 10.0
+                    runner = asyncio.create_task(
+                        bridge._run_worker(
+                            session, {}, loop.time() + timeout, timeout
+                        )
+                    )
+                    expected_error = TimeoutError
+                    if mode == "session_cancel":
+                        expected_error = taskbridge.Cancelled
+                    elif mode == "task_cancel":
+                        expected_error = asyncio.CancelledError
+                    done, _ = await asyncio.wait({runner}, timeout=3.0)
+                    self.assertIn(runner, done, "worker pipe cleanup exceeded its bound")
+                    with self.assertRaises(expected_error):
+                        await runner
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].returncode)
+                self.assertEqual(drained.is_set(), resume_drain)
+                stdout, stderr = await asyncio.wait_for(
+                    asyncio.gather(
+                        spawned[0].stdout.read(), spawned[0].stderr.read()
+                    ),
+                    timeout=1.0,
+                )
+                if resume_drain:
+                    self.assertEqual((stdout, stderr), (b"", b""))
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                release.set()
+                for proc in spawned:
+                    if proc.returncode is None:
+                        proc.kill()
+                    proc._transport.close()
+                if runner is not None:
+                    if not runner.done():
+                        runner.cancel()
+                    await asyncio.wait_for(
+                        asyncio.gather(runner, return_exceptions=True), timeout=2.0
+                    )
+
+        for mode in ("timeout", "session_cancel", "task_cancel"):
+            for stream in ("stdout", "stderr"):
+                with self.subTest(mode=mode, stream=stream):
+                    asyncio.run(scenario(mode, stream, True))
+        with self.subTest(mode="timeout", stream="stdout", stalled_drain=True):
+            asyncio.run(scenario("timeout", "stdout", False))
+
     def test_metadata_pagination_handles_workspace_exceeding_100kb(self) -> None:
         from harness import gate_bridge
 

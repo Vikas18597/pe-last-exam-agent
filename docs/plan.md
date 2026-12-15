@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-15 (bounded gate transport and terminal model errors after review).**
+**Last updated: 2026-12-15 (bounded worker pipe cleanup and automatic prompt caching).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -27,6 +27,8 @@ Issues; each work item below becomes one Issue when it starts.
   Bounded probes reject incomplete scans, and unavailable gates remain distinct
   from passes. MCP arguments are checked before initialization; model-specific
   compatibility is limited to Hydrogen and Claude, without reasoning opt-outs.
+  Worker cleanup drains output after kill and closes stalled pipes within bounded
+  deadlines. Prompt caching is automatic, without environment or request overrides.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -356,3 +358,15 @@ decided.
   branches and reasoning-disable aliases. Frozen artifacts and vendored kit
   files remain unchanged. No readiness gate changed, paid API call made or
   evaluation run executed.
+- 2026-12-15: corrected worker cleanup to drain stdout/stderr after kill, with
+  bounded transport closure and reaping when draining stalls. Removed prompt-cache
+  policy overrides from settings, request shaping and the submission environment;
+  Claude always receives explicit ephemeral breakpoints and Hydrogen uses implicit
+  prefix caching. Added offline regressions for buffered output and model-selected
+  caching. Frozen artifact hashes and vendored kit files remain unchanged. No
+  readiness gate changed, paid API call made or evaluation run executed.
+  Focused offline checks passed 28 of 29 tests, including both new regressions
+  and frozen contracts. The existing >10 MB chunked-read test exhausted its
+  30-second gate budget on this Windows host after 142 container probe/chunk
+  commands; a focused diagnostic reproduced the worker timeout. That path is
+  unchanged, and no gate budget was relaxed.

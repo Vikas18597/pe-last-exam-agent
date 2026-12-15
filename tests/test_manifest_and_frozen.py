@@ -43,7 +43,6 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
         settings = Settings.from_env(env)
         self.assertEqual(settings.model, "gemini-4-hydrogen")
         self.assertEqual(settings.effort, "high")
-        self.assertEqual(settings.prompt_cache_control, "auto")
 
     def test_vendored_ple_files_match_upstream_sha256_and_lf(self) -> None:
         for rel, expected in VENDORED_SHA256.items():

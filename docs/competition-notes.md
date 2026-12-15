@@ -256,7 +256,12 @@ From the [Guide][guide], the [Agents][agents] page and the
   pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/5cf736f8/kit/relay.py);
   incomplete scans are rejected. The gate is enforced when its baseline is
   available; snapshot or inspection failures are reported distinctly, without
-  requesting repairs from an unknown baseline.
+  requesting repairs from an unknown baseline. Worker timeout and cancellation
+  cleanup keeps stdout/stderr draining after kill, with bounded pipe closure and
+  reaping if draining stalls ([gate bridge](../harness/gate_bridge.py)).
+  Prompt caching is selected automatically by model, without policy overrides:
+  Hydrogen uses implicit prefixes and Claude always receives explicit ephemeral
+  breakpoints ([request rules](../harness/model_rules.py)).
 - **Samples** in [`sample_submissions/`][ple-samples]: `minimal`,
   `custom-openai` (OpenAI Chat Completions on any model, with context
   compaction and deadline handling), `plan-verify`, `hermes-opus`,

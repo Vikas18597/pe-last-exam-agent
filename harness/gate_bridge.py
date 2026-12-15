@@ -29,6 +29,7 @@ MAX_FILE_READ_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_GATE_BYTES = 128 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 WORKER_MEMORY_BYTES = 512 * 1024 * 1024
+WORKER_CLEANUP_TIMEOUT_S = 1.0
 
 _PROBE = """
 import json, os, stat, sys
@@ -473,14 +474,22 @@ class PreExitGateBridge:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-            if not comm_task.done():
-                comm_task.cancel()
             try:
-                await comm_task
-            except BaseException:
-                pass
-            if proc.returncode is None:
-                await proc.wait()
+                await asyncio.wait_for(
+                    asyncio.shield(comm_task), timeout=WORKER_CLEANUP_TIMEOUT_S
+                )
+            except (Exception, asyncio.CancelledError):
+                proc._transport.close()
+                comm_task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            comm_task, proc.wait(), return_exceptions=True
+                        ),
+                        timeout=WORKER_CLEANUP_TIMEOUT_S,
+                    )
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
             raise
         finally:
             if cancel_task is not None:

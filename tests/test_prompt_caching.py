@@ -76,10 +76,8 @@ class PromptCachingTests(unittest.TestCase):
         self.assertEqual(effort_for("gemini-4-hydrogen", "xhigh"), "high")
         self.assertEqual(effort_for("claude-opus-5.5", None), "max")
 
-        self.assertEqual(cache_mode_for("gemini-4-hydrogen", "auto"), "implicit_prefix")
-        self.assertEqual(cache_mode_for("claude-opus-5.5", "auto"), "breakpoints")
-        self.assertEqual(cache_mode_for("gemini-4-hydrogen", "always"), "breakpoints")
-        self.assertEqual(cache_mode_for("claude-opus-5.5", "off"), "off")
+        self.assertEqual(cache_mode_for("gemini-4-hydrogen"), "implicit_prefix")
+        self.assertEqual(cache_mode_for("claude-opus-5.5"), "breakpoints")
 
         req = build_request(
             "gemini-4-hydrogen",
@@ -89,7 +87,6 @@ class PromptCachingTests(unittest.TestCase):
                 {"type": "web_search"},
             ],
             effort="max",
-            cache_policy="auto",
         )
         self.assertEqual(req["reasoning_effort"], "high")
         self.assertEqual(len(req["tools"]), 1)
@@ -111,6 +108,54 @@ class PromptCachingTests(unittest.TestCase):
         for model in ("gemma-4-26b", "gpt-6", "glm-5.2"):
             with self.subTest(model=model):
                 self.assertEqual(build_request(model, [], [])["reasoning_effort"], "high")
+
+    def test_outbound_cache_breakpoints_follow_model_not_legacy_environment(self) -> None:
+        """Intent criterion 4: old overrides cannot disable Claude or mark Hydrogen."""
+        for model in ("gemini-4-hydrogen", "claude-opus-5.5"):
+            for legacy_policy in ("auto", "always", "off"):
+                with self.subTest(model=model, legacy_policy=legacy_policy):
+                    session = _StubSession()
+                    session.files["/app/input.txt"] = b"42"
+                    client = ScriptedModelClient([
+                        make_tool_reply([
+                            ("read", "read_file", {"path": "/app/input.txt"}),
+                        ]),
+                        make_text_reply("Result: 42"),
+                    ])
+                    settings = Settings.from_env({
+                        "MODEL_NAME": model,
+                        "PROMPT_CACHE_CONTROL": legacy_policy,
+                    })
+                    gate = SimpleNamespace(
+                        snapshot=AsyncMock(return_value={}),
+                        inspect=AsyncMock(return_value=(True, [], None, {})),
+                    )
+                    answer = asyncio.run(
+                        Agent(session, client, settings, gate_bridge=gate).run()
+                    )
+                    self.assertEqual(answer, "Result: 42")
+                    self.assertEqual(len(client.requests), 2)
+                    for request in client.requests:
+                        if model == "claude-opus-5.5":
+                            for message in (
+                                request["messages"][0], request["messages"][-1]
+                            ):
+                                self.assertEqual(
+                                    message["content"][-1]["cache_control"],
+                                    {"type": "ephemeral"},
+                                )
+                        else:
+                            self.assertIsInstance(
+                                request["messages"][0]["content"], str
+                            )
+                            for message in request["messages"]:
+                                self.assertNotIn("cache_control", message)
+                                if isinstance(message.get("content"), list):
+                                    for block in message["content"]:
+                                        self.assertNotIn("cache_control", block)
+                    self.assertEqual(
+                        client.requests[1]["messages"][-1]["role"], "tool"
+                    )
 
     def test_mcp_invalid_arguments_fail_before_initialization(self) -> None:
         async def scenario() -> None:
@@ -175,7 +220,6 @@ class PromptCachingTests(unittest.TestCase):
         settings = Settings(
             model="gemini-4-hydrogen",
             effort="high",
-            prompt_cache_control="auto",
         )
         answer = asyncio.run(Agent(session, client, settings).run())
         self.assertIn("/app/out.txt", answer)
@@ -304,7 +348,6 @@ class PromptCachingTests(unittest.TestCase):
             messages,
             tools,
             effort="max",
-            cache_policy="auto",
         )
         # Breakpoint 1: system prompt.
         self.assertEqual(
@@ -329,7 +372,6 @@ class PromptCachingTests(unittest.TestCase):
             tools,
             effort="max",
             wrap_up=True,
-            cache_policy="auto",
         )
         self.assertEqual(wrap_req["tools"], req["tools"])
         self.assertEqual(wrap_req["tool_choice"], "none")

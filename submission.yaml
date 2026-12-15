@@ -24,4 +24,3 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "high"
-  PROMPT_CACHE_CONTROL: "auto"

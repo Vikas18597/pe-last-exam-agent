@@ -100,9 +100,7 @@ class Agent:
         return left is not None and left <= self.settings.wrap_up_sec
 
     async def run(self) -> str:
-        cache_mode = cache_mode_for(
-            self.settings.model, self.settings.prompt_cache_control
-        )
+        cache_mode = cache_mode_for(self.settings.model)
         await self.session.log(
             f"harness start: model={self.settings.model} "
             f"effort={self.settings.effort} cache_mode={cache_mode}"
@@ -250,7 +248,6 @@ class Agent:
                 effort=self.settings.effort,
                 wrap_up=wrap_up,
                 max_output_tokens=self.settings.max_output_tokens,
-                cache_policy=self.settings.prompt_cache_control,
             )
             try:
                 return await self._call_cancelable(request, wrap_up=wrap_up)

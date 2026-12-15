@@ -83,8 +83,9 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 ## Deliberately not here yet
 
 - Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,
-  arbitrary turn caps and model-family overrides beyond Hydrogen/Claude:
-  deliberately excluded from this package.
+  prompt-cache policy overrides, arbitrary turn caps and model-family overrides
+  beyond Hydrogen/Claude: deliberately excluded from this package. Caching is
+  automatic: implicit prefixes for Hydrogen, explicit breakpoints for Claude.
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
 - The run log `runs.md`: created with the first evaluation run.
