@@ -86,6 +86,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Hydrogen/Claude: deliberately excluded from this package. Caching is
   automatic: implicit prefixes for Hydrogen, explicit breakpoints for Claude.
+- Repairs or template baselines from resource-exhausted gate checks: these
+  checks fail open without treating valid deliverables as defective.
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
 - The run log `runs.md`: created with the first evaluation run.

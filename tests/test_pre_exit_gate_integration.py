@@ -477,6 +477,166 @@ class PreExitGateIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(meta["gate_error"])
             self.assertIn("RESOURCE_LIMIT", meta["gate_error"])
 
+    def test_worker_memory_exhaustion_never_becomes_a_defect_or_partial_baseline(self) -> None:
+        """Intent criterion 5: exhausted checks cannot justify repairs or templates."""
+        from harness import gate_bridge
+
+        bootstrap = """
+import base64, csv, io, json, sys, zipfile
+fault = sys.argv[2]
+
+def exhausted(*args, **kwargs):
+    raise MemoryError("injected worker memory exhaustion")
+
+if fault in ("json", "json_items"):
+    loads = json.loads
+    class ExhaustedObject(dict):
+        items = exhausted
+    def load_with_exhaustion(value, *args, **kwargs):
+        result = loads(value, *args, **kwargs)
+        if value == '{"load":42,"units":"kN"}':
+            if fault == "json":
+                exhausted()
+            return ExhaustedObject(result)
+        return result
+    json.loads = load_with_exhaustion
+elif fault in ("csv", "csv_cell"):
+    reader = csv.reader
+    class ExhaustedCell(str):
+        strip = exhausted
+    def rows_with_exhaustion(*args, **kwargs):
+        rows = reader(*args, **kwargs)
+        first = next(rows)
+        if fault == "csv_cell":
+            first = [ExhaustedCell(cell) for cell in first]
+        yield first
+        exhausted()
+    csv.reader = rows_with_exhaustion
+elif fault == "decode":
+    decode = base64.b64decode
+    class ExhaustedBytes(bytes):
+        decode = exhausted
+    def bytes_with_exhaustion(*args, **kwargs):
+        return ExhaustedBytes(decode(*args, **kwargs))
+    base64.b64decode = bytes_with_exhaustion
+elif fault == "load_bytes":
+    base64.b64decode = exhausted
+elif fault == "serialize":
+    json.dumps = exhausted
+elif fault == "stringio":
+    io.StringIO = exhausted
+elif fault == "zip_init":
+    zipfile.ZipFile = exhausted
+elif fault in ("zip_check", "zip_read"):
+    open_member = zipfile.ZipFile.open
+    opened = 0
+    def open_with_exhaustion(*args, **kwargs):
+        global opened
+        opened += 1
+        if fault == "zip_check" or opened > 1:
+            exhausted()
+        return open_member(*args, **kwargs)
+    zipfile.ZipFile.open = open_with_exhaustion
+
+exec(compile(sys.argv[1], "<gate-worker>", "exec"))
+"""
+        json_bytes = b'{"load":42,"units":"kN"}'
+        csv_bytes = b"load,units\n42,kN\n"
+        cases = [
+            (action, suffix, raw, fault)
+            for action in ("snapshot", "inspect")
+            for suffix, raw, fault in (
+                ("json", json_bytes, "json"),
+                ("json", json_bytes, "json_items"),
+                ("json", json_bytes, "decode"),
+                ("json", json_bytes, "load_bytes"),
+                ("json", json_bytes, "serialize"),
+                ("csv", csv_bytes, "csv"),
+                ("csv", csv_bytes, "stringio"),
+                ("tsv", csv_bytes.replace(b",", b"\t"), "csv"),
+                ("tsv", csv_bytes.replace(b",", b"\t"), "csv_cell"),
+                ("tsv", csv_bytes.replace(b",", b"\t"), "decode"),
+            )
+        ]
+        for suffix, raw, faults in (
+            ("json", json_bytes, ("zip_init", "zip_check", "zip_read", "json")),
+            ("csv", csv_bytes, ("csv",)),
+        ):
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr(f"result.{suffix}", raw)
+            cases.extend(
+                ("inspect", "zip", archive.getvalue(), fault) for fault in faults
+            )
+
+        async def scenario(ws: Path, action: str, suffix: str, raw: bytes, fault: str) -> None:
+            (ws / f"result.{suffix}").write_bytes(raw)
+            session = _WorkspaceSession(ws, "Check valid deliverables")
+            bridge = PreExitGateBridge()
+            create = asyncio.create_subprocess_exec
+            run_worker = bridge._run_worker
+            errors: list[str] = []
+
+            async def inject_fault(executable, *args, **kwargs):
+                return await create(
+                    executable, *args[:-1], bootstrap, args[-1], fault, **kwargs
+                )
+
+            async def record_worker_error(*args, **kwargs):
+                try:
+                    return await run_worker(*args, **kwargs)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+                    raise
+
+            with (
+                patch.object(gate_bridge, "_roots_for", return_value=("/app",)),
+                patch.object(asyncio, "create_subprocess_exec", side_effect=inject_fault),
+                patch.object(bridge, "_run_worker", side_effect=record_worker_error),
+            ):
+                if action == "snapshot":
+                    snapshot = await bridge.snapshot(session)
+                    self.assertIsNone(snapshot, "exhaustion must discard the entire baseline")
+                    result = await bridge.inspect(session, snapshot, "Done", gate_turns_used=0)
+                    self.assertEqual(result, (True, [], None, {"skipped": "snapshot_unavailable"}))
+                    self.assertEqual(session.logs, ["pre_exit_gate snapshot failed open (RuntimeError)"])
+                else:
+                    ok, findings, repair, meta = await bridge.inspect(
+                        session, {}, f"Done /app/result.{suffix}", gate_turns_used=0
+                    )
+                    self.assertTrue(ok)
+                    self.assertEqual(findings, [])
+                    self.assertIsNone(repair)
+                    self.assertIn("RESOURCE_LIMIT", meta["gate_error"])
+                self.assertEqual(len(errors), 1)
+                self.assertIn("RESOURCE_LIMIT", errors[0])
+
+        for action, suffix, raw, fault in cases:
+            with self.subTest(action=action, suffix=suffix, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                asyncio.run(scenario(Path(tmp), action, suffix, raw, fault))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux RLIMIT_AS")
+    def test_real_csv_memory_limit_fails_open_instead_of_requesting_repairs(self) -> None:
+        """A valid 9.9 MB CSV below the read limit can exceed the parser's 512 MiB."""
+        from harness import gate_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            payload = b"load\n" + b"42\n" * 3_300_000
+            self.assertLess(len(payload), protocol.MAX_READ_BYTES)
+            (ws / "result.csv").write_bytes(payload)
+            session = _WorkspaceSession(ws, "Check valid CSV")
+            with patch.object(gate_bridge, "_roots_for", return_value=("/app",)):
+                ok, findings, repair, meta = asyncio.run(
+                    PreExitGateBridge().inspect(
+                        session, {}, "Done /app/result.csv", gate_turns_used=0
+                    )
+                )
+            self.assertTrue(ok)
+            self.assertEqual(findings, [])
+            self.assertIsNone(repair)
+            self.assertIn("RESOURCE_LIMIT", meta["gate_error"])
+
     def test_worker_timeout_and_cancel_kill_and_reap_without_blocking_loop(self) -> None:
         from harness import gate_bridge
 
@@ -546,7 +706,7 @@ class PreExitGateIntegrationTests(unittest.TestCase):
             real_create = asyncio.create_subprocess_exec
             worker = (
                 "import sys, time; "
-                f"sys.{stream}.buffer.write(b'x' * (1024 * 1024)); "
+                f"sys.{stream}.buffer.write(b'x' * (3 * 1024 * 1024)); "
                 f"sys.{stream}.buffer.flush(); time.sleep(30)"
             )
 
@@ -555,9 +715,10 @@ class PreExitGateIntegrationTests(unittest.TestCase):
                 spawned.append(proc)
                 communicate = proc.communicate
                 kill = proc.kill
-                await asyncio.wait_for(
-                    getattr(proc, stream).readexactly(1), timeout=2.0
+                emitted = await asyncio.wait_for(
+                    getattr(proc, stream).readexactly(1024 * 1024 + 1), timeout=2.0
                 )
+                self.assertGreater(len(emitted), 1024 * 1024)
                 await asyncio.sleep(0.05)
 
                 async def delayed_communicate(data):

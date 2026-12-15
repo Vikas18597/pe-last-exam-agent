@@ -259,6 +259,9 @@ From the [Guide][guide], the [Agents][agents] page and the
   requesting repairs from an unknown baseline. Worker timeout and cancellation
   cleanup keeps stdout/stderr draining after kill, with bounded pipe closure and
   reaping if draining stalls ([gate bridge](../harness/gate_bridge.py)).
+  Memory exhaustion while executing frozen rules aborts the whole check as
+  `RESOURCE_LIMIT`, rather than reporting format defects or retaining partial
+  template baselines ([worker adapter](../harness/gate_bridge.py)).
   Prompt caching is selected automatically by model, without policy overrides:
   Hydrogen uses implicit prefixes and Claude always receives explicit ephemeral
   breakpoints ([request rules](../harness/model_rules.py)).

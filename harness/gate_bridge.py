@@ -206,17 +206,29 @@ def main():
         }
     )
 
-    if req["action"] == "snapshot":
-        result = gate["snapshot_workspace"](req["roots"])
-    else:
-        result = gate["inspect_workspace"](
-            req["roots"], req["input_snapshot"], req["final_reply"]
-        )
+    def _resource_guard(frame, event, arg):
+        if frame.f_globals is not gate:
+            return None
+        frame.f_trace_lines = False
+        if event == "exception" and isinstance(arg[1], MemoryError):
+            raise _GateResourceLimitError("worker memory exhausted")
+        return _resource_guard
+
+    sys.settrace(_resource_guard)
+    try:
+        if req["action"] == "snapshot":
+            result = gate["snapshot_workspace"](req["roots"])
+        else:
+            result = gate["inspect_workspace"](
+                req["roots"], req["input_snapshot"], req["final_reply"]
+            )
+    finally:
+        sys.settrace(None)
     sys.stdout.write(json.dumps(result))
 
 try:
     main()
-except _GateResourceLimitError as exc:
+except (MemoryError, _GateResourceLimitError) as exc:
     sys.stderr.write(f"RESOURCE_LIMIT: {exc}\\n")
     sys.exit(2)
 """

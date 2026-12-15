@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-15 (bounded worker pipe cleanup and automatic prompt caching).**
+**Last updated: 2026-12-15 (worker memory-exhaustion classification).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -29,6 +29,8 @@ Issues; each work item below becomes one Issue when it starts.
   compatibility is limited to Hydrogen and Claude, without reasoning opt-outs.
   Worker cleanup drains output after kill and closes stalled pipes within bounded
   deadlines. Prompt caching is automatic, without environment or request overrides.
+  Worker memory exhaustion invalidates the entire check, never producing repair
+  findings or a partial template baseline.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -370,3 +372,10 @@ decided.
   30-second gate budget on this Windows host after 142 container probe/chunk
   commands; a focused diagnostic reproduced the worker timeout. That path is
   unchanged, and no gate budget was relaxed.
+- 2026-12-15: distinguished worker memory exhaustion from deliverable defects and
+  partial template snapshots at the frozen gate's execution boundary. Added
+  offline fault-injection coverage for JSON/CSV/TSV decoding, parsing and template
+  assembly, ZIP construction/checking/reads, and a Linux memory-limit regression.
+  Buffered cleanup coverage now consumes more than 1 MiB before cancellation or
+  timeout. Frozen artifacts remain untouched. No readiness gate changed, paid
+  API call made or evaluation run executed.
