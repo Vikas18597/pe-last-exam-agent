@@ -8,9 +8,9 @@ import unittest
 
 import yaml
 
-from harness.agent import SYSTEM_PROMPT_PATH, SYSTEM_PROMPT_SHA256, verify_frozen_artifacts
+from harness.agent import Agent, SYSTEM_PROMPT_PATH, SYSTEM_PROMPT_SHA256, verify_frozen_artifacts
 from harness.config import Settings
-from harness.gate_bridge import PRE_EXIT_GATE_PATH, PRE_EXIT_GATE_SHA256
+from harness.gate_bridge import PRE_EXIT_GATE_PATH, PRE_EXIT_GATE_SHA256, PreExitGateBridge
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -82,6 +82,25 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
             (ROOT / "harness" / "verify_gate.py").exists(),
             "Legacy pre-Wave-3 verify_gate.py must not be ported",
         )
+
+    def test_settings_from_env_ignores_unconsumed_legacy_env_vars(self) -> None:
+        settings = Settings.from_env(
+            {
+                "MAX_OUTPUT_TOKENS": "not-an-int",
+                "WRAP_UP_SEC": "not-a-float",
+                "EXEC_TIMEOUT_SEC": "99999",
+            }
+        )
+        defaults = Settings()
+        self.assertEqual(settings.max_output_tokens, defaults.max_output_tokens)
+        self.assertEqual(settings.wrap_up_sec, defaults.wrap_up_sec)
+        self.assertEqual(settings.exec_timeout_sec, defaults.exec_timeout_sec)
+
+    def test_frozen_contracts_reject_override_kwargs(self) -> None:
+        with self.assertRaises(TypeError):
+            Agent(None, None, Settings(), system_prompt="override")
+        with self.assertRaises(TypeError):
+            PreExitGateBridge(script_bytes=b"override")
 
 
 if __name__ == "__main__":

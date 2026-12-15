@@ -240,6 +240,42 @@ class PromptCachingTests(unittest.TestCase):
                     [tool["function"]["name"] for tool in runner.schemas()],
                     expected,
                 )
+
+    def test_tool_runner_executes_batch_strictly_sequentially_without_written_registry(self) -> None:
+        async def scenario() -> None:
+            session = _StubSession()
+            session.files = {"/app/a": b"A", "/app/b": b"B", "/app/c": b"C"}
+            events: list[str] = []
+
+            async def traced_read(path: str) -> bytes:
+                events.append(f"start:{path}")
+                await asyncio.sleep(0.02)
+                events.append(f"end:{path}")
+                return session.files[path]
+
+            session.read_file = traced_read
+            runner = ToolRunner(session)
+            self.assertFalse(hasattr(runner, "written"))
+            calls = [
+                {"id": f"c{i}", "function": {"name": "read_file", "arguments": json.dumps({"path": p})}}
+                for i, p in enumerate(("/app/a", "/app/b", "/app/c"), start=1)
+            ]
+            outputs = await runner.run_turn(calls)
+            self.assertEqual(outputs, ["A", "B", "C"])
+            self.assertEqual(
+                events,
+                [
+                    "start:/app/a",
+                    "end:/app/a",
+                    "start:/app/b",
+                    "end:/app/b",
+                    "start:/app/c",
+                    "end:/app/c",
+                ],
+            )
+
+        asyncio.run(scenario())
+
     def test_claude_explicit_cache_control_breakpoints_and_thinking_preserved(self) -> None:
         thinking = [{"type": "thinking", "thinking": "step 1", "signature": "sig-abc"}]
         messages = [

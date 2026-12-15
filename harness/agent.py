@@ -82,14 +82,11 @@ class Agent:
         settings: Settings,
         *,
         gate_bridge: PreExitGateBridge | None = None,
-        system_prompt: str | None = None,
     ):
         self.session = session
         self.client = client
         self.settings = settings
-        self.system_prompt = (
-            load_system_prompt() if system_prompt is None else system_prompt
-        )
+        self.system_prompt = load_system_prompt()
         self.tools = ToolRunner(session, exec_timeout_sec=settings.exec_timeout_sec)
         self.gate_bridge = (
             PreExitGateBridge() if gate_bridge is None else gate_bridge
@@ -215,14 +212,18 @@ class Agent:
                     f"(finish_reason={reply.finish_reason!r})",
                 )
 
-            if reply.content:
+            if not reply.tool_calls or wrap_up:
+                final_text = reply.content or ""
+                if not final_text.strip():
+                    raise ModelError(None, "empty final model output")
+                self.last_text = final_text
+                self.session.final_message = final_text
+                messages.append(reply.raw_message)
+                return final_text
+
+            if reply.content and reply.content.strip():
                 self.last_text = reply.content
                 self.session.final_message = reply.content
-
-            if not reply.tool_calls or wrap_up:
-                if reply.content or reply.tool_calls:
-                    messages.append(reply.raw_message)
-                return self.last_text
 
             messages.append(reply.raw_message)
             results = await self.tools.run_turn(reply.tool_calls)

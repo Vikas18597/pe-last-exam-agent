@@ -13,14 +13,12 @@
 # limitations under the License.
 #
 # Modified by the pe-last-exam-agent authors: deterministic tool schema caching
-# for prompt-prefix stability, Wave 11 output limits, MCP tools, and parallel
-# read-only batches.
+# for prompt-prefix stability, Wave 11 output limits, and MCP tools.
 
 """Container tool definitions and execution over `taskbridge.Session`."""
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import posixpath
@@ -32,7 +30,6 @@ import taskbridge
 MAX_BASH_CHARS = 30_000
 MAX_READ_CHARS = 60_000
 MCP_CATALOG_CHARS = 30_000
-PARALLEL_SAFE = frozenset({"read_file", "mcp_list_tools"})
 
 
 def clip(text: str, limit: int = MAX_BASH_CHARS) -> str:
@@ -114,7 +111,6 @@ class ToolRunner:
     def __init__(self, session: Any, exec_timeout_sec: int = 120):
         self.session = session
         self.exec_timeout_sec = exec_timeout_sec
-        self.written: list[str] = []
         self._mcp: dict[str, taskbridge.MCPClient] = {}
         self._schemas = self._build_schemas()
 
@@ -148,14 +144,7 @@ class ToolRunner:
         return posixpath.normpath(posixpath.join(workdir, path))
 
     async def run_turn(self, calls: list[dict[str, Any]]) -> list[str]:
-        """Executes one assistant turn's tool calls and returns results in order."""
-        names = {
-            c.get("function", {}).get("name")
-            for c in calls
-            if isinstance(c, dict)
-        }
-        if len(calls) > 1 and names <= PARALLEL_SAFE:
-            return list(await asyncio.gather(*(self.run(c) for c in calls)))
+        """Executes one assistant turn's tool calls sequentially in order."""
         return [await self.run(c) for c in calls]
 
     async def run(self, call: dict[str, Any]) -> str:
@@ -217,8 +206,6 @@ class ToolRunner:
             path = self.resolve(self._text(args, "path"))
             content = self._text(args, "content")
             size = await self.session.write_file(path, content)
-            if path not in self.written:
-                self.written.append(path)
             return f"wrote {size} bytes to {path}"
         if name == "mcp_list_tools":
             client = await self._client(self._text(args, "server"))

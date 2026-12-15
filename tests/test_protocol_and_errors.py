@@ -390,6 +390,46 @@ class ProtocolAndErrorTests(unittest.TestCase):
                     with self.subTest(phase=phase, has_tools=has_tools, reason=reason):
                         asyncio.run(scenario(phase, has_tools, reason))
 
+    def test_blank_final_replies_raise_error_without_publishing_stale_text(self) -> None:
+        async def scenario(phase: str, blank_content: str | None) -> None:
+            blank = make_text_reply("")
+            blank.content = blank_content
+            blank.finish_reason = "stop"
+            if phase == "repair":
+                steps = [make_text_reply("Original defective summary."), blank]
+            elif phase == "wrap_up":
+                steps = [blank]
+            else:
+                steps = [
+                    make_tool_reply(
+                        [("c1", "bash", {"command": "true"})],
+                        content="Earlier working progress text.",
+                    ),
+                    blank,
+                ]
+            client = ScriptedModelClient(steps)
+            gate = PreExitGateBridge()
+            gate.snapshot = AsyncMock(return_value={})
+            gate.inspect = AsyncMock(
+                return_value=(False, ["INVALID_JSON: /app/result.json"], "Repair JSON.", {})
+            )
+            server, url = await _run_server(make_handler(client, Settings(), gate_bridge=gate))
+            try:
+                limits = {"agent_timeout_sec": 60} if phase == "wrap_up" else None
+                result = await MockEvaluator().run_task(url, "Complete deliverable", limits=limits)
+                self.assertEqual(result["type"], "error")
+                self.assertIn("empty final model output", result["message"])
+                self.assertNotIn("final_message", result)
+                self.assertEqual(gate.inspect.await_count, 1 if phase == "repair" else 0)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        for phase in ("main", "repair", "wrap_up"):
+            for blank_content in ("", "   \n\t  ", None):
+                with self.subTest(phase=phase, blank_content=blank_content):
+                    asyncio.run(scenario(phase, blank_content))
+
     def test_concurrent_sessions_are_isolated(self) -> None:
         async def scenario() -> None:
             async def echo_model(req: dict[str, Any]):

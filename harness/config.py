@@ -15,26 +15,6 @@ DEFAULT_EXEC_TIMEOUT_SEC = 120
 VALID_CACHE_POLICIES = frozenset({"auto", "always", "off"})
 
 
-def _parse_int(raw: str | None, default: int, *, minimum: int = 1) -> int:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        return default
-    return max(minimum, val)
-
-
-def _parse_float(raw: str | None, default: float, *, minimum: float = 0.0) -> float:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return default
-    return max(minimum, val)
-
-
 @dataclass(frozen=True)
 class Settings:
     """Immutable per-server settings loaded from environment variables."""
@@ -58,12 +38,5 @@ class Settings:
         return cls(
             model=model,
             effort=effort,
-            max_output_tokens=_parse_int(
-                env.get("MAX_OUTPUT_TOKENS"), DEFAULT_MAX_OUTPUT_TOKENS
-            ),
-            wrap_up_sec=_parse_float(env.get("WRAP_UP_SEC"), DEFAULT_WRAP_UP_SEC),
-            exec_timeout_sec=_parse_int(
-                env.get("EXEC_TIMEOUT_SEC"), DEFAULT_EXEC_TIMEOUT_SEC
-            ),
             prompt_cache_control=cache_policy,
         )
