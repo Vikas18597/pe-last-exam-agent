@@ -10,7 +10,8 @@ at commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2` (Apache-2.0, see `LICENSE`)
 | `LICENSE` | `LICENSE` | `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
 
 `taskbridge.py` is imported at runtime by `serve.py` and `harness/`.
-`protocol.py` is used by the offline mock evaluator test suite so every
-WebSocket frame is validated against the exact upstream schema.
+`protocol.py` supplies the gate bridge's read/output limits and the offline
+mock evaluator's frame parsing and request/usage validation.
 Do not edit these files locally; update only by re-copying from upstream and
-updating `tests/test_vendored.py`.
+updating the vendored-file pins in
+[`tests/test_manifest_and_frozen.py`](../../tests/test_manifest_and_frozen.py).

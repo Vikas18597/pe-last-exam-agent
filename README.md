@@ -45,7 +45,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | Path | What |
 |---|---|
 | `README.md` | This file |
-| `LICENSE` | Apache License 2.0 (repo owner approved 2026-12-15) |
+| `LICENSE` | Apache License 2.0; approval evidence is in [readiness](docs/readiness.md#submission-release) |
 | `AGENTS.md` | Rules and memory for AI coding agents working here |
 | `submission.yaml` | Stage-2 submission manifest pinned to `google-cloud/gemini-4-hydrogen` (`REASONING_EFFORT=high`) |
 | `serve.py` | Stage-2 harness WebSocket server entry point |
@@ -61,6 +61,18 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `docs/writeup-outline.md` | Plan for each Stage 1 Writeup section |
 
 ## How to run things
+
+The evaluator installs and starts the server using [`submission.yaml`](submission.yaml).
+In an environment already provisioned with its runtime dependencies and
+evaluator-compatible model proxy settings, the entry point is:
+
+```sh
+python serve.py
+```
+
+This starts the WebSocket server, not an evaluation. Runtime settings, caching
+and gate behavior are described in [notes §6](docs/competition-notes.md#6-the-harness-interface).
+Task-data access and model calls still require the [readiness gates](docs/readiness.md).
 
 Run the offline unit test suite from the repo root (requires `websockets` and `pyyaml`; zero API calls):
 
@@ -84,10 +96,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 - Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
-  beyond Hydrogen/Claude: deliberately excluded from this package. Caching is
-  automatic: implicit prefixes for Hydrogen, explicit breakpoints for Claude.
-- Repairs or template baselines from resource-exhausted gate checks: these
-  checks fail open without treating valid deliverables as defective.
+  beyond Hydrogen/Claude: deliberately excluded from this package. See
+  [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
 - The run log `runs.md`: created with the first evaluation run.

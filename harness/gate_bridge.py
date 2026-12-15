@@ -648,7 +648,7 @@ class PreExitGateBridge:
         *,
         gate_turns_used: int,
     ) -> tuple[bool, list[str], str | None, dict[str, Any]]:
-        """Runs frozen gate comparison and repair formatting in a bounded worker."""
+        """Runs inspection in a bounded worker, then formats repair results locally."""
         if input_snapshot is None:
             return True, [], None, {"skipped": "snapshot_unavailable"}
         roots = _roots_for(getattr(session, "workdir", None))

@@ -69,7 +69,8 @@ alone is not enough.
 ## `submission-release`
 
 The repo owner authorizes the licence, the App access, going public at
-close and the submission itself. No publication or grant is assumed.
+close and the submission itself. Licence approval is recorded below;
+the remaining access and publication decisions still need authorization.
 
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
