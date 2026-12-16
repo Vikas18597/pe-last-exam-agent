@@ -1,0 +1,1312 @@
+"""Official ``copilot --acp`` Single-Session Warm-Cache Driver (Default-OFF Turn-2).
+
+Zero unofficial proxies, Rs 0 paid spend (personal GitHub Copilot CLI via GH_CONFIG_DIR).
+Defaults strictly to ``--mode control`` (single-turn baseline; Turn 2 NEVER runs unless
+the caller explicitly opts in with ``--mode verify`` or legacy alias ``--mode ic_w16_v``).
+
+Reconciles both session-cumulative ACP ``session/prompt`` usage payloads (as emitted by
+``copilot --acp`` 1.0.127) and per-turn payloads via ``tools.acp.telemetry``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+
+try:
+    from . import telemetry
+    from . import workspace_manifest as wm
+except ImportError:  # pragma: no cover - direct script execution
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import telemetry  # type: ignore[no-redef]
+    import workspace_manifest as wm  # type: ignore[no-redef]
+
+DEFAULT_MODE = "control"
+VALID_MODES = ("control", "verify", "ic_w16_v")
+OPT_IN_VERIFY_MODES = frozenset({"verify", "ic_w16_v"})
+DEFAULT_USAGE_ACCOUNTING_MODE = "auto"
+
+DEFAULT_GH_CONFIG_DIR = str(Path.home() / ".config" / "gh-personal")
+DEFAULT_TOOLBOX = "ple-practice"
+DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_EFFORT = "high"
+DEFAULT_WALL_CLOCK_CAP_S = 5400.0
+DEFAULT_SUB_DEADLINE_CAP_S = 300.0
+DEFAULT_CANCEL_MARGIN_S = 60.0
+DEFAULT_MANIFEST_BUDGET_MS = 50.0
+CANCEL_ACK_GRACE_S = 15.0
+
+FROZEN_PRE_EXIT_GATE_SHA256 = (
+    "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
+)
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _resolve_helper_file(filename: str) -> Path:
+    candidates: list[Path] = [HERE / filename]
+    if filename == "pre_exit_gate.py":
+        candidates.insert(0, REPO_ROOT / "harness" / "pre_exit_gate.py")
+    helper_dir = os.environ.get("PLE_ACP_HELPER_DIR")
+    if helper_dir:
+        candidates.append(Path(helper_dir) / filename)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    searched = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(f"Required helper {filename} not found in: {searched}")
+
+
+def find_copilot_exe() -> str:
+    override = os.environ.get("COPILOT_CLI_PATH")
+    if override and os.path.isfile(override):
+        return override
+    found = shutil.which("copilot")
+    if found and os.path.isfile(found):
+        return found
+    raise RuntimeError("copilot binary not found on PATH")
+
+
+def get_personal_token(gh_config_dir: str | None = None) -> str:
+    gh_dir = gh_config_dir or os.environ.get("GH_CONFIG_DIR") or DEFAULT_GH_CONFIG_DIR
+    if not os.path.isdir(gh_dir):
+        raise RuntimeError(f"Personal GH_CONFIG_DIR missing: {gh_dir}")
+    env = dict(os.environ)
+    env["GH_CONFIG_DIR"] = gh_dir
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        env.pop(key, None)
+    proc = subprocess.run(
+        ["gh", "auth", "token"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+        timeout=30,
+    )
+    token = proc.stdout.strip()
+    if not token:
+        raise RuntimeError("gh auth token returned empty string")
+    return token
+
+
+def clean_docker_env() -> dict[str, str]:
+    drop = {
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+    }
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
+def sanitized_copilot_env(
+    token: str,
+    copilot_home: str,
+    gh_config_dir: str | None = None,
+) -> dict[str, str]:
+    drop = {
+        "COPILOT_AGENT_SESSION_ID",
+        "COPILOT_CLI",
+        "COPILOT_CLI_BINARY_VERSION",
+        "COPILOT_CLI_RESOLVED_DIST_DIR",
+        "COPILOT_LOADER_PID",
+        "COPILOT_MODEL",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+    }
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("HERDR_") and k not in drop
+    }
+    env["GH_CONFIG_DIR"] = gh_config_dir or os.environ.get("GH_CONFIG_DIR") or DEFAULT_GH_CONFIG_DIR
+    env["COPILOT_GITHUB_TOKEN"] = token
+    env["COPILOT_HOME"] = copilot_home
+    env["COPILOT_AUTO_UPDATE"] = "false"
+    env["COPILOT_DISABLE_DESKTOP_NOTIFICATIONS"] = "1"
+    return env
+
+
+def _docker_exec_in_task(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    inner_argv: list[str],
+    *,
+    stdin_text: str | None = None,
+    timeout_s: int = 45,
+) -> subprocess.CompletedProcess[str]:
+    use_stdin = stdin_text is not None
+    cmd = ["docker", "exec"]
+    if use_stdin:
+        cmd.append("-i")
+    cmd.extend([toolbox, "docker", "exec"])
+    if use_stdin:
+        cmd.append("-i")
+    cmd.extend(["-w", workdir, task_container, *inner_argv])
+    return subprocess.run(
+        cmd,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        env=clean_docker_env(),
+    )
+
+
+def inject_container_helpers(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    *,
+    started_epoch: float,
+    budget_sec: float,
+) -> dict[str, Any]:
+    """Inject frozen pre_exit_gate.py, readiness_check_v15a.py, and workspace_manifest.py into /tmp."""
+    peg_path = _resolve_helper_file("pre_exit_gate.py")
+    rc_path = _resolve_helper_file("readiness_check_v15a.py")
+    wm_path = HERE / "workspace_manifest.py"
+
+    peg_bytes = peg_path.read_bytes()
+    peg_sha = hashlib.sha256(peg_bytes).hexdigest()
+    if peg_sha != FROZEN_PRE_EXIT_GATE_SHA256:
+        raise RuntimeError(
+            f"Frozen pre_exit_gate.py SHA mismatch: {peg_sha} != {FROZEN_PRE_EXIT_GATE_SHA256}"
+        )
+    rc_bytes = rc_path.read_bytes()
+    wm_bytes = wm_path.read_bytes()
+
+    boot_script = (
+        "import base64, hashlib, json, pathlib, sys\n"
+        "d = json.loads(sys.stdin.read())\n"
+        "for key, dest in [('peg_b64', '/tmp/pre_exit_gate.py'), "
+        "('rc_b64', '/tmp/readiness_check_v15a.py'), "
+        "('wm_b64', '/tmp/workspace_manifest.py')]:\n"
+        "    pathlib.Path(dest).write_bytes(base64.b64decode(d[key]))\n"
+        "pathlib.Path('/tmp/.fm_tool_calls').write_text('0\\n', encoding='utf-8')\n"
+        "sys.path.insert(0, '/tmp')\n"
+        "import readiness_check_v15a as rc_mod\n"
+        "import workspace_manifest as wm_mod\n"
+        "boot_man = rc_mod.build_boot_manifest(\n"
+        "    d['workdir'],\n"
+        "    out_path='/tmp/.fm_boot_manifest.json',\n"
+        "    started_epoch=float(d['started_epoch']),\n"
+        "    budget_sec=float(d['budget_sec']),\n"
+        "    pre_exit_gate_path='/tmp/pre_exit_gate.py',\n"
+        ")\n"
+        "init_snap = wm_mod.capture_initial_snapshot(d['workdir'])\n"
+        "pathlib.Path('/tmp/.fm_w16_initial_snapshot.json').write_text(\n"
+        "    json.dumps(init_snap, sort_keys=True) + '\\n', encoding='utf-8'\n"
+        ")\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'pre_exit_gate_sha256': hashlib.sha256(pathlib.Path('/tmp/pre_exit_gate.py').read_bytes()).hexdigest(),\n"
+        "    'readiness_sha256': hashlib.sha256(pathlib.Path('/tmp/readiness_check_v15a.py').read_bytes()).hexdigest(),\n"
+        "    'workspace_manifest_sha256': hashlib.sha256(pathlib.Path('/tmp/workspace_manifest.py').read_bytes()).hexdigest(),\n"
+        "    'initial_files_count': len(init_snap.get('files') or {}),\n"
+        "    'deliverable_dirs': boot_man.get('deliverable_dirs') or [],\n"
+        "}))\n"
+    )
+    envelope = json.dumps({
+        "peg_b64": base64.b64encode(peg_bytes).decode("ascii"),
+        "rc_b64": base64.b64encode(rc_bytes).decode("ascii"),
+        "wm_b64": base64.b64encode(wm_bytes).decode("ascii"),
+        "workdir": workdir,
+        "started_epoch": started_epoch,
+        "budget_sec": budget_sec,
+    })
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        ["python3", "-c", boot_script],
+        stdin_text=envelope,
+        timeout_s=45,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container boot injection failed rc={proc.returncode}: {proc.stderr[:400]}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def run_container_readiness(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    tool_calls: int,
+) -> dict[str, Any]:
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        [
+            "python3",
+            "/tmp/readiness_check_v15a.py",
+            "--workdir",
+            workdir,
+            "--boot-manifest",
+            "/tmp/.fm_boot_manifest.json",
+            "--tool-calls",
+            str(int(tool_calls)),
+            "--json",
+        ],
+        timeout_s=30,
+    )
+    out = proc.stdout.strip()
+    if not out:
+        return {
+            "passed": False,
+            "status": "ERROR",
+            "findings": [f"readiness_check_rc_{proc.returncode}: {proc.stderr[:200]}"],
+            "telemetry": {"check_wall_ms": None},
+        }
+    return json.loads(out.splitlines()[-1])
+
+
+def run_container_manifest(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    budget_ms: float = DEFAULT_MANIFEST_BUDGET_MS,
+) -> dict[str, Any]:
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        [
+            "python3",
+            "/tmp/workspace_manifest.py",
+            "--action",
+            "manifest",
+            "--workspace",
+            workdir,
+            "--initial-snapshot-file",
+            "/tmp/.fm_w16_initial_snapshot.json",
+            "--budget-ms",
+            str(float(budget_ms)),
+        ],
+        timeout_s=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container manifest failed rc={proc.returncode}: {proc.stderr[:300]}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def run_container_snapshot(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    snapshot_dir: str = "/tmp/.fm_w16_snapshot",
+) -> dict[str, Any]:
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        [
+            "python3",
+            "/tmp/workspace_manifest.py",
+            "--action",
+            "snapshot",
+            "--workspace",
+            workdir,
+            "--initial-snapshot-file",
+            "/tmp/.fm_w16_initial_snapshot.json",
+            "--snapshot-dir",
+            snapshot_dir,
+        ],
+        timeout_s=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container snapshot failed rc={proc.returncode}: {proc.stderr[:300]}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def run_container_rollback(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    snapshot_dir: str = "/tmp/.fm_w16_snapshot",
+) -> dict[str, Any]:
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        [
+            "python3",
+            "/tmp/workspace_manifest.py",
+            "--action",
+            "rollback",
+            "--workspace",
+            workdir,
+            "--snapshot-dir",
+            snapshot_dir,
+        ],
+        timeout_s=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container rollback failed rc={proc.returncode}: {proc.stderr[:300]}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+class ACPClient:
+    """Thread-safe JSON-RPC 2.0 over stdio client for ``copilot --acp``."""
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str,
+        env: dict[str, str],
+    ) -> None:
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            **popen_kwargs,
+        )
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._next_id = 1
+        self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
+        self.notifications: list[tuple[int, dict[str, Any]]] = []
+        self.stderr_lines: list[str] = []
+        self.permission_requests: list[dict[str, Any]] = []
+        self.current_turn: int = 0
+        self._closed = False
+
+        self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _read_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for line in self.proc.stderr:
+            if len(self.stderr_lines) < 500:
+                self.stderr_lines.append(line.rstrip("\r\n"))
+
+    def _read_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        for raw in self.proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+
+            if "id" in msg and "method" not in msg:
+                rid = msg["id"]
+                with self._lock:
+                    q = self._pending.pop(rid, None)
+                if q is not None:
+                    q.put(msg)
+                continue
+
+            if "id" in msg and "method" in msg:
+                self._handle_server_request(msg)
+                continue
+
+            with self._lock:
+                self.notifications.append((self.current_turn, msg))
+
+        with self._lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for q in pending:
+            q.put({"error": {"code": -32000, "message": "ACP stdout closed (EOF)"}})
+
+    def _handle_server_request(self, msg: dict[str, Any]) -> None:
+        rid = msg["id"]
+        method = str(msg.get("method") or "")
+        params = msg.get("params") or {}
+        if method == "session/request_permission":
+            self.permission_requests.append(msg)
+            options = params.get("options") or []
+            chosen = None
+            for opt in options:
+                if isinstance(opt, dict) and str(opt.get("kind", "")).startswith("allow"):
+                    chosen = opt.get("optionId")
+                    break
+            if chosen is not None:
+                self._send_raw({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
+                })
+            else:
+                self._send_raw({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {"outcome": {"outcome": "cancelled"}},
+                })
+        elif method == "elicitation/create":
+            self._send_raw({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"action": "decline"},
+            })
+        else:
+            self._send_raw({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
+            })
+
+    def _send_raw(self, obj: dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        payload = json.dumps(obj, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            if self._closed:
+                return
+            try:
+                self.proc.stdin.write(payload)
+                self.proc.stdin.flush()
+            except OSError:
+                pass
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        with self._lock:
+            rid = self._next_id
+            self._next_id += 1
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+            self._pending[rid] = q
+        self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        try:
+            return q.get(timeout=max(0.1, float(timeout_s)))
+        except queue.Empty:
+            raise TimeoutError(f"ACP request {method} (id={rid}) timed out after {timeout_s:.2f}s")
+
+    def cancel_and_await_prompt(
+        self,
+        session_id: str,
+        prompt_id_queue: queue.Queue[dict[str, Any]],
+        *,
+        grace_s: float = CANCEL_ACK_GRACE_S,
+    ) -> tuple[dict[str, Any] | None, float]:
+        t0 = time.monotonic()
+        self.notify("session/cancel", {"sessionId": session_id})
+        try:
+            resp = prompt_id_queue.get(timeout=max(0.5, float(grace_s)))
+            return resp, round(time.monotonic() - t0, 3)
+        except queue.Empty:
+            return None, round(time.monotonic() - t0, 3)
+
+    def send_prompt(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        turn_index: int,
+        timeout_s: float,
+    ) -> tuple[dict[str, Any] | None, str, float | None]:
+        """Send session/prompt; on timeout sends session/cancel and returns (resp, status, cancel_latency_s)."""
+        self.current_turn = turn_index
+        with self._lock:
+            rid = self._next_id
+            self._next_id += 1
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+            self._pending[rid] = q
+
+        self._send_raw({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": text}],
+            },
+        })
+        try:
+            resp = q.get(timeout=max(0.1, float(timeout_s)))
+            if "error" in resp:
+                return resp, "error", None
+            stop_reason = str((resp.get("result") or {}).get("stopReason") or "")
+            if stop_reason == "cancelled":
+                return resp, "cancelled", 0.0
+            return resp, "ok", None
+        except queue.Empty:
+            resp, cancel_lat = self.cancel_and_await_prompt(session_id, q)
+            return resp, "cancelled", cancel_lat
+
+    def close(self) -> int | None:
+        self._closed = True
+        try:
+            if self.proc.stdin and not self.proc.stdin.closed:
+                self.proc.stdin.close()
+        except OSError:
+            pass
+        rc: int | None = None
+        try:
+            rc = self.proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            try:
+                self.proc.terminate()
+                rc = self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                    else:
+                        self.proc.kill()
+                    rc = self.proc.wait(timeout=5)
+                except Exception:
+                    rc = self.proc.poll()
+        self._stdout_thread.join(timeout=2.0)
+        self._stderr_thread.join(timeout=2.0)
+        for stream in (self.proc.stdout, self.proc.stderr):
+            try:
+                if stream and not stream.closed:
+                    stream.close()
+            except OSError:
+                pass
+        return rc
+
+
+def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any]]:
+    ev_path = Path(copilot_home) / "session-state" / session_id / "events.jsonl"
+    if not ev_path.is_file():
+        return []
+    events: list[dict[str, Any]] = []
+    for raw in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    return events
+
+
+def _summarize_events_slice(events: list[dict[str, Any]], acp_resp: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
+    models: set[str] = set()
+    input_tokens = 0
+    output_tokens = 0
+    cache_read_tokens = 0
+    cache_write_tokens = 0
+    thought_tokens = 0
+    usage_events = 0
+    per_call_usage: list[dict[str, Any]] = []
+    tool_calls: list[dict[str, Any]] = []
+    python_executed = False
+    assistant_texts: list[str] = []
+
+    for ev in events:
+        etype = str(ev.get("type") or "")
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+        for mkey in ("model", "modelId"):
+            mv = data.get(mkey)
+            if isinstance(mv, str) and mv:
+                models.add(mv)
+
+        if etype == "assistant.usage":
+            usage_events += 1
+            c_in = int(data.get("inputTokens") or 0)
+            c_out = int(data.get("outputTokens") or 0)
+            c_cr = int(data.get("cacheReadTokens") or 0)
+            c_cw = int(data.get("cacheWriteTokens") or 0)
+            c_th = int(data.get("thoughtTokens") or 0)
+            input_tokens += c_in
+            output_tokens += c_out
+            cache_read_tokens += c_cr
+            cache_write_tokens += c_cw
+            thought_tokens += c_th
+            c_tot = c_in if (c_in > 0 and c_cr <= c_in) else (c_in + c_cr)
+            per_call_usage.append({
+                "call_index": usage_events,
+                "model": data.get("model"),
+                "input_tokens": c_in,
+                "output_tokens": c_out,
+                "cache_read_tokens": c_cr,
+                "cache_write_tokens": c_cw,
+                "thought_tokens": c_th,
+                "cache_read_ratio": round(c_cr / c_tot, 4) if c_tot > 0 else None,
+            })
+        elif etype == "session.usage_record":
+            if usage_events == 0:
+                mm = data.get("modelMetrics")
+                if isinstance(mm, dict):
+                    for mk in mm:
+                        if isinstance(mk, str) and mk:
+                            models.add(mk)
+        elif etype == "assistant.message":
+            content = data.get("content")
+            if isinstance(content, str) and content.strip():
+                assistant_texts.append(content)
+        elif etype == "tool.execution_start":
+            tname = str(data.get("toolName") or "")
+            targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
+            tool_calls.append({"toolName": tname, "has_args": bool(targs)})
+            cmd_s = str(targs.get("command") or "")
+            if "python" in cmd_s.lower():
+                python_executed = True
+
+    acp_usage = (acp_resp or {}).get("result", {}).get("usage") if isinstance(acp_resp, dict) else None
+    usage_source = "events_slice" if usage_events > 0 else "acp_response_usage"
+    if isinstance(acp_usage, dict) and usage_events == 0:
+        norm = telemetry.normalize_usage_payload(acp_usage)
+        input_tokens = norm["input_tokens"]
+        output_tokens = norm["output_tokens"]
+        cache_read_tokens = norm["cached_read_tokens"]
+        cache_write_tokens = norm["cached_write_tokens"]
+        thought_tokens = norm["thought_tokens"]
+
+    raw_usage = {
+        "input_tokens": input_tokens,
+        "cached_read_tokens": cache_read_tokens,
+        "cached_write_tokens": cache_write_tokens,
+        "output_tokens": output_tokens,
+        "thought_tokens": thought_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+    if input_tokens > 0 and cache_read_tokens <= input_tokens:
+        total_prompt_input = input_tokens
+    else:
+        total_prompt_input = input_tokens + cache_read_tokens
+    cache_read_ratio = (
+        round(cache_read_tokens / total_prompt_input, 4)
+        if total_prompt_input > 0
+        else None
+    )
+
+    return {
+        "served_models": sorted(models),
+        "usage_source": usage_source,
+        "usage_event_count": usage_events,
+        "per_call_usage": per_call_usage,
+        "raw_usage": raw_usage,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "thought_tokens": thought_tokens,
+        "total_prompt_input_tokens": total_prompt_input,
+        "cache_read_ratio": cache_read_ratio,
+        "acp_response_usage": acp_usage,
+        "tool_call_count": len(tool_calls),
+        "tool_names": [tc["toolName"] for tc in tool_calls],
+        "python_executed": python_executed,
+        "last_assistant_text": assistant_texts[-1] if assistant_texts else "",
+    }
+
+
+def _apply_turn_delta_to_summary(summary: dict[str, Any], turn_rec: dict[str, Any]) -> None:
+    """Write exact incremental delta fields onto a turn summary while keeping raw_usage untouched."""
+    summary["input_tokens"] = turn_rec["delta_input_tokens"]
+    summary["cache_read_tokens"] = turn_rec["delta_cached_read_tokens"]
+    summary["cache_write_tokens"] = turn_rec["delta_cached_write_tokens"]
+    summary["output_tokens"] = turn_rec["delta_output_tokens"]
+    summary["thought_tokens"] = turn_rec["delta_thought_tokens"]
+    summary["total_prompt_input_tokens"] = turn_rec["delta_total_prompt_input_tokens"]
+    summary["cache_read_ratio"] = turn_rec["delta_cache_read_ratio"]
+    summary["delta_input_tokens"] = turn_rec["delta_input_tokens"]
+    summary["delta_cached_read_tokens"] = turn_rec["delta_cached_read_tokens"]
+    summary["delta_cached_write_tokens"] = turn_rec["delta_cached_write_tokens"]
+    summary["delta_uncached_input_tokens"] = turn_rec["delta_uncached_input_tokens"]
+    summary["delta_output_tokens"] = turn_rec["delta_output_tokens"]
+    summary["delta_thought_tokens"] = turn_rec["delta_thought_tokens"]
+    summary["delta_cache_read_ratio"] = turn_rec["delta_cache_read_ratio"]
+    summary["delta_stage2_usd"] = turn_rec["delta_stage2_usd"]
+
+
+def build_episode_telemetry(
+    turn1_summary: dict[str, Any],
+    turn2_summary: dict[str, Any] | None,
+    *,
+    turn2_executed: bool,
+    accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
+    pricing: telemetry.Stage2Pricing = telemetry.DEFAULT_STAGE2_PRICING,
+) -> dict[str, Any]:
+    """Reconcile Turn 1 and optional Turn 2 summaries into exact incremental session telemetry.
+
+    When ``accounting_mode == "auto"`` and every executed turn was sourced from sliced
+    ``events.jsonl`` ``assistant.usage`` events (already per-turn), automatically selects
+    ``"per_turn"`` accounting. Otherwise reconciles via ``reconcile_session_usage`` so
+    session-cumulative ACP ``session/prompt`` payloads never double-count.
+    """
+    t1_raw = turn1_summary.get("raw_usage") or turn1_summary.get("acp_response_usage") or turn1_summary
+    t2_raw = (
+        (turn2_summary.get("raw_usage") or turn2_summary.get("acp_response_usage") or turn2_summary)
+        if (turn2_executed and isinstance(turn2_summary, dict))
+        else None
+    )
+
+    effective_mode = accounting_mode
+    if accounting_mode == "auto":
+        t1_from_events = int(turn1_summary.get("usage_event_count") or 0) > 0
+        t2_from_events = (
+            not turn2_executed
+            or (isinstance(turn2_summary, dict) and int(turn2_summary.get("usage_event_count") or 0) > 0)
+        )
+        if t1_from_events and t2_from_events:
+            effective_mode = "per_turn"
+
+    if turn2_executed:
+        payloads = [t1_raw, t2_raw]
+        executed_flags = [True, True]
+    else:
+        payloads = [t1_raw, None]
+        executed_flags = [True, False]
+
+    return telemetry.reconcile_session_usage(
+        payloads,
+        accounting_mode=effective_mode,
+        pricing=pricing,
+        executed_flags=executed_flags,
+    )
+
+
+def _collect_turn_text_from_notifications(
+    notifications: list[tuple[int, dict[str, Any]]],
+    turn_index: int,
+) -> str:
+    chunks: list[str] = []
+    for t_idx, msg in notifications:
+        if t_idx != turn_index:
+            continue
+        if msg.get("method") != "session/update":
+            continue
+        upd = (msg.get("params") or {}).get("update") or {}
+        if upd.get("sessionUpdate") == "agent_message_chunk":
+            c = upd.get("content") or {}
+            if c.get("type") == "text" and isinstance(c.get("text"), str):
+                chunks.append(c["text"])
+    return "".join(chunks)
+
+
+def run_acp_episode(
+    *,
+    task_container: str,
+    workdir: str,
+    turn1_prompt: str,
+    mode: str = DEFAULT_MODE,
+    model: str = DEFAULT_MODEL,
+    effort: str = DEFAULT_EFFORT,
+    toolbox: str = DEFAULT_TOOLBOX,
+    wall_clock_cap_s: float = DEFAULT_WALL_CLOCK_CAP_S,
+    sub_deadline_cap_s: float = DEFAULT_SUB_DEADLINE_CAP_S,
+    cancel_margin_s: float = DEFAULT_CANCEL_MARGIN_S,
+    manifest_budget_ms: float = DEFAULT_MANIFEST_BUDGET_MS,
+    mcp_attach_mode: str = "additional_mcp_config",
+    usage_accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
+    gh_config_dir: str | None = None,
+    turn2_prompt_override: Callable[[dict[str, Any], float], str] | None = None,
+    post_turn2_hook: Callable[[], None] | None = None,
+    force_time_left_s: float | None = None,
+    out_receipt_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run one complete single-session ACP episode (default-OFF Turn-2 control baseline)."""
+    if mode not in VALID_MODES:
+        raise ValueError(f"Unsupported mode: {mode!r} (expected one of {VALID_MODES})")
+    if usage_accounting_mode not in telemetry.VALID_ACCOUNTING_MODES:
+        raise ValueError(
+            f"Unsupported usage_accounting_mode: {usage_accounting_mode!r} "
+            f"(expected one of {telemetry.VALID_ACCOUNTING_MODES})"
+        )
+    verify_opt_in = mode in OPT_IN_VERIFY_MODES
+
+    copilot_exe = find_copilot_exe()
+    token = get_personal_token(gh_config_dir)
+    mcp_script = _resolve_helper_file("task_container_mcp_v5.py")
+
+    episode_t0 = time.monotonic()
+    episode_started_epoch = time.time()
+    t_end = episode_t0 + float(wall_clock_cap_s)
+
+    boot_info = inject_container_helpers(
+        toolbox,
+        task_container,
+        workdir,
+        started_epoch=episode_started_epoch,
+        budget_sec=float(wall_clock_cap_s),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
+        blind_cwd = os.path.join(tmp_root, "blind_cwd")
+        cop_home = os.path.join(tmp_root, "copilot_home")
+        usage_file = os.path.join(tmp_root, "usage.json")
+        mcp_cfg_path = os.path.join(tmp_root, "mcp.json")
+        os.makedirs(blind_cwd, exist_ok=True)
+        os.makedirs(cop_home, exist_ok=True)
+
+        mcp_env = {
+            "PLE_TOOLBOX_CONTAINER": toolbox,
+            "PLE_TASK_CONTAINER": task_container,
+            "PLE_TASK_WORKDIR": workdir,
+            "PLE_TOOL_CALLS_FILE": "/tmp/.fm_tool_calls",
+        }
+        mcp_cfg = {
+            "mcpServers": {
+                "taskbox": {
+                    "type": "local",
+                    "command": sys.executable,
+                    "args": [str(mcp_script)],
+                    "env": mcp_env,
+                    "tools": ["*"],
+                }
+            }
+        }
+        Path(mcp_cfg_path).write_text(json.dumps(mcp_cfg), encoding="utf-8")
+
+        cmd = [
+            copilot_exe,
+            "--acp",
+            "--allow-all",
+            "--model",
+            model,
+            "--reasoning-effort",
+            effort,
+            "--available-tools",
+            "taskbox",
+            "--allow-tool",
+            "taskbox",
+            "--disable-builtin-mcps",
+            "--secret-env-vars",
+            "COPILOT_GITHUB_TOKEN",
+            "--no-ask-user",
+            "--no-custom-instructions",
+            "--no-auto-update",
+            "--disallow-temp-dir",
+            "--sync-session=off",
+        ]
+        if mcp_attach_mode == "additional_mcp_config":
+            cmd.extend(["--additional-mcp-config", f"@{mcp_cfg_path}"])
+
+        client = ACPClient(
+            cmd,
+            cwd=blind_cwd,
+            env=sanitized_copilot_env(token, cop_home, gh_config_dir),
+        )
+        acp_exit_code: int | None = None
+        session_id = ""
+        init_resp: dict[str, Any] = {}
+        new_resp: dict[str, Any] = {}
+        turn1_resp: dict[str, Any] | None = None
+        turn1_status = "not_started"
+        turn1_cancel_lat: float | None = None
+        turn1_elapsed_s = 0.0
+        turn1_summary: dict[str, Any] = {}
+        turn1_text = ""
+
+        interlude_readiness: dict[str, Any] = {}
+        interlude_manifest: dict[str, Any] = {}
+        interlude_elapsed_ms = 0.0
+        trigger_bool = False
+        trigger_reason = "control_mode"
+        gate_turns_used = 0
+        snapshot_meta: dict[str, Any] | None = None
+
+        turn2_executed = False
+        turn2_session_id = ""
+        turn2_resp: dict[str, Any] | None = None
+        turn2_status = "skipped"
+        turn2_cancel_lat: float | None = None
+        turn2_elapsed_s = 0.0
+        turn2_sub_deadline_s: float | None = None
+        turn2_margin_at_cancel_s: float | None = None
+        turn2_summary: dict[str, Any] = {}
+        turn2_text = ""
+
+        after_manifest: dict[str, Any] | None = None
+        after_readiness: dict[str, Any] | None = None
+        post_valid = True
+        post_valid_reason = "not_applicable"
+        rollback_applied = False
+        rollback_receipt: dict[str, Any] | None = None
+
+        try:
+            init_resp = client.request(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientInfo": {"name": "pele-acp-driver", "version": "1.1.0"},
+                    "clientCapabilities": {
+                        "_meta": {
+                            "github.com/copilot": {
+                                "interactive": False,
+                                "events": [
+                                    "assistant.turn_start",
+                                    "assistant.turn_end",
+                                    "assistant.message",
+                                    "assistant.idle",
+                                    "session.idle",
+                                    "session.usage_checkpoint",
+                                ],
+                            }
+                        }
+                    },
+                },
+                timeout_s=30.0,
+            )
+            if "error" in init_resp:
+                stderr_hint = " | ".join(client.stderr_lines[-5:])
+                raise RuntimeError(f"ACP initialize error: {init_resp['error']} stderr={stderr_hint!r}")
+
+            session_mcp_servers: list[dict[str, Any]] = []
+            if mcp_attach_mode == "session_new":
+                session_mcp_servers = [{
+                    "name": "taskbox",
+                    "command": sys.executable,
+                    "args": [str(mcp_script)],
+                    "env": [{"name": k, "value": v} for k, v in mcp_env.items()],
+                }]
+            new_resp = client.request(
+                "session/new",
+                {"cwd": blind_cwd, "mcpServers": session_mcp_servers},
+                timeout_s=45.0,
+            )
+            if "error" in new_resp:
+                raise RuntimeError(f"ACP session/new error: {new_resp['error']}")
+            new_res = new_resp.get("result") or {}
+            session_id = str(new_res.get("sessionId") or "")
+            if not session_id:
+                raise RuntimeError(f"ACP session/new returned empty sessionId: {new_resp}")
+
+            t1_timeout = max(5.0, t_end - time.monotonic())
+            t1_start = time.monotonic()
+            turn1_resp, turn1_status, turn1_cancel_lat = client.send_prompt(
+                session_id,
+                turn1_prompt,
+                turn_index=1,
+                timeout_s=t1_timeout,
+            )
+            turn1_elapsed_s = round(time.monotonic() - t1_start, 3)
+
+            events_after_t1 = _read_session_events(cop_home, session_id)
+            t1_event_count = len(events_after_t1)
+            turn1_summary = _summarize_events_slice(events_after_t1, turn1_resp)
+            turn1_text = (
+                turn1_summary.get("last_assistant_text")
+                or _collect_turn_text_from_notifications(client.notifications, 1)
+            )
+
+            # Read-only host interlude (runs on both control and verify for matched telemetry)
+            if turn1_status == "ok":
+                inter_t0 = time.monotonic()
+                interlude_readiness = run_container_readiness(
+                    toolbox,
+                    task_container,
+                    workdir,
+                    tool_calls=int(turn1_summary.get("tool_call_count") or 0),
+                )
+                interlude_manifest = run_container_manifest(
+                    toolbox,
+                    task_container,
+                    workdir,
+                    budget_ms=manifest_budget_ms,
+                )
+                interlude_elapsed_ms = round((time.monotonic() - inter_t0) * 1000.0, 2)
+
+                actual_time_left_s = t_end - time.monotonic()
+                eff_time_left_s = (
+                    float(force_time_left_s)
+                    if force_time_left_s is not None
+                    else actual_time_left_s
+                )
+                if verify_opt_in:
+                    trigger_bool, trigger_reason = wm.should_trigger_verification(
+                        interlude_manifest,
+                        eff_time_left_s,
+                        gate_turns_used,
+                    )
+                else:
+                    trigger_bool, trigger_reason = False, "control_mode"
+
+                # Opt-in Turn 2 on EXACT SAME sessionId (never runs in default control mode)
+                if verify_opt_in and trigger_bool:
+                    snapshot_meta = run_container_snapshot(toolbox, task_container, workdir)
+                    raw_sub = min(float(sub_deadline_cap_s), eff_time_left_s - float(cancel_margin_s))
+                    turn2_sub_deadline_s = max(1.0, round(raw_sub, 3))
+                    if turn2_prompt_override is not None:
+                        t2_prompt = turn2_prompt_override(interlude_manifest, turn2_sub_deadline_s)
+                    else:
+                        t2_prompt = wm.build_verification_prompt(
+                            interlude_manifest, turn2_sub_deadline_s
+                        )
+
+                    turn2_executed = True
+                    gate_turns_used += 1
+                    turn2_session_id = session_id
+                    t2_start = time.monotonic()
+                    turn2_resp, turn2_status, turn2_cancel_lat = client.send_prompt(
+                        session_id,
+                        t2_prompt,
+                        turn_index=2,
+                        timeout_s=turn2_sub_deadline_s,
+                    )
+                    turn2_elapsed_s = round(time.monotonic() - t2_start, 3)
+                    if turn2_status == "cancelled":
+                        turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
+
+                    events_after_t2 = _read_session_events(cop_home, session_id)
+                    turn2_events = events_after_t2[t1_event_count:]
+                    turn2_summary = _summarize_events_slice(turn2_events, turn2_resp)
+                    turn2_text = (
+                        turn2_summary.get("last_assistant_text")
+                        or _collect_turn_text_from_notifications(client.notifications, 2)
+                    )
+
+                    if post_turn2_hook is not None:
+                        post_turn2_hook()
+
+                    total_tc = int(turn1_summary.get("tool_call_count") or 0) + int(
+                        turn2_summary.get("tool_call_count") or 0
+                    )
+                    after_readiness = run_container_readiness(
+                        toolbox, task_container, workdir, tool_calls=total_tc
+                    )
+                    after_manifest = run_container_manifest(
+                        toolbox, task_container, workdir, budget_ms=manifest_budget_ms
+                    )
+                    post_valid, post_valid_reason = wm.validate_post_turn2(
+                        interlude_manifest,
+                        after_manifest,
+                        after_readiness,
+                        turn2_status=turn2_status,
+                    )
+                    if not post_valid:
+                        rollback_receipt = run_container_rollback(
+                            toolbox, task_container, workdir
+                        )
+                        rollback_applied = True
+        finally:
+            acp_exit_code = client.close()
+
+        episode_telemetry = build_episode_telemetry(
+            turn1_summary,
+            turn2_summary if turn2_executed else None,
+            turn2_executed=turn2_executed,
+            accounting_mode=usage_accounting_mode,
+        )
+        turn1_tel = episode_telemetry["turns"][0]
+        turn2_tel = episode_telemetry["turns"][1]
+        if turn1_summary:
+            _apply_turn_delta_to_summary(turn1_summary, turn1_tel)
+        if turn2_executed and turn2_summary:
+            _apply_turn_delta_to_summary(turn2_summary, turn2_tel)
+
+        usage_json_data = None
+        if os.path.isfile(usage_file) and os.path.getsize(usage_file) > 0:
+            try:
+                usage_json_data = json.loads(Path(usage_file).read_text(encoding="utf-8"))
+            except ValueError:
+                usage_json_data = None
+
+        all_served_models = sorted(
+            set(turn1_summary.get("served_models") or [])
+            | set(turn2_summary.get("served_models") or [])
+        )
+        t1_models = turn1_summary.get("served_models") or []
+        t2_models = turn2_summary.get("served_models") or []
+        chk2_ok = (t1_models == [model]) and (
+            (not turn2_executed) or (t2_models == [model])
+        )
+
+        receipt: dict[str, Any] = {
+            "schema_version": "acp-receipt-1.1.0",
+            "timestamp_utc": utc_now(),
+            "mode": mode,
+            "turn2_opt_in": verify_opt_in,
+            "mcp_attach_mode": mcp_attach_mode,
+            "requested_model": model,
+            "requested_effort": effort,
+            "agent_info": (init_resp.get("result") or {}).get("agentInfo"),
+            "session_id": session_id,
+            "turn1_session_id": session_id,
+            "turn2_session_id": turn2_session_id if turn2_executed else None,
+            "same_session_verified": (not turn2_executed) or (
+                session_id == turn2_session_id and bool(session_id)
+            ),
+            "boot_info": boot_info,
+            "served_models": all_served_models,
+            "served_model_verified_chk2": chk2_ok,
+            "permission_requests_count": len(client.permission_requests),
+            "acp_exit_code": acp_exit_code,
+            "total_elapsed_s": round(time.monotonic() - episode_t0, 3),
+            "wall_clock_cap_s": float(wall_clock_cap_s),
+            "usage_accounting_mode": episode_telemetry["usage_accounting_mode"],
+            "telemetry": episode_telemetry,
+            "turn1": {
+                "status": turn1_status,
+                "elapsed_s": turn1_elapsed_s,
+                "cancel_latency_s": turn1_cancel_lat,
+                "stop_reason": (
+                    (turn1_resp or {}).get("result", {}).get("stopReason")
+                    if isinstance(turn1_resp, dict)
+                    else None
+                ),
+                "summary": turn1_summary,
+                "telemetry": turn1_tel,
+                "response_text": turn1_text,
+            },
+            "interlude": {
+                "host_roundtrip_ms": interlude_elapsed_ms,
+                "manifest_elapsed_ms": interlude_manifest.get("elapsed_ms"),
+                "manifest_budget_exceeded": interlude_manifest.get("budget_exceeded"),
+                "manifest_counts": interlude_manifest.get("counts"),
+                "readiness_passed": interlude_readiness.get("passed"),
+                "readiness_wall_ms": (interlude_readiness.get("telemetry") or {}).get("check_wall_ms"),
+                "trigger_fired": trigger_bool,
+                "trigger_reason": trigger_reason,
+                "gate_turns_used": gate_turns_used,
+                "snapshot_outputs_count": len((snapshot_meta or {}).get("snapshotted_outputs") or []),
+            },
+            "turn2": {
+                "executed": turn2_executed,
+                "status": turn2_status,
+                "sub_deadline_s": turn2_sub_deadline_s,
+                "elapsed_s": turn2_elapsed_s,
+                "cancel_latency_s": turn2_cancel_lat,
+                "margin_before_wall_cap_s": turn2_margin_at_cancel_s,
+                "stop_reason": (
+                    (turn2_resp or {}).get("result", {}).get("stopReason")
+                    if isinstance(turn2_resp, dict)
+                    else None
+                ),
+                "summary": turn2_summary,
+                "telemetry": turn2_tel,
+                "response_text": turn2_text,
+            },
+            "post_turn2": {
+                "validated": post_valid,
+                "reason": post_valid_reason,
+                "rollback_applied": rollback_applied,
+                "rollback_receipt": rollback_receipt,
+                "after_readiness_passed": (after_readiness or {}).get("passed") if after_readiness else None,
+            },
+            "usage_output_file_written": usage_json_data is not None,
+            "stderr_tail": client.stderr_lines[-20:],
+        }
+
+        if out_receipt_path is not None:
+            out_receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            out_receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+        return receipt
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Official copilot --acp single-session driver (default-OFF Turn-2)"
+    )
+    ap.add_argument("--mode", choices=VALID_MODES, default=DEFAULT_MODE)
+    ap.add_argument("--task-container", required=True)
+    ap.add_argument("--workdir", default="/app")
+    ap.add_argument("--toolbox", default=DEFAULT_TOOLBOX)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--effort", default=DEFAULT_EFFORT)
+    ap.add_argument("--prompt-file", required=True)
+    ap.add_argument("--wall-clock-cap-s", type=float, default=DEFAULT_WALL_CLOCK_CAP_S)
+    ap.add_argument("--sub-deadline-cap-s", type=float, default=DEFAULT_SUB_DEADLINE_CAP_S)
+    ap.add_argument("--cancel-margin-s", type=float, default=DEFAULT_CANCEL_MARGIN_S)
+    ap.add_argument("--manifest-budget-ms", type=float, default=DEFAULT_MANIFEST_BUDGET_MS)
+    ap.add_argument(
+        "--mcp-attach-mode",
+        choices=("additional_mcp_config", "session_new"),
+        default="additional_mcp_config",
+    )
+    ap.add_argument(
+        "--usage-accounting-mode",
+        choices=telemetry.VALID_ACCOUNTING_MODES,
+        default=DEFAULT_USAGE_ACCOUNTING_MODE,
+    )
+    ap.add_argument("--gh-config-dir", default=None)
+    ap.add_argument("--out-receipt", default=None)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
+    receipt = run_acp_episode(
+        task_container=args.task_container,
+        workdir=args.workdir,
+        turn1_prompt=prompt_text,
+        mode=args.mode,
+        model=args.model,
+        effort=args.effort,
+        toolbox=args.toolbox,
+        wall_clock_cap_s=args.wall_clock_cap_s,
+        sub_deadline_cap_s=args.sub_deadline_cap_s,
+        cancel_margin_s=args.cancel_margin_s,
+        manifest_budget_ms=args.manifest_budget_ms,
+        mcp_attach_mode=args.mcp_attach_mode,
+        usage_accounting_mode=args.usage_accounting_mode,
+        gh_config_dir=args.gh_config_dir,
+        out_receipt_path=Path(args.out_receipt) if args.out_receipt else None,
+    )
+    print(json.dumps({
+        "session_id": receipt["session_id"],
+        "mode": receipt["mode"],
+        "usage_accounting_mode": receipt["usage_accounting_mode"],
+        "served_models": receipt["served_models"],
+        "served_model_verified_chk2": receipt["served_model_verified_chk2"],
+        "turn1_status": receipt["turn1"]["status"],
+        "turn2_executed": receipt["turn2"]["executed"],
+        "turn2_status": receipt["turn2"]["status"],
+        "added_token_cost_pct": receipt["telemetry"]["added_token_cost_pct"],
+        "rollback_applied": receipt["post_turn2"]["rollback_applied"],
+    }, indent=2))
+    return 0 if receipt["served_model_verified_chk2"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
