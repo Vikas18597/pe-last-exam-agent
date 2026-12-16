@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-16 (ACP execution and snapshot ownership review).**
+**Last updated: 2026-12-16 (ACP total evidence and rollback portability).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -389,3 +389,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   wrong-frame route proof, and clean up owned snapshots even if the copy
   response is lost. Custom CLI snapshots still support refresh. No live-use
   gate changed.
+- 2026-12-16: ACP mixed totals require an observed checkpoint when any call
+  total is inferred, and token details do not fill raw fields. Custom snapshot
+  rollback no longer depends on Linux descriptor paths. No live evaluation ran.

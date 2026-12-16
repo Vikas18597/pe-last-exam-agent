@@ -781,8 +781,7 @@ def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | No
                 and by_type["input"] + by_type["cache_read"] == usage["input_tokens"]
                 and sum(by_type.values()) == expected_total
             ):
-                # tokenDetails accounts for every token and confirms inputTokens includes cacheReadTokens.
-                usage["total_tokens"] = expected_total
+                usage["token_details_total_tokens"] = expected_total
     return usage
 
 
@@ -926,23 +925,43 @@ def build_episode_telemetry(
 ) -> dict[str, Any]:
     """Reconcile Turn 1 and optional Turn 2 summaries into exact incremental session telemetry.
 
-    Uses per-turn ``assistant.usage`` slices only when ACP checkpoints confirm their coverage.
+    Uses per-turn event slices only when ACP checkpoints confirm their coverage.
     Otherwise reconciles ACP ``session/prompt`` payloads on one basis across the episode.
     """
+    if accounting_mode not in telemetry.VALID_ACCOUNTING_MODES:
+        raise ValueError(f"Unsupported accounting_mode: {accounting_mode!r}")
     summaries = [turn1_summary, turn2_summary or {}]
     executed_flags = [True, turn2_executed]
     executed_summaries = summaries if turn2_executed else summaries[:1]
-    receipt = telemetry.reconcile_session_usage(
-        [s.get("acp_response_usage") for s in summaries],
-        accounting_mode=accounting_mode,
-        executed_flags=executed_flags,
-    )
+    checkpoints = [s.get("acp_response_usage") if ran else None for s, ran in zip(summaries, executed_flags)]
+    calls_by_turn = [s.get("per_call_usage", []) for s in executed_summaries]
+    exact_calls_by_turn = [
+        [
+            {
+                **call,
+                "total_tokens": call["total_tokens"] if call["total_tokens"] is not None
+                else call.get("token_details_total_tokens"),
+            }
+            for call in turn
+        ]
+        for turn in calls_by_turn
+    ]
+    has_exact_total = any(call["total_tokens"] is not None for turn in exact_calls_by_turn for call in turn)
+    needs_total_checkpoint = [
+        has_exact_total and any(call["total_tokens"] is None for call in turn)
+        for turn in exact_calls_by_turn
+    ]
+    derived_checkpoints = iter(telemetry._with_derived_counters([u for u in checkpoints if u is not None]))
+    checkpoint_usage = [next(derived_checkpoints) if u is not None else None for u in checkpoints]
+    for raw, derived, needs_total in zip(checkpoints, checkpoint_usage, needs_total_checkpoint):
+        if needs_total and raw is not None and derived is not None and raw["total_tokens"] is None:
+            derived["total_tokens"] = None
+    receipt = telemetry._reconcile_usage(checkpoints, checkpoint_usage, executed_flags, accounting_mode)
     receipt["usage_source"] = "acp_response_usage" if receipt["reconciliation_verified"] else "incomplete"
     if accounting_mode == "cumulative" or not all(s.get("event_frames_complete") for s in executed_summaries):
         return receipt
 
-    calls_by_turn = [s["per_call_usage"] for s in executed_summaries]
-    calls = [call for turn in calls_by_turn for call in turn]
+    calls = [call for turn in exact_calls_by_turn for call in turn]
     derived_calls = iter(telemetry._with_derived_counters(calls, complete_missing_totals=True))
     reported_events: list[dict[str, int | None] | None] = []
     event_usage: list[dict[str, int | None] | None] = []
@@ -957,30 +976,30 @@ def build_episode_telemetry(
         event_usage.append(totals)
         reported_events.append({
             field: totals[field] if all(call[field] is not None for call in turn) else None
-            for field in turn[0] if field != "call_index"
+            for field in turn[0] if field not in ("call_index", "token_details_total_tokens")
         })
 
     compare_as_cumulative = accounting_mode == "auto" and not receipt["non_monotonic_fallback"]
-    checkpoints = [turn["raw_usage"] for turn in receipt["turns"]]
-    derived_checkpoints = iter(telemetry._with_derived_counters([u for u in checkpoints if u is not None]))
     comparable = (
         "total_prompt_input_tokens", "cached_read_tokens", "cached_write_tokens",
         "output_tokens", "thought_tokens", "total_tokens",
     )
     running = dict.fromkeys(comparable, 0)
-    for totals, checkpoint in zip(event_usage, checkpoints):
+    for totals, checkpoint, observed, needs_total in zip(
+        event_usage, checkpoints, checkpoint_usage, needs_total_checkpoint,
+    ):
         assert totals is not None
-        if checkpoint is None:
+        if checkpoint is None or observed is None:
             return receipt
-        observed = next(derived_checkpoints)
-        if checkpoint["total_tokens"] is None and (
-            observed["total_prompt_input_tokens"] is None or observed["output_tokens"] is None
+        checkpoint_total = checkpoint["total_tokens"]
+        if checkpoint_total is None and (
+            needs_total or observed["total_prompt_input_tokens"] is None or observed["output_tokens"] is None
         ):
             return receipt
         for field in comparable:
             expected = totals[field] + (running[field] if compare_as_cumulative else 0)
             running[field] = expected
-            actual = checkpoint[field] if field == "total_tokens" else observed[field]
+            actual = checkpoint_total if field == "total_tokens" else observed[field]
             if actual is not None and actual != expected:
                 return receipt
 

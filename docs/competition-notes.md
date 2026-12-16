@@ -295,7 +295,8 @@ The [local ACP practice driver](../tools/acp/acp_single_session_driver.py) is
 separate from the submission. Its checks run from host-backed helpers and boot
 state with isolated imports. Opt-in verification uses a read-only Turn-1
 snapshot; exit cleanup uses episode ownership rather than the copy response
-and is reported separately from the Turn-2 verdict.
+and is reported separately from the Turn-2 verdict. Caller-owned custom
+snapshots retain portable [standalone rollback](../tools/acp/workspace_manifest.py).
 
 ## 7. Tasks and scoring
 

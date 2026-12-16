@@ -67,8 +67,10 @@ Missing raw counters are `null`, never zero. Only reported values can trigger
 non-monotonic fallback. Each source uses one cache convention for the whole
 episode, inferred from distinguishing token totals or when cached reads exceed
 reported input. Ambiguous or conflicting evidence leaves cache-dependent
-counts and costs unknown. A token total is derived from prompt input and output
-only when the source omits all totals. Reference costs use the fixed Hydrogen rates in
+counts and costs unknown. Copilot CLI token details can establish a call total
+without populating its raw total. If a slice mixes established totals with
+inferred totals, an explicit ACP checkpoint total must confirm the inference.
+Reference costs use the fixed Hydrogen rates in
 [competition notes §5](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
 A receipt is verified only when every reconciled counter is known. Unconfirmed
 counts and costs are `null`, not zero. A session-wide model usage record can

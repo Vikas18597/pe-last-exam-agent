@@ -416,6 +416,11 @@ def _snapshot_root(workspace: Path, snapshot_dir: str | Path) -> Path:
     return root
 
 
+def _is_default_snapshot_root(root: Path) -> bool:
+    default = Path(DEFAULT_SNAPSHOT_DIR)
+    return root == default.parent.resolve() / default.name
+
+
 def _relative_path(value: Any) -> Path:
     if (not isinstance(value, str) or "\0" in value
             or (os.name == "nt" and ("\\" in value or ":" in value))):
@@ -591,8 +596,7 @@ def snapshot_outputs(
     """Create a byte-identical pre-Turn-2 snapshot of deliverables outside the workspace."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
-    default = Path(DEFAULT_SNAPSHOT_DIR)
-    if snap_root == (default.parent.resolve() / default.name):
+    if _is_default_snapshot_root(snap_root):
         return snapshot_episode_outputs(root, snap_root, owner=uuid.uuid4().hex, initial_snapshot=initial_snapshot)
     snap_root.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(snap_root):
@@ -745,9 +749,14 @@ def rollback_outputs(
     """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
-    with _snapshot_directory(snap_root) as (directory, _, _):
-        meta, restore = _load_snapshot(root, directory, expected_snapshot)
-        return _restore_outputs(root, meta, restore)
+    if _is_default_snapshot_root(snap_root) or (
+        expected_snapshot is not None and "snapshot_identity" in expected_snapshot
+    ):
+        with _snapshot_directory(snap_root) as (directory, _, _):
+            meta, restore = _load_snapshot(root, directory, expected_snapshot)
+            return _restore_outputs(root, meta, restore)
+    meta, restore = _load_snapshot(root, snap_root, expected_snapshot)
+    return _restore_outputs(root, meta, restore)
 
 
 def _restore_outputs(

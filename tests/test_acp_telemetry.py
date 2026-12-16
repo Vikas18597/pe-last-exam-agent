@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -1605,6 +1606,37 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                 self.assertEqual(episode["session_total_tokens"], 330)
                 self.assertIsNone(episode["turns"][0]["raw_usage"]["total_tokens"])
 
+    def test_mixed_usage_needs_observed_total_for_an_unproven_call(self) -> None:
+        legacy = _usage(inputTokens=100, outputTokens=10, thoughtTokens=5)
+        events = _framed_events(
+            {"type": "assistant.usage", "data": {**legacy, "totalTokens": 115}},
+            {"type": "assistant.usage", "data": legacy},
+            {"type": "session.usage_record", "data": {"usage": {
+                **_usage(inputTokens=200, outputTokens=20),
+                "copilotUsage": {"tokenDetails": [
+                    {"tokenType": "input", "tokenCount": 200},
+                    {"tokenType": "cache_read", "tokenCount": 0},
+                    {"tokenType": "output", "tokenCount": 20},
+                ]},
+            }}},
+        )
+        components = _usage(inputTokens=400, outputTokens=40, thoughtTokens=10)
+        for mode in ("auto", "per_turn", "cumulative"):
+            with self.subTest(mode=mode):
+                summary = driver._summarize_events_slice(events, {"result": {"usage": components}})
+                episode = build_episode_telemetry(summary, None, turn2_executed=False, accounting_mode=mode)
+                self.assertFalse(episode["reconciliation_verified"])
+                self.assertIsNone(episode["session_total_tokens"])
+                self.assertEqual(episode["session_total_output_tokens"], 40)
+
+        observed = driver._summarize_events_slice(
+            events, {"result": {"usage": {**components, "totalTokens": 450}}},
+        )
+        episode = build_episode_telemetry(observed, None, turn2_executed=False)
+        self.assertTrue(episode["reconciliation_verified"])
+        self.assertEqual(episode["session_total_tokens"], 450)
+        self.assertEqual(episode["usage_source"], "acp_response_usage")
+
     def test_usage_record_1_0_127_multi_turn_per_turn_reconciliation(self) -> None:
         model = "gemini-4-hydrogen"
         t1_events = [
@@ -1710,8 +1742,8 @@ class TestAcpReliabilityFixes(unittest.TestCase):
         self.assertTrue(s2["event_frames_complete"])
         self.assertEqual(s1["usage_event_count"], 2)
         self.assertEqual(s2["usage_event_count"], 1)
-        self.assertEqual(s1["per_call_usage"][0]["total_tokens"], 1120)
-        self.assertEqual(s2["per_call_usage"][0]["total_tokens"], 2590)
+        self.assertIsNone(s1["per_call_usage"][0]["total_tokens"])
+        self.assertIsNone(s2["per_call_usage"][0]["total_tokens"])
 
         ep = driver.build_episode_telemetry(s1, s2, turn2_executed=True, accounting_mode="auto")
         self.assertEqual(ep["usage_accounting_mode"], "per_turn")
@@ -1720,6 +1752,9 @@ class TestAcpReliabilityFixes(unittest.TestCase):
         self.assertEqual(ep["turns"][0]["delta_input_tokens"], 3000)
         self.assertEqual(ep["turns"][0]["delta_cached_read_tokens"], 2500)
         self.assertEqual(ep["turns"][1]["delta_input_tokens"], 2500)
+        for turn, delta in zip(ep["turns"], (3300, 2590)):
+            self.assertIsNone(turn["raw_usage"]["total_tokens"])
+            self.assertEqual(turn["delta_total_tokens"], delta)
         self.assertEqual(ep["turns"][1]["delta_cached_read_tokens"], 2400)
         self.assertEqual(ep["session_total_input_tokens"], 5500)
         self.assertEqual(ep["session_total_output_tokens"], 390)
@@ -1764,7 +1799,7 @@ class TestAcpReliabilityFixes(unittest.TestCase):
             },
         })
         self.assertIsNotNone(mismatched)
-        self.assertIsNone(mismatched["total_tokens"])
+        self.assertIsNone(mismatched.get("token_details_total_tokens"))
 
         # 3. Missing component counter marks event_frames_complete False.
         missing_counter = [
@@ -2299,7 +2334,7 @@ class TestAcpReliabilityFixes(unittest.TestCase):
             self.assertEqual(list(snap_dir.iterdir()), [])
             self.assertEqual(set(root.iterdir()), {ws, snap_dir})
 
-    def test_custom_snapshot_cli_refresh_and_required_workspace(self) -> None:
+    def test_custom_snapshot_cli_refresh_portable_rollback_and_required_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             ws, snap_dir = root / "ws", root / "custom"
@@ -2312,9 +2347,24 @@ class TestAcpReliabilityFixes(unittest.TestCase):
             caller = snap_dir / "files" / "output" / "caller.txt"
             caller.write_bytes(b"keep")
             report.write_bytes(b"# Latest version\n")
-            subprocess.run(command + args, check=True, capture_output=True)
+            refreshed = subprocess.run(command + args, check=True, capture_output=True, text=True)
             self.assertEqual((caller.parent / report.name).read_bytes(), b"# Latest version\n")
             self.assertEqual(caller.read_bytes(), b"keep")
+            for expected in ([], ["--expect-snapshot-stdin"]):
+                with self.subTest(expected_receipt=bool(expected)):
+                    report.write_bytes(b"# Turn 2 edit\n")
+                    with (
+                        mock.patch.object(wm, "_snapshot_directory", side_effect=FileNotFoundError("/proc/self/fd")),
+                        mock.patch.object(sys, "stdin", io.StringIO(refreshed.stdout)),
+                        redirect_stdout(io.StringIO()) as stdout,
+                    ):
+                        self.assertEqual(wm._cli([
+                            "--action", "rollback", "--workspace", str(ws),
+                            "--snapshot-dir", str(snap_dir), *expected,
+                        ]), 0)
+                    self.assertTrue(json.loads(stdout.getvalue())["rollback_complete"])
+                    self.assertEqual(report.read_bytes(), b"# Latest version\n")
+                    self.assertEqual(caller.read_bytes(), b"keep")
             for action in ("manifest", "snapshot", "rollback"):
                 with self.subTest(action=action):
                     missing_workspace = subprocess.run(
