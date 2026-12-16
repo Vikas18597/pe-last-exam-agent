@@ -10,11 +10,8 @@ Isolated, pure-Python standard-library infrastructure for running single-session
   (50 ms monotonic enrichment cutoff, no host PDF/DOCX parsing), deterministic
   Turn-2 trigger predicate (`>= 180 s` remaining, max 1 gate turn), and
   byte-identical deliverable snapshot/rollback guards.
-- `tools/acp/telemetry.py` — Exact per-turn incremental token usage and Stage-2
-  reference USD reconciliation. Handles both session-cumulative ACP
-  `session/prompt` payloads (e.g. `copilot --acp` `1.0.127`) and per-turn
-  payloads, guaranteeing `sum(turn_deltas) == session_total` with zero
-  double-counting.
+- `tools/acp/telemetry.py` — Incremental token usage and Stage-2 reference cost
+  reconciliation.
 - `tools/acp/acp_single_session_driver.py` — Single-session JSON-RPC 2.0 ACP
   driver wired to `telemetry.py` and `workspace_manifest.py`.
 
@@ -26,8 +23,9 @@ admission or acceptance regardless of the enrichment budget.
 
 ## Live prerequisites
 
-The driver needs Copilot CLI, `gh`, Docker with the configured toolbox and task
-container, and the trusted Step-0 parity helper bundle from the repo owner:
+Even in control mode, the driver needs Copilot CLI, `gh`, Docker with the
+configured toolbox and Linux task container, and the trusted Step-0 parity
+helper bundle from the repo owner:
 `task_container_mcp_v5.py` and `readiness_check_v15a.py`. These two scripts are
 not shipped in this checkout; point `PLE_ACP_HELPER_DIR` at that bundle. The
 driver checks for both before requesting credentials and uses the frozen
@@ -37,9 +35,37 @@ The offline tests require no credentials, helpers, task data or spend.
 
 ## Default-OFF Turn-2 Posture
 
-`--mode` defaults strictly to **`control`** (single-turn baseline). Turn 2 never
-executes and workspace files are never snapshotted or mutated unless a caller
-explicitly opts in with `--mode verify` (or legacy alias `--mode ic_w16_v`).
+`--mode` defaults to **`control`** (single-turn baseline). The driver does not
+snapshot the workspace or run Turn 2 unless the caller opts in with
+`--mode verify` (or the legacy alias `--mode ic_w16_v`).
+
+In both modes, the driver keeps host-side copies of the three injected helpers,
+the boot manifest, and the initial inventory. Before the interlude, snapshot,
+post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
+atomically replaces missing or changed files without writing through symlinks.
+Checks use `python3 -I` and freshly staged backup files rather than importing
+from the public `/tmp` paths. Backup bytes are not included in receipts.
+
+### Snapshot and rollback
+
+An admitted Turn 2 uses a create-only Turn-1 snapshot at
+`/var/tmp/.fm_w16_snapshot` in the task container. The snapshot is outside the
+workspace and has its write bits removed. After a rejected Turn 2, once ACP has
+stopped, rollback restores file contents without copying the snapshot's
+read-only modes. Rollback covers only the manifest's visible workspace scope:
+hidden entries and pruned directories such as `.git` and `.venv` are never
+touched, and blocked deliverables do not prevent unrelated restores.
+
+The driver attempts ownership-checked cleanup on episode exit, even if the
+snapshot command did not return a receipt. In returned receipts,
+`interlude.snapshot_cleanup` reports cleanup separately from the Turn-2 verdict.
+
+The standalone `workspace_manifest.py` CLI also uses the create-only path by
+default. On POSIX, that path requires Linux. For portable standalone use, pass
+the same custom `--snapshot-dir` outside the workspace to `--action snapshot`
+and `--action rollback`. A refresh of a valid custom snapshot replaces only
+recorded outputs and metadata; it preserves caller files, including those
+under `files/`.
 
 ## Usage Accounting (`cumulative` vs `per_turn` vs `auto`)
 
@@ -47,17 +73,27 @@ explicitly opts in with `--mode verify` (or legacy alias `--mode ic_w16_v`).
 in `session/prompt` response `usage`. `telemetry.reconcile_session_usage(...)`
 and `--usage-accounting-mode` support three modes:
 
-- `auto` (default): detects monotonic cumulative turns and subtracts prior turn
-  totals (`delta_k = raw_k - raw_{k-1}`), automatically falling back to
-  `per_turn_fallback` if a non-monotonic drop occurs. The driver uses per-turn
-  `events.jsonl` usage only if every executed prompt has a complete, attributed
-  slice confirmed by a matching ACP total or matching prompt and output counters,
-  with no comparable counter in conflict. Otherwise it uses ACP checkpoints for
-  the entire episode.
-- `cumulative`: subtracts prior turn totals (falling back to `per_turn_fallback`
-  if a non-monotonic drop is observed so deltas are never negative).
+- `auto` (default): treats monotonic ACP checkpoints as cumulative and falls
+  back to `per_turn_fallback` on a reported counter drop.
+- `cumulative`: uses ACP checkpoints rather than event slices, subtracting
+  prior turn totals (or falling back to `per_turn_fallback` on a reported drop).
 - `per_turn`: treats each turn's payload as already incremental and sums across
   turns.
+
+In `auto` and `per_turn`, the driver can reconcile per-call token usage from
+legacy `assistant.usage` and Copilot CLI 1.0.127+ `session.usage_record`
+(`data.usage`) in `events.jsonl`. Every executed prompt needs a complete, framed
+event slice confirmed by a matching ACP checkpoint total or matching prompt and
+output counters, with no comparable counter in conflict. Otherwise the driver
+uses ACP checkpoints for the entire episode.
+
+When `data.usage.copilotUsage.tokenDetails` reconciles with the reported input
+and cache reads and sums to inclusive input plus output, it can establish a call
+total without filling `raw_usage.total_tokens`. If any call in the episode has
+a reported or detail-backed total, any turn with a call that lacks either needs
+a reported ACP checkpoint total. Without it, that turn's total cannot be
+verified from either source. Subject to that rule, checkpoint accounting may
+derive a total from prompt input and output when all checkpoints omit totals.
 
 Every receipt records `usage_accounting_mode`, raw turn payloads, per-turn
 `delta_*` fields, `session_total_*` fields, `added_token_cost_pct`
@@ -67,25 +103,24 @@ Missing raw counters are `null`, never zero. Only reported values can trigger
 non-monotonic fallback. Each source uses one cache convention for the whole
 episode, inferred from distinguishing token totals or when cached reads exceed
 reported input. Ambiguous or conflicting evidence leaves cache-dependent
-counts and costs unknown. Copilot CLI token details can establish a call total
-without populating its raw total. If a slice mixes established totals with
-inferred totals, an explicit ACP checkpoint total must confirm the inference.
-Reference costs use the fixed Hydrogen rates in
+counts and costs unknown. Reference costs use the fixed Hydrogen rates in
 [competition notes §5](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
-A receipt is verified only when every reconciled counter is known. Unconfirmed
-counts and costs are `null`, not zero. A session-wide model usage record can
-establish the Turn-1 route without assistant frames; it cannot establish the
-Turn-2 route.
+Usage reconciliation is verified only when every reconciled counter is known.
+Unconfirmed counts and costs are `null`, not zero.
+
+For `CHK-2`, each executed turn must resolve to the requested model only.
+Turn 1 can use unframed `data.usage` model IDs or session-wide `data.modelMetrics`
+as route evidence. Turn 2 needs model evidence from its own closed assistant
+frames; session-wide metrics do not establish its route or supply per-call
+counters.
+
 A turn counts as successful only on stop reason `end_turn`. Receipts omit
 assistant prose and subprocess stderr.
 
-Rollback covers only the visible workspace scope used by the manifest. Hidden
-entries and pruned directories such as `.git` and `.venv` are never touched.
-Blocked deliverables are reported without preventing unrelated restores.
-A snapshot refresh replaces only recorded outputs and snapshot metadata. Caller
-files, including those nested under `files/`, are preserved.
-
 ## Running Unit Tests
+
+On POSIX, run the full ACP suite on Linux: its episode snapshot cases require
+`/proc/self/fd`. The standalone custom snapshot path does not use it.
 
 ```sh
 python -m unittest discover -s tests -p "test_acp_telemetry.py" -v
