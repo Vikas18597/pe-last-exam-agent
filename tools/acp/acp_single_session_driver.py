@@ -413,6 +413,7 @@ class ACPClient:
         self.stderr_lines: list[str] = []
         self.permission_requests: list[dict[str, Any]] = []
         self._closed = False
+        self._transport_error: str | None = None
 
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -427,34 +428,35 @@ class ACPClient:
 
     def _read_stdout(self) -> None:
         assert self.proc.stdout is not None
-        for raw in self.proc.stdout:
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(msg, dict):
-                continue
+        try:
+            for raw in self.proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "id" in msg and "method" not in msg:
+                    with self._lock:
+                        q = self._pending.pop(msg["id"], None)
+                    if q is not None:
+                        q.put(msg)
+                elif "id" in msg and "method" in msg:
+                    self._handle_server_request(msg)
+        except OSError:
+            self._fail_transport("ACP stdout read or server reply failed")
+        finally:
+            self._fail_transport("ACP stdout closed (EOF)")
 
-            if "id" in msg and "method" not in msg:
-                rid = msg["id"]
-                with self._lock:
-                    q = self._pending.pop(rid, None)
-                if q is not None:
-                    q.put(msg)
-                continue
-
-            if "id" in msg and "method" in msg:
-                self._handle_server_request(msg)
-                continue
-
+    def _fail_transport(self, message: str) -> None:
         with self._lock:
+            if self._transport_error is not None:
+                return
+            self._transport_error = message
             pending = list(self._pending.values())
             self._pending.clear()
         for q in pending:
-            q.put({"error": {"code": -32000, "message": "ACP stdout closed (EOF)"}})
+            q.put({"error": {"code": -32000, "message": message}})
 
     def _handle_server_request(self, msg: dict[str, Any]) -> None:
         rid = msg["id"]
@@ -497,16 +499,31 @@ class ACPClient:
         assert self.proc.stdin is not None
         payload = json.dumps(obj, separators=(",", ":")) + "\n"
         with self._write_lock:
-            if self._closed:
-                return
+            with self._lock:
+                if self._transport_error is not None:
+                    raise ConnectionError(self._transport_error)
             try:
                 self.proc.stdin.write(payload)
                 self.proc.stdin.flush()
-            except OSError:
-                pass
+            except OSError as exc:
+                self._fail_transport("ACP stdin write failed")
+                raise ConnectionError(self._transport_error) from exc
 
     def notify(self, method: str, params: dict[str, Any]) -> None:
         self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _start_request(
+        self, method: str, params: dict[str, Any],
+    ) -> tuple[int, queue.Queue[dict[str, Any]]]:
+        with self._lock:
+            if self._transport_error is not None:
+                raise ConnectionError(self._transport_error)
+            rid = self._next_id
+            self._next_id += 1
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+            self._pending[rid] = q
+        self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        return rid, q
 
     def request(
         self,
@@ -515,16 +532,14 @@ class ACPClient:
         *,
         timeout_s: float,
     ) -> dict[str, Any]:
-        with self._lock:
-            rid = self._next_id
-            self._next_id += 1
-            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
-            self._pending[rid] = q
-        self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        rid, q = self._start_request(method, params)
         try:
             return q.get(timeout=max(0.1, float(timeout_s)))
         except queue.Empty:
             raise TimeoutError(f"ACP request {method} (id={rid}) timed out after {timeout_s:.2f}s")
+        finally:
+            with self._lock:
+                self._pending.pop(rid, None)
 
     def cancel_and_await_prompt(
         self,
@@ -549,21 +564,13 @@ class ACPClient:
         timeout_s: float,
     ) -> tuple[dict[str, Any] | None, str, float | None]:
         """Send session/prompt; on timeout sends session/cancel and returns (resp, status, cancel_latency_s)."""
-        with self._lock:
-            rid = self._next_id
-            self._next_id += 1
-            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
-            self._pending[rid] = q
-
-        self._send_raw({
-            "jsonrpc": "2.0",
-            "id": rid,
-            "method": "session/prompt",
-            "params": {
+        rid, q = self._start_request(
+            "session/prompt",
+            {
                 "sessionId": session_id,
                 "prompt": [{"type": "text", "text": text}],
             },
-        })
+        )
         try:
             resp = q.get(timeout=max(0.1, float(timeout_s)))
             if "error" in resp or not isinstance(resp.get("result"), dict):
@@ -573,17 +580,22 @@ class ACPClient:
             return resp, status, 0.0 if status == "cancelled" else None
         except queue.Empty:
             resp, cancel_lat = self.cancel_and_await_prompt(session_id, q)
-            return resp, "cancelled", cancel_lat
+            return resp, "error" if resp is not None and "error" in resp else "cancelled", cancel_lat
+        finally:
+            with self._lock:
+                self._pending.pop(rid, None)
 
     def close(self) -> int | None:
-        if self._closed:
-            return self.proc.poll()
-        self._closed = True
-        try:
-            if self.proc.stdin and not self.proc.stdin.closed:
-                self.proc.stdin.close()
-        except OSError:
-            pass
+        with self._write_lock:
+            if self._closed:
+                return self.proc.poll()
+            self._closed = True
+            self._fail_transport("ACP client closed")
+            try:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
         rc: int | None = None
         try:
             rc = self.proc.wait(timeout=8)
@@ -659,11 +671,9 @@ def _summarize_events_slice(
     route_complete = True
     closed = False
     unattributed_frames = 0
-    usage_events_seen = False
     turn_id = None
     frame_has_usage = False
     frame_has_model = False
-    summed = dict.fromkeys(telemetry.COUNTERS, 0)
     per_call_usage: list[dict[str, Any]] = []
     tool_call_count = 0
     python_executed = False
@@ -683,12 +693,15 @@ def _summarize_events_slice(
             frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
-            usage_events_seen = usage_events_seen or etype == "assistant.usage"
             event_turn_id = data.get("turnId")
-            if not active or (turn_id is not None and event_turn_id not in (None, turn_id)):
+            if (not active or (turn_id is not None and event_turn_id not in (None, turn_id))
+                    or (followup and event_turn_id != turn_id)):
                 complete = False
                 if etype == "assistant.turn_end":
                     route_complete = False
+                continue
+            if etype == "assistant.usage" and followup and turn_id is None:
+                complete = False
                 continue
             frame_has_model = frame_has_model or bool(ev_models)
             if etype == "assistant.turn_end":
@@ -697,22 +710,16 @@ def _summarize_events_slice(
                 active = False
                 closed = True
                 continue
-            if followup and (turn_id is None or event_turn_id != turn_id):
-                complete = False
-                continue
             usage = telemetry.normalize_usage_payload(data)
-            if usage is None or None in usage.values():
+            if usage is None or any(value is None for key, value in usage.items() if key != "total_tokens"):
                 complete = False
                 continue
             frame_has_usage = True
-            for field in summed:
-                summed[field] += usage[field]
             per_call_usage.append({
                 "call_index": len(per_call_usage) + 1,
                 **usage,
-                "cache_read_ratio": telemetry._cache_read_ratio(usage),
             })
-        elif etype == "session.usage_record" and not followup:
+        elif etype == "session.usage_record":
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
@@ -723,19 +730,17 @@ def _summarize_events_slice(
             if "python" in cmd_s.lower():
                 python_executed = True
 
-    if not usage_events_seen and record_models:
-        models |= record_models
+    models |= record_models
+    if record_models and not followup:
         unattributed_frames = 0
     route_verified = route_complete and closed and not active and unattributed_frames == 0
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
-    event_usage = summed if complete and closed and not active and per_call_usage else None
-
     return {
         "served_models": sorted(models) if route_verified else [],
         "usage_event_count": len(per_call_usage),
         "per_call_usage": per_call_usage,
-        "event_usage": event_usage,
+        "event_frames_complete": bool(complete and closed and not active and per_call_usage),
         "acp_response_usage": telemetry.normalize_usage_payload(
             response_usage if isinstance(response_usage, dict) else None
         ),
@@ -764,7 +769,6 @@ def build_episode_telemetry(
     *,
     turn2_executed: bool,
     accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
-    pricing: telemetry.Stage2Pricing = telemetry.DEFAULT_STAGE2_PRICING,
 ) -> dict[str, Any]:
     """Reconcile Turn 1 and optional Turn 2 summaries into exact incremental session telemetry.
 
@@ -775,23 +779,59 @@ def build_episode_telemetry(
     """
     summaries = [turn1_summary, turn2_summary or {}]
     executed_flags = [True, turn2_executed]
-    use_events = accounting_mode in ("auto", "per_turn") and all(
-        not executed or summary.get("event_usage") is not None
-        for summary, executed in zip(summaries, executed_flags)
-    )
-    key = "event_usage" if use_events else "acp_response_usage"
-    payloads = [summary.get(key) if executed else None
-                for summary, executed in zip(summaries, executed_flags)]
+    executed_summaries = summaries if turn2_executed else summaries[:1]
     receipt = telemetry.reconcile_session_usage(
-        payloads,
-        accounting_mode="per_turn" if use_events else accounting_mode,
-        pricing=pricing,
+        [s.get("acp_response_usage") for s in summaries],
+        accounting_mode=accounting_mode,
         executed_flags=executed_flags,
     )
+    receipt["usage_source"] = "acp_response_usage" if receipt["reconciliation_verified"] else "incomplete"
+    if accounting_mode == "cumulative" or not all(s.get("event_frames_complete") for s in executed_summaries):
+        return receipt
+
+    calls_by_turn = [s["per_call_usage"] for s in executed_summaries]
+    calls = [call for turn in calls_by_turn for call in turn]
+    derived_calls = iter(telemetry._with_derived_counters(calls))
+    reported_events: list[dict[str, int | None] | None] = []
+    event_usage: list[dict[str, int | None] | None] = []
+    for turn in calls_by_turn:
+        rows = [next(derived_calls) for _ in turn]
+        totals = {}
+        for field in telemetry.COUNTERS:
+            values = [row[field] for row in rows]
+            if None in values:
+                return receipt
+            totals[field] = sum(values)
+        event_usage.append(totals)
+        reported_events.append({
+            field: totals[field] if turn[0][field] is not None else None
+            for field in turn[0] if field != "call_index"
+        })
+
+    compare_as_cumulative = accounting_mode == "auto" and not receipt["non_monotonic_fallback"]
+    checkpoints = [turn["raw_usage"] for turn in receipt["turns"]]
+    derived_checkpoints = iter(telemetry._with_derived_counters([u for u in checkpoints if u is not None]))
+    comparable = (
+        "total_prompt_input_tokens", "cached_read_tokens", "cached_write_tokens",
+        "output_tokens", "thought_tokens", "total_tokens",
+    )
+    running = dict.fromkeys(comparable, 0)
+    for totals, checkpoint in zip(event_usage, checkpoints):
+        assert totals is not None
+        observed = next(derived_checkpoints) if checkpoint is not None else {}
+        for field in comparable:
+            expected = totals[field] + (running[field] if compare_as_cumulative else 0)
+            running[field] = expected
+            actual = (checkpoint or {}).get(field) if field == "total_tokens" else observed.get(field)
+            if actual is not None and actual != expected:
+                return receipt
+
+    if not turn2_executed:
+        reported_events.append(None)
+        event_usage.append(None)
+    receipt = telemetry._reconcile_usage(reported_events, event_usage, executed_flags, "per_turn")
     receipt["requested_usage_accounting_mode"] = accounting_mode
-    receipt["usage_source"] = (
-        "events_slice" if use_events else "acp_response_usage"
-    ) if receipt["reconciliation_verified"] else "incomplete"
+    receipt["usage_source"] = "events_slice" if receipt["reconciliation_verified"] else "incomplete"
     return receipt
 
 

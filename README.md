@@ -101,7 +101,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 ## Deliberately not here yet
 
-- Live ACP helper bundle: external prerequisites for the
+- Live ACP toolbox bridge and readiness helper: external prerequisites for the
   [offline-tested practice driver](tools/acp/README.md#live-prerequisites),
   not part of the submission harness.
 - Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,

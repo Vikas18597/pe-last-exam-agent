@@ -9,30 +9,16 @@ cost with zero double-counting, and falls back safely on unexpected non-monotoni
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, Sequence
 
 SCHEMA_VERSION = "acp-telemetry-1.0.0"
 VALID_ACCOUNTING_MODES = ("auto", "cumulative", "per_turn")
 
-
-@dataclass(frozen=True)
-class Stage2Pricing:
-    """Reference Stage-2 USD rates per 1,000,000 tokens (default: gemini-4-hydrogen)."""
-
-    uncached_input_per_m: float = 1.50
-    cached_read_per_m: float = 0.075
-    output_per_m: float = 7.50
-
-    def to_dict(self) -> dict[str, float]:
-        return {
-            "uncached_input_per_m": float(self.uncached_input_per_m),
-            "cached_read_per_m": float(self.cached_read_per_m),
-            "output_per_m": float(self.output_per_m),
-        }
-
-
-DEFAULT_STAGE2_PRICING = Stage2Pricing()
+_STAGE2_PRICING = {
+    "uncached_input_per_m": 1.50,
+    "cached_read_per_m": 0.075,
+    "output_per_m": 7.50,
+}
 
 
 def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
@@ -45,85 +31,69 @@ def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
 
 
 def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int | None] | None:
-    """Normalize camelCase or snake_case ACP usage dict into canonical counters.
-
-    Counters absent from the payload stay ``None``; they are never synthesized as zero.
-    """
-    if not payload or not any(payload.get(key) is not None for key in USAGE_KEYS):
+    """Normalize reported camelCase or snake_case counters without deriving missing ones."""
+    if not payload:
         return None
-
-    in_tok = _first_int(payload, ("inputTokens", "input_tokens"))
-    cr_tok = _first_int(
-        payload,
-        ("cachedReadTokens", "cacheReadTokens", "cached_read_tokens", "cache_read_tokens"),
-    )
-    cw_tok = _first_int(
-        payload,
-        ("cachedWriteTokens", "cacheWriteTokens", "cached_write_tokens", "cache_write_tokens"),
-    )
-    out_tok = _first_int(payload, ("outputTokens", "output_tokens"))
-    thought_tok = _first_int(
-        payload,
-        ("thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"),
-    )
-    total_keys = ("totalTokens", "total_tokens")
-    total_tok = _first_int(payload, total_keys)
-    if not any(payload.get(key) is not None for key in total_keys) and None not in (in_tok, out_tok):
-        total_tok = in_tok + out_tok
-    if any(payload.get(key) is not None for key in ("total_prompt_input_tokens", "uncached_input_tokens")):
-        prompt = _first_int(payload, ("total_prompt_input_tokens",))
-        uncached = _first_int(payload, ("uncached_input_tokens",))
-    elif None not in (in_tok, cr_tok):
-        prompt, uncached = _prompt_input_breakdown(in_tok, cr_tok)
-    else:
-        prompt = uncached = None
-
-    return {
-        "input_tokens": in_tok,
-        "cached_read_tokens": cr_tok,
-        "cached_write_tokens": cw_tok,
-        "output_tokens": out_tok,
-        "thought_tokens": thought_tok,
-        "total_tokens": total_tok,
-        "total_prompt_input_tokens": prompt,
-        "uncached_input_tokens": uncached,
+    counters = {
+        "input_tokens": _first_int(payload, ("inputTokens", "input_tokens")),
+        "cached_read_tokens": _first_int(
+            payload, ("cachedReadTokens", "cacheReadTokens", "cached_read_tokens", "cache_read_tokens")
+        ),
+        "cached_write_tokens": _first_int(
+            payload, ("cachedWriteTokens", "cacheWriteTokens", "cached_write_tokens", "cache_write_tokens")
+        ),
+        "output_tokens": _first_int(payload, ("outputTokens", "output_tokens")),
+        "thought_tokens": _first_int(
+            payload, ("thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens")
+        ),
+        "total_tokens": _first_int(payload, ("totalTokens", "total_tokens")),
     }
+    return counters if any(value is not None for value in counters.values()) else None
 
 
-USAGE_KEYS = (
-    "inputTokens", "input_tokens", "cachedReadTokens", "cacheReadTokens",
-    "cached_read_tokens", "cache_read_tokens", "cachedWriteTokens", "cacheWriteTokens",
-    "cached_write_tokens", "cache_write_tokens", "outputTokens", "output_tokens",
-    "thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens",
-    "totalTokens", "total_tokens",
-)
 COUNTERS = (
     "input_tokens", "cached_read_tokens", "cached_write_tokens", "uncached_input_tokens",
     "output_tokens", "thought_tokens", "total_tokens", "total_prompt_input_tokens",
 )
 
 
-def _prompt_input_breakdown(input_tokens: int, cached_read_tokens: int) -> tuple[int, int]:
-    """Return (total_prompt_input_tokens, uncached_input_tokens) for a single usage record."""
-    if input_tokens > 0 and cached_read_tokens <= input_tokens:
-        total_prompt = input_tokens
-        uncached = input_tokens - cached_read_tokens
-    else:
-        total_prompt = input_tokens + cached_read_tokens
-        uncached = input_tokens
-    return total_prompt, uncached
+def _with_derived_counters(usages: Sequence[dict[str, int | None]]) -> list[dict[str, int | None]]:
+    cache_exclusive = any(
+        None not in (u["input_tokens"], u["cached_read_tokens"])
+        and u["cached_read_tokens"] > u["input_tokens"]
+        for u in usages
+    )
+    derive_total = all(u["total_tokens"] is None for u in usages)
+    completed = []
+    for usage in usages:
+        prompt = uncached = usage["input_tokens"]
+        cached, output = usage["cached_read_tokens"], usage["output_tokens"]
+        if cache_exclusive:
+            prompt = prompt + cached if None not in (prompt, cached) else None
+        else:
+            uncached = uncached - cached if None not in (uncached, cached) else None
+        total = usage["total_tokens"]
+        if derive_total and None not in (prompt, output):
+            total = prompt + output
+        completed.append({
+            **usage,
+            "total_tokens": total,
+            "total_prompt_input_tokens": prompt,
+            "uncached_input_tokens": uncached,
+        })
+    return completed
 
 
-def _stage2_usd(counters: dict[str, int | None] | None, pricing: Stage2Pricing) -> float | None:
+def _stage2_usd(counters: dict[str, int | None] | None) -> float | None:
     if counters is None:
         return None
     priced = (counters["uncached_input_tokens"], counters["cached_read_tokens"], counters["output_tokens"])
     if None in priced:
         return None
     return (
-        priced[0] * pricing.uncached_input_per_m
-        + priced[1] * pricing.cached_read_per_m
-        + priced[2] * pricing.output_per_m
+        priced[0] * _STAGE2_PRICING["uncached_input_per_m"]
+        + priced[1] * _STAGE2_PRICING["cached_read_per_m"]
+        + priced[2] * _STAGE2_PRICING["output_per_m"]
     ) / 1_000_000.0
 
 
@@ -140,7 +110,6 @@ def _build_turn_record(
     executed: bool,
     raw_usage: dict[str, int | None] | None,
     delta: dict[str, int | None] | None,
-    pricing: Stage2Pricing,
 ) -> dict[str, Any]:
     return {
         "turn_index": turn_index,
@@ -148,7 +117,7 @@ def _build_turn_record(
         "raw_usage": raw_usage,
         **{f"delta_{field}": delta[field] if delta is not None else None for field in COUNTERS},
         "delta_cache_read_ratio": _cache_read_ratio(delta),
-        "delta_stage2_usd": _stage2_usd(delta, pricing),
+        "delta_stage2_usd": _stage2_usd(delta),
     }
 
 
@@ -156,7 +125,6 @@ def reconcile_session_usage(
     turn_payloads: Sequence[dict[str, Any] | None],
     *,
     accounting_mode: str = "auto",
-    pricing: Stage2Pricing = DEFAULT_STAGE2_PRICING,
     executed_flags: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
     """Reconcile raw per-turn ACP usage payloads into exact per-turn deltas and session totals.
@@ -167,7 +135,6 @@ def reconcile_session_usage(
             fallback), ``"cumulative"`` (subtract prior cumulative turn, falling back to
             per-turn if a non-monotonic drop is observed), or ``"per_turn"`` (treat each
             turn payload as already incremental).
-        pricing: Stage-2 USD pricing schedule.
         executed_flags: Optional sequence of booleans aligned with ``turn_payloads``.
             Skipped turns (``False``) emit zero deltas and do not participate in
             monotonicity checks.
@@ -190,9 +157,20 @@ def reconcile_session_usage(
         if executed_flags is not None
         else [True] * len(turn_payloads)
     )
-    normalized = [normalize_usage_payload(p) for p in turn_payloads]
-    observed = [(i, raw) for i, raw in enumerate(normalized) if flags[i] and raw is not None]
-    missing = [i + 1 for i, flag in enumerate(flags) if flag and normalized[i] is None]
+    reported = [normalize_usage_payload(p) if flag else None for p, flag in zip(turn_payloads, flags)]
+    derived = iter(_with_derived_counters([usage for usage in reported if usage is not None]))
+    normalized = [next(derived) if usage is not None else None for usage in reported]
+    return _reconcile_usage(reported, normalized, flags, accounting_mode)
+
+
+def _reconcile_usage(
+    reported: Sequence[dict[str, int | None] | None],
+    normalized: Sequence[dict[str, int | None] | None],
+    flags: Sequence[bool],
+    accounting_mode: str,
+) -> dict[str, Any]:
+    observed = [(i, raw) for i, raw in enumerate(reported) if raw is not None]
+    missing = [i + 1 for i, flag in enumerate(flags) if flag and reported[i] is None]
     notes = [f"missing_usage_turn_{i}" for i in missing]
     if missing:
         resolved_mode = "incomplete"
@@ -202,14 +180,13 @@ def reconcile_session_usage(
         resolved_mode = "per_turn"
     else:
         resolved_mode = "cumulative"
-        for (_, prev), (i, curr) in zip(observed, observed[1:]):
-            if any(
-                prev[field] is not None and curr[field] is not None and curr[field] < prev[field]
-                for field in COUNTERS
-            ):
+        prior: dict[str, int] = {}
+        for i, usage in observed:
+            if any(value is not None and value < prior.get(field, 0) for field, value in usage.items()):
                 resolved_mode = "per_turn_fallback"
                 notes.append(f"non_monotonic_turn_{i + 1}_fallback_to_per_turn")
                 break
+            prior.update((field, value) for field, value in usage.items() if value is not None)
 
     turns: list[dict[str, Any]] = []
     zero: dict[str, int | None] = dict.fromkeys(COUNTERS, 0)
@@ -221,8 +198,9 @@ def reconcile_session_usage(
             delta = None
         elif resolved_mode == "cumulative":
             delta = {
-                field: raw[field] - prev_cum[field]
-                if raw[field] is not None and prev_cum[field] is not None else None
+                field: raw[field] - prev_cum[field] if (
+                    raw[field] is not None and prev_cum[field] is not None and raw[field] >= prev_cum[field]
+                ) else None
                 for field in COUNTERS
             }
             prev_cum = raw
@@ -233,9 +211,8 @@ def reconcile_session_usage(
             _build_turn_record(
                 turn_index=idx + 1,
                 executed=executed,
-                raw_usage=raw,
+                raw_usage=reported[idx],
                 delta=delta,
-                pricing=pricing,
             )
         )
 
@@ -246,7 +223,7 @@ def reconcile_session_usage(
             values = [t[f"delta_{field}"] for t in turns]
             totals[field] = None if None in values else sum(values)
         notes.extend(f"unknown_counter_{field}" for field in COUNTERS if totals[field] is None)
-    tot_usd = _stage2_usd(totals, pricing)
+    tot_usd = _stage2_usd(totals)
 
     # Strict incremental added cost: post-Turn-1 incremental USD / Turn-1 incremental USD.
     executed_turns = [t for t in turns if t["executed"]]
@@ -271,7 +248,7 @@ def reconcile_session_usage(
         and abs(sum(t["delta_stage2_usd"] for t in turns) - tot_usd) <= 1e-9
     )
     if resolved_mode == "cumulative":
-        reconciliation_verified = reconciliation_verified and totals == observed[-1][1]
+        reconciliation_verified = reconciliation_verified and totals == normalized[observed[-1][0]]
 
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -279,7 +256,7 @@ def reconcile_session_usage(
         "usage_accounting_mode": resolved_mode,
         "non_monotonic_fallback": resolved_mode == "per_turn_fallback",
         "accounting_notes": notes,
-        "pricing": pricing.to_dict(),
+        "pricing": _STAGE2_PRICING.copy(),
         "turns": turns,
         **{
             f"session_total_{field}": totals[field] if totals is not None else None

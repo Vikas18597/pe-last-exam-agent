@@ -92,9 +92,8 @@ def _is_within_root(root_real: str, candidate_real: str) -> bool:
     return common == root_real
 
 
-def _rel_posix(root_real: str, file_path: str) -> str:
-    rel = os.path.relpath(file_path, root_real)
-    return rel.replace("\\", "/")
+def _rel_posix(root_real: str | Path, file_path: str | Path) -> str:
+    return Path(file_path).relative_to(root_real).as_posix()
 
 
 def _in_deliverable_dir(rel_posix: str) -> bool:
@@ -142,7 +141,7 @@ def _walk_safe_files(workspace: str | Path) -> tuple[str, list[tuple[str, str, o
                 if _is_link_or_junction(entry):
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    if name in PRUNE_DIRS:
+                    if os.path.normcase(name) in PRUNE_DIRS:
                         continue
                     sub_norm = os.path.normpath(entry.path)
                     if _is_within_root(root_real, sub_norm):
@@ -403,9 +402,9 @@ def _inventory(root: Path) -> dict[str, str]:
             if path.name.startswith("."):
                 continue
             kind = _entry_kind(path)
-            if kind == "directory" and path.name in PRUNE_DIRS:
+            if kind in ("directory", "junction") and os.path.normcase(path.name) in PRUNE_DIRS:
                 continue
-            relpath = path.relative_to(root).as_posix()
+            relpath = _rel_posix(root, path)
             records[relpath] = kind
             if kind == "directory":
                 pending.append(path)
@@ -422,12 +421,13 @@ def _snapshot_root(workspace: Path, snapshot_dir: str | Path) -> Path:
 
 
 def _relative_path(value: Any) -> Path:
-    if not isinstance(value, str) or "\\" in value or ":" in value or "\0" in value:
+    if (not isinstance(value, str) or "\0" in value
+            or (os.name == "nt" and ("\\" in value or ":" in value))):
         raise ValueError("Invalid snapshot path")
     parts = value.split("/")
     is_reserved = getattr(os.path, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
     if any(
-        part in ("", ".", "..") or (os.name == "nt" and (
+        not part or part.startswith(".") or (os.name == "nt" and (
             part.endswith((" ", ".")) or is_reserved(part)
         ))
         for part in parts
@@ -466,11 +466,17 @@ def snapshot_outputs(
     try:
         meta = _write_snapshot(root, staging, initial_snapshot)
         if os.path.lexists(snap_root):
-            shutil.rmtree(snap_root)
-        os.rename(staging, snap_root)
-    except BaseException:
+            files = snap_root / "files"
+            if os.path.lexists(files):
+                if _entry_kind(files) != "directory":
+                    raise ValueError("Snapshot files must be a regular directory")
+                shutil.rmtree(files)
+            (staging / "files").rename(files)
+            (staging / "snapshot_meta.json").replace(snap_root / "snapshot_meta.json")
+        else:
+            staging.rename(snap_root)
+    finally:
         shutil.rmtree(staging, ignore_errors=True)
-        raise
     return meta
 
 
@@ -535,6 +541,7 @@ def rollback_outputs(
     paths = {_relative_path(rel): kind for rel, kind in pre.items()}
     if len(paths) != len(pre) or any(
         kind not in ("file", "directory", "link", "junction", "special")
+        or (kind in ("directory", "junction") and os.path.normcase(path.name) in PRUNE_DIRS)
         or any(parent.parts and paths.get(parent) != "directory" for parent in path.parents)
         for path, kind in paths.items()
     ):
@@ -554,17 +561,32 @@ def rollback_outputs(
             raise ValueError("Snapshot output does not match its saved digest")
         restore[relative] = (src, expected)
 
-    now = _inventory(root)
+    now = [(rel, _relative_path(rel), kind) for rel, kind in sorted(_inventory(root).items(), reverse=True)]
+    failures: list[str] = []
+    blocked: set[Path] = set()
+    existing_directories: set[Path] = set()
     for relative in restore:
-        if any(parent.parts and now.get(parent.as_posix(), "directory") != "directory"
-               for parent in relative.parents):
-            raise ValueError("Deliverable parent is not a regular directory")
+        try:
+            for parent in reversed(relative.parents):
+                if parent.parts and (
+                    _entry_kind(root / parent) != "directory"
+                    or os.path.normcase(parent.name) in PRUNE_DIRS
+                ):
+                    raise ValueError("Deliverable parent is not a visible regular directory")
+            if _entry_kind(root / relative) in ("directory", "junction"):
+                if os.path.normcase(relative.name) in PRUNE_DIRS:
+                    raise ValueError("Deliverable path is pruned")
+                existing_directories.add(relative)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            blocked.add(relative)
+            failures.append(relative.as_posix())
 
     deleted_new_files: list[str] = []
-    failures: list[str] = []
-    for rel_p, kind in sorted(now.items(), reverse=True):
-        if rel_p not in pre:
-            path = root / _relative_path(rel_p)
+    for rel_p, relative, kind in now:
+        if relative not in paths:
+            path = root / relative
             try:
                 if kind in ("directory", "junction"):
                     path.rmdir()
@@ -577,6 +599,8 @@ def rollback_outputs(
 
     restored_files: list[dict[str, Any]] = []
     for relative, (src, expected_sha) in restore.items():
+        if relative in blocked:
+            continue
         dst = root / relative
         pending = None
         try:
@@ -584,7 +608,7 @@ def rollback_outputs(
             with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
                 pending = Path(handle.name)
             shutil.copy2(src, pending)
-            if now.get(relative.as_posix()) in ("directory", "junction"):
+            if relative in existing_directories:
                 dst.rmdir()
             os.replace(pending, dst)
             pending = None
@@ -594,7 +618,10 @@ def rollback_outputs(
             actual_sha = None
         finally:
             if pending is not None:
-                pending.unlink(missing_ok=True)
+                try:
+                    pending.unlink(missing_ok=True)
+                except OSError:
+                    failures.append(relative.as_posix())
         restored_files.append({
             "relpath": relative.as_posix(),
             "expected_sha256": expected_sha,
@@ -604,7 +631,7 @@ def rollback_outputs(
 
     final = _inventory(root)
     failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
-    all_hashes_verified = all(item["sha256_match"] for item in restored_files)
+    all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)
     return {
         "schema_version": SCHEMA_VERSION,
         "workspace_real": str(root),
@@ -649,7 +676,7 @@ def validate_post_turn2(
         a_size = int(a_rec.get("size_bytes") or 0)
         if b_size > 0 and a_size == 0:
             return False, f"output_emptied:{rel_p}"
-        if b_size > 0 and a_size < int(b_size * DESTRUCTIVE_SHRINK_RATIO):
+        if b_size > 0 and a_size / b_size < DESTRUCTIVE_SHRINK_RATIO:
             return False, f"destructive_byte_shrinkage:{rel_p}({b_size}->{a_size})"
 
         b_meta = b_rec.get("metadata")

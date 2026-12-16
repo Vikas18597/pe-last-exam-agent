@@ -49,7 +49,8 @@ and `--usage-accounting-mode` support three modes:
   totals (`delta_k = raw_k - raw_{k-1}`), automatically falling back to
   `per_turn_fallback` if a non-monotonic drop occurs. The driver uses per-turn
   `events.jsonl` usage only if every executed prompt has a complete, attributed
-  slice; otherwise it uses ACP checkpoints for the entire episode.
+  slice consistent with comparable ACP checkpoints; otherwise it uses ACP
+  checkpoints for the entire episode.
 - `cumulative`: subtracts prior turn totals (falling back to `per_turn_fallback`
   if a non-monotonic drop is observed so deltas are never negative).
 - `per_turn`: treats each turn's payload as already incremental and sums across
@@ -59,15 +60,22 @@ Every receipt records `usage_accounting_mode`, raw turn payloads, per-turn
 `delta_*` fields, `session_total_*` fields, `added_token_cost_pct`
 (`0.0` when Turn 2 did not run and Turn 1 usage is known; `null` when Turn 1
 cost is zero, since the ratio is undefined), and `reconciliation_verified`.
-Counters absent from a payload are unknown (`null`), never zero; only counters
-reported by both of two adjacent turns are compared, and a receipt is verified
-only when every counter is known. Without a complete accounting basis,
+Missing raw counters are `null`, never zero. Only reported values can trigger
+non-monotonic fallback. Each source uses one cache convention for the whole
+episode: input includes cache unless a record reports more cached tokens than
+input tokens. A token total is derived from prompt input and output only when
+the source omits all totals. Reference costs use the fixed Hydrogen rates in
+[competition notes §5](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
+A receipt is verified only when every reconciled counter is known.
+Without a complete accounting basis,
 executed-turn deltas, totals and added cost are unknown (`null`), not zero.
 A turn counts as successful only on stop reason `end_turn`. Receipts omit
 assistant prose and subprocess stderr.
 
 Rollback covers only the visible workspace scope used by the manifest. Hidden
-entries and pruned directories such as `.git` and `.venv` are never deleted.
+entries and pruned directories such as `.git` and `.venv` are never touched.
+Blocked deliverables are reported without preventing unrelated restores.
+A snapshot refresh preserves caller files next to `files/` and `snapshot_meta.json`.
 
 ## Running Unit Tests
 
