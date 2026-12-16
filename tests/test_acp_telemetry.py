@@ -1,0 +1,1560 @@
+"""Offline unit tests for tools/acp telemetry reconciliation, default-OFF driver, and manifest guards."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import sys
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+import zipfile
+
+from tools.acp import (
+    acp_single_session_driver as driver,
+    workspace_manifest as wm,
+)
+from tools.acp.acp_single_session_driver import build_episode_telemetry
+from tools.acp.telemetry import reconcile_session_usage
+
+
+def _framed_events(*events: dict, turn_id: str = "first-frame") -> list[dict]:
+    return [
+        {"type": "assistant.turn_start", "data": {"turnId": turn_id}},
+        *[{"type": event["type"], "data": {**event["data"], "turnId": turn_id}} for event in events],
+        {"type": "assistant.turn_end", "data": {"turnId": turn_id}},
+    ]
+
+
+def _usage(**fields) -> dict:
+    """Usage payload that explicitly reports every component counter (zero unless given)."""
+    return {
+        "inputTokens": 0, "cachedReadTokens": 0, "cachedWriteTokens": 0,
+        "outputTokens": 0, "thoughtTokens": 0, **fields,
+    }
+
+
+def _make_minimal_xlsx(path: Path, sheet_specs: list[tuple[str, list[list[str]]]]) -> None:
+    """Create a valid minimal .xlsx workbook using pure Python stdlib zipfile + XML."""
+    wb_sheets = []
+    wb_rels = []
+    ct_overrides = [
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+    ]
+    sheet_xmls: dict[str, str] = {}
+    for idx, (sname, rows) in enumerate(sheet_specs, start=1):
+        wb_sheets.append(f'<sheet name="{sname}" sheetId="{idx}" r:id="rId{idx}"/>')
+        wb_rels.append(
+            f'<Relationship Id="rId{idx}" '
+            f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="worksheets/sheet{idx}.xml"/>'
+        )
+        ct_overrides.append(
+            f'<Override PartName="/xl/worksheets/sheet{idx}.xml" '
+            f'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        )
+        row_xmls = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells = []
+            for c_idx, val in enumerate(row):
+                col_letter = chr(ord("A") + c_idx)
+                esc = str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                cells.append(
+                    f'<c r="{col_letter}{r_idx}" t="inlineStr"><is><t>{esc}</t></is></c>'
+                )
+            row_xmls.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+        sheet_xmls[f"xl/worksheets/sheet{idx}.xml"] = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<sheetData>{"".join(row_xmls)}</sheetData></worksheet>'
+        )
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        + "".join(ct_overrides)
+        + "</Types>"
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets>{"".join(wb_sheets)}</sheets></workbook>'
+    )
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + "".join(wb_rels)
+        + "</Relationships>"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        for member, xml_body in sheet_xmls.items():
+            zf.writestr(member, xml_body)
+
+
+# Real Stage-1A copilot --acp 1.0.127 cumulative usage vectors (report.md Section 6.1)
+SDS_TURN1_USAGE = {
+    "inputTokens": 4_840_675,
+    "cachedReadTokens": 4_315_147,
+    "cachedWriteTokens": 0,
+    "outputTokens": 145_308,
+    "thoughtTokens": 68_278,
+    "totalTokens": 4_985_983,
+}
+SDS_TURN2_CUMULATIVE_USAGE = {
+    "inputTokens": 5_941_071,
+    "cachedReadTokens": 5_397_647,
+    "cachedWriteTokens": 0,
+    "outputTokens": 152_448,
+    "thoughtTokens": 70_387,
+    "totalTokens": 6_093_519,
+}
+
+D26_TURN1_USAGE = {
+    "inputTokens": 48_726_154,
+    "cachedReadTokens": 48_047_016,
+    "cachedWriteTokens": 0,
+    "outputTokens": 250_485,
+    "thoughtTokens": 75_963,
+    "totalTokens": 48_976_639,
+}
+D26_TURN2_CUMULATIVE_USAGE = {
+    "inputTokens": 54_147_163,
+    "cachedReadTokens": 53_429_167,
+    "cachedWriteTokens": 0,
+    "outputTokens": 264_666,
+    "thoughtTokens": 79_627,
+    "totalTokens": 54_411_829,
+}
+
+
+class TestAcpTelemetryReconciliation(unittest.TestCase):
+    """Council-mandatory replay reconciliation tests for cumulative and per-turn ACP usage."""
+
+    def _assert_zero_double_count_invariant(self, rec: dict) -> None:
+        self.assertTrue(rec["reconciliation_verified"])
+        turns = rec["turns"]
+        self.assertEqual(
+            sum(t["delta_input_tokens"] for t in turns),
+            rec["session_total_input_tokens"],
+        )
+        self.assertEqual(
+            sum(t["delta_cached_read_tokens"] for t in turns),
+            rec["session_total_cached_read_tokens"],
+        )
+        self.assertEqual(
+            sum(t["delta_cached_write_tokens"] for t in turns),
+            rec["session_total_cached_write_tokens"],
+        )
+        self.assertEqual(
+            sum(t["delta_uncached_input_tokens"] for t in turns),
+            rec["session_total_uncached_input_tokens"],
+        )
+        self.assertEqual(
+            sum(t["delta_output_tokens"] for t in turns),
+            rec["session_total_output_tokens"],
+        )
+        self.assertEqual(
+            sum(t["delta_thought_tokens"] for t in turns),
+            rec["session_total_thought_tokens"],
+        )
+        self.assertAlmostEqual(
+            sum(t["delta_stage2_usd"] for t in turns),
+            rec["session_total_stage2_usd"],
+            places=12,
+        )
+
+    def test_single_turn_cumulative_replay(self) -> None:
+        rec = reconcile_session_usage([SDS_TURN1_USAGE], accounting_mode="auto")
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertFalse(rec["non_monotonic_fallback"])
+        self.assertEqual(rec["turn_1_delta_input_tokens"], 4_840_675)
+        self.assertEqual(rec["turn_1_delta_cached_read_tokens"], 4_315_147)
+        self.assertEqual(rec["turn_1_delta_output_tokens"], 145_308)
+        self.assertEqual(rec["turn_1_delta_thought_tokens"], 68_278)
+        self.assertAlmostEqual(rec["turn_1_delta_cache_read_ratio"], 0.8914, places=4)
+        self.assertAlmostEqual(rec["turn_1_delta_stage2_usd"], 2.201738, places=6)
+        self.assertAlmostEqual(rec["session_total_stage2_usd"], 2.201738, places=6)
+        self.assertEqual(rec["added_token_cost_pct"], 0.0)
+
+    def test_stage1a_sds_two_turn_cumulative_replay(self) -> None:
+        for mode in ("auto", "cumulative"):
+            with self.subTest(accounting_mode=mode):
+                rec = reconcile_session_usage(
+                    [SDS_TURN1_USAGE, SDS_TURN2_CUMULATIVE_USAGE],
+                    accounting_mode=mode,
+                )
+                self._assert_zero_double_count_invariant(rec)
+                self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+                self.assertFalse(rec["non_monotonic_fallback"])
+
+                # Exact incremental Turn-2 deltas (Section 6.1 SDS row)
+                self.assertEqual(rec["turn_2_delta_input_tokens"], 1_100_396)
+                self.assertEqual(rec["turn_2_delta_cached_read_tokens"], 1_082_500)
+                self.assertEqual(rec["turn_2_delta_output_tokens"], 7_140)
+                self.assertEqual(rec["turn_2_delta_thought_tokens"], 2_109)
+                self.assertEqual(rec["turn_2_delta_cache_read_ratio"], 0.9837)
+                self.assertAlmostEqual(rec["turn_1_delta_stage2_usd"], 2.2017, places=4)
+                self.assertAlmostEqual(rec["turn_2_delta_stage2_usd"], 0.1616, places=4)
+                self.assertEqual(rec["added_token_cost_pct"], 7.34)
+
+                # Session total must equal Turn-2 cumulative total, NOT Turn1 + Turn2 raw
+                self.assertEqual(rec["session_total_input_tokens"], 5_941_071)
+                self.assertEqual(rec["session_total_cached_read_tokens"], 5_397_647)
+                self.assertEqual(rec["session_total_output_tokens"], 152_448)
+                self.assertEqual(rec["session_total_thought_tokens"], 70_387)
+                self.assertAlmostEqual(rec["session_total_stage2_usd"], 2.36332, places=5)
+                # Raw usage preserved alongside deltas
+                self.assertEqual(rec["turns"][1]["raw_usage"]["input_tokens"], 5_941_071)
+
+    def test_stage1a_d26_two_turn_cumulative_replay(self) -> None:
+        rec = reconcile_session_usage(
+            [D26_TURN1_USAGE, D26_TURN2_CUMULATIVE_USAGE],
+            accounting_mode="auto",
+        )
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 5_421_009)
+        self.assertEqual(rec["turn_2_delta_cached_read_tokens"], 5_382_151)
+        self.assertEqual(rec["turn_2_delta_output_tokens"], 14_181)
+        self.assertEqual(rec["turn_2_delta_thought_tokens"], 3_664)
+        self.assertEqual(rec["turn_2_delta_cache_read_ratio"], 0.9928)
+        self.assertAlmostEqual(rec["turn_1_delta_stage2_usd"], 6.5009, places=4)
+        self.assertAlmostEqual(rec["turn_2_delta_stage2_usd"], 0.5683, places=4)
+        self.assertEqual(rec["added_token_cost_pct"], 8.74)
+        self.assertEqual(rec["session_total_input_tokens"], 54_147_163)
+        self.assertEqual(rec["session_total_output_tokens"], 264_666)
+        self.assertAlmostEqual(rec["session_total_stage2_usd"], 7.069177, places=6)
+
+    def test_three_turn_cumulative_replay_exact_reconciliation(self) -> None:
+        t1 = {
+            "inputTokens": 1_000_000,
+            "cachedReadTokens": 800_000,
+            "cachedWriteTokens": 50_000,
+            "outputTokens": 20_000,
+            "thoughtTokens": 5_000,
+            "totalTokens": 1_020_000,
+        }
+        t2 = {
+            "inputTokens": 1_500_000,
+            "cachedReadTokens": 1_280_000,
+            "cachedWriteTokens": 60_000,
+            "outputTokens": 25_000,
+            "thoughtTokens": 7_000,
+            "totalTokens": 1_525_000,
+        }
+        t3 = {
+            "inputTokens": 2_250_000,
+            "cachedReadTokens": 2_010_000,
+            "cachedWriteTokens": 65_000,
+            "outputTokens": 31_000,
+            "thoughtTokens": 9_500,
+            "totalTokens": 2_281_000,
+        }
+        rec = reconcile_session_usage([t1, t2, t3], accounting_mode="cumulative")
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertEqual(rec["turn_1_delta_input_tokens"], 1_000_000)
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 500_000)
+        self.assertEqual(rec["turn_3_delta_input_tokens"], 750_000)
+        self.assertEqual(rec["turn_3_delta_cached_read_tokens"], 730_000)
+        self.assertEqual(rec["turn_3_delta_cached_write_tokens"], 5_000)
+        self.assertEqual(rec["turn_3_delta_output_tokens"], 6_000)
+        self.assertEqual(rec["turn_3_delta_thought_tokens"], 2_500)
+        self.assertEqual(rec["session_total_input_tokens"], 2_250_000)
+        self.assertEqual(rec["session_total_cached_read_tokens"], 2_010_000)
+        self.assertEqual(rec["session_total_cached_write_tokens"], 65_000)
+        self.assertEqual(rec["session_total_output_tokens"], 31_000)
+        self.assertEqual(rec["session_total_thought_tokens"], 9_500)
+
+    def test_per_turn_mode_non_cumulative_payloads(self) -> None:
+        t1 = _usage(inputTokens=2_000_000, cachedReadTokens=1_500_000, outputTokens=40_000,
+                    thoughtTokens=10_000, totalTokens=2_040_000)
+        t2 = _usage(inputTokens=600_000, cachedReadTokens=580_000, outputTokens=6_000,
+                    thoughtTokens=1_500, totalTokens=606_000)
+        rec = reconcile_session_usage([t1, t2], accounting_mode="per_turn")
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["usage_accounting_mode"], "per_turn")
+        self.assertFalse(rec["non_monotonic_fallback"])
+        self.assertEqual(rec["turn_1_delta_input_tokens"], 2_000_000)
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 600_000)
+        self.assertEqual(rec["session_total_input_tokens"], 2_600_000)
+        self.assertEqual(rec["session_total_cached_read_tokens"], 2_080_000)
+        self.assertEqual(rec["session_total_output_tokens"], 46_000)
+        self.assertEqual(rec["session_total_thought_tokens"], 11_500)
+        self.assertGreater(rec["added_token_cost_pct"], 0.0)
+
+    def test_edge_case_zero_turn1_tokens(self) -> None:
+        t1 = _usage(totalTokens=0)
+        t2 = _usage(inputTokens=100_000, cachedReadTokens=90_000, outputTokens=1_000,
+                    thoughtTokens=200, totalTokens=101_000)
+        rec = reconcile_session_usage([t1, t2], accounting_mode="auto")
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["turn_1_delta_stage2_usd"], 0.0)
+        self.assertIsNone(rec["turn_1_delta_cache_read_ratio"])
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 100_000)
+        self.assertGreater(rec["turn_2_delta_stage2_usd"], 0.0)
+        self.assertIsNone(rec["added_token_cost_pct"])
+
+    def test_edge_case_turn2_skipped(self) -> None:
+        rec = reconcile_session_usage(
+            [SDS_TURN1_USAGE, None],
+            accounting_mode="auto",
+            executed_flags=[True, False],
+        )
+        self._assert_zero_double_count_invariant(rec)
+        self.assertFalse(rec["turns"][1]["executed"])
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 0)
+        self.assertEqual(rec["turn_2_delta_stage2_usd"], 0.0)
+        self.assertIsNone(rec["turn_2_delta_cache_read_ratio"])
+        self.assertEqual(rec["added_token_cost_pct"], 0.0)
+        self.assertEqual(rec["session_total_input_tokens"], SDS_TURN1_USAGE["inputTokens"])
+
+    def test_edge_case_zero_delta_turn2(self) -> None:
+        rec = reconcile_session_usage(
+            [SDS_TURN1_USAGE, dict(SDS_TURN1_USAGE)],
+            accounting_mode="auto",
+        )
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 0)
+        self.assertEqual(rec["turn_2_delta_cached_read_tokens"], 0)
+        self.assertEqual(rec["turn_2_delta_output_tokens"], 0)
+        self.assertEqual(rec["turn_2_delta_thought_tokens"], 0)
+        self.assertIsNone(rec["turn_2_delta_cache_read_ratio"])
+        self.assertEqual(rec["turn_2_delta_stage2_usd"], 0.0)
+        self.assertEqual(rec["added_token_cost_pct"], 0.0)
+
+    def test_edge_case_unexpected_non_monotonic_fallback(self) -> None:
+        t1 = _usage(inputTokens=4_000_000, cachedReadTokens=3_500_000, outputTokens=100_000,
+                    thoughtTokens=20_000, totalTokens=4_100_000)
+        t2_drop = _usage(inputTokens=900_000, cachedReadTokens=850_000, outputTokens=8_000,
+                         thoughtTokens=1_200, totalTokens=908_000)
+        for mode in ("auto", "cumulative"):
+            with self.subTest(requested_mode=mode):
+                rec = reconcile_session_usage([t1, t2_drop], accounting_mode=mode)
+                self._assert_zero_double_count_invariant(rec)
+                self.assertEqual(rec["usage_accounting_mode"], "per_turn_fallback")
+                self.assertTrue(rec["non_monotonic_fallback"])
+                self.assertEqual(rec["turn_1_delta_input_tokens"], 4_000_000)
+                self.assertEqual(rec["turn_2_delta_input_tokens"], 900_000)
+                self.assertEqual(rec["session_total_input_tokens"], 4_900_000)
+                self.assertEqual(rec["session_total_output_tokens"], 108_000)
+                self.assertTrue(rec["accounting_notes"])
+
+    def test_invalid_accounting_mode_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            reconcile_session_usage([SDS_TURN1_USAGE], accounting_mode="bogus")
+
+    def test_stage2_receipt_reports_fixed_hydrogen_reference_rates(self) -> None:
+        rec = reconcile_session_usage([SDS_TURN1_USAGE])
+        self.assertEqual(rec["pricing"], {
+            "uncached_input_per_m": 1.50, "cached_read_per_m": 0.075, "output_per_m": 7.50,
+        })
+
+    def test_build_episode_telemetry_auto_detects_events_vs_acp_response(self) -> None:
+        # Case 1: ACP response cumulative payloads (usage_event_count == 0)
+        t1_sum = driver._summarize_events_slice([], {"result": {"usage": SDS_TURN1_USAGE}})
+        t2_sum = driver._summarize_events_slice([], {"result": {"usage": SDS_TURN2_CUMULATIVE_USAGE}})
+        tel_acp = build_episode_telemetry(t1_sum, t2_sum, turn2_executed=True, accounting_mode="auto")
+        self._assert_zero_double_count_invariant(tel_acp)
+        self.assertEqual(tel_acp["usage_accounting_mode"], "cumulative")
+        self.assertEqual(tel_acp["added_token_cost_pct"], 7.34)
+
+        # Case 2: Sliced events.jsonl assistant.usage events (already per-turn)
+        t1_ev = {"type": "assistant.usage", "data": _usage(
+            model="gemini-4-hydrogen", inputTokens=100_000, cachedReadTokens=80_000,
+            outputTokens=2_000, totalTokens=102_000,
+        )}
+        t2_ev = {"type": "assistant.usage", "data": _usage(
+            model="gemini-4-hydrogen", inputTokens=120_000, cachedReadTokens=115_000,
+            outputTokens=3_000, totalTokens=123_000,
+        )}
+        t1_ev_sum = driver._summarize_events_slice(
+            _framed_events(t1_ev), {"result": {"usage": {"totalTokens": 102_000}}}
+        )
+        t2_ev_sum = driver._summarize_events_slice(
+            _framed_events(t2_ev, turn_id="second-frame"),
+            {"result": {"usage": {"totalTokens": 225_000}}}, followup=True,
+        )
+        tel_ev = build_episode_telemetry(t1_ev_sum, t2_ev_sum, turn2_executed=True, accounting_mode="auto")
+        self._assert_zero_double_count_invariant(tel_ev)
+        self.assertEqual(tel_ev["usage_accounting_mode"], "per_turn")
+        self.assertEqual(tel_ev["requested_usage_accounting_mode"], "auto")
+        self.assertEqual(tel_ev["usage_source"], "events_slice")
+        self.assertEqual(tel_ev["session_total_input_tokens"], 220_000)
+        self.assertEqual(tel_ev["session_total_output_tokens"], 5_000)
+
+    def test_partial_event_coverage_uses_both_checkpoints_or_marks_usage_incomplete(self) -> None:
+        event = {"type": "assistant.usage", "data": _usage(inputTokens=120)}
+        checkpoint1 = {"result": {"usage": _usage(inputTokens=100)}}
+        checkpoint2 = {"result": {"usage": _usage(inputTokens=220)}}
+        second_frame = _framed_events(event, turn_id="second-frame")
+        for first, second in (
+            ([], second_frame),
+            (_framed_events(event), []),
+            (_framed_events(event), [event, *second_frame]),
+            (_framed_events(event), [second_frame[0], event, *second_frame[1:]]),
+        ):
+            with self.subTest(first=first, second=second):
+                turn1 = driver._summarize_events_slice(first, checkpoint1)
+                turn2 = driver._summarize_events_slice(second, checkpoint2, followup=True)
+                rec = build_episode_telemetry(turn1, turn2, turn2_executed=True)
+                self.assertEqual(rec["usage_source"], "acp_response_usage")
+                self.assertEqual(rec["session_total_input_tokens"], 220)
+                self.assertEqual(rec["turn_2_delta_input_tokens"], 120)
+                missing = build_episode_telemetry(
+                    turn1, driver._summarize_events_slice(second, None, followup=True), turn2_executed=True
+                )
+                self.assertFalse(missing["reconciliation_verified"])
+                self.assertIsNone(missing["turn_2_delta_input_tokens"])
+                self.assertIsNone(missing["added_token_cost_pct"])
+
+    def test_closed_event_frames_must_agree_with_comparable_checkpoints(self) -> None:
+        def summary(count, checkpoint, *, followup):
+            events = _framed_events(
+                {"type": "assistant.usage", "data": _usage(inputTokens=count, totalTokens=count)},
+                turn_id="second" if followup else "first",
+            )
+            return driver._summarize_events_slice(events, {"result": {"usage": checkpoint}}, followup=followup)
+
+        first = summary(100, _usage(inputTokens=100, totalTokens=100), followup=False)
+        for mode, second_checkpoint in (("auto", 300), ("per_turn", 200)):
+            with self.subTest(mode=mode):
+                second = summary(120, _usage(inputTokens=second_checkpoint, totalTokens=second_checkpoint), followup=True)
+                rec = build_episode_telemetry(first, second, turn2_executed=True, accounting_mode=mode)
+                self.assertEqual(rec["usage_source"], "acp_response_usage")
+                self.assertEqual(rec["turn_2_delta_total_tokens"], 200)
+                self.assertEqual(rec["session_total_tokens"], 300)
+        partial = summary(120, {"totalTokens": 300}, followup=True)
+        rec = build_episode_telemetry(first, partial, turn2_executed=True)
+        self.assertFalse(rec["reconciliation_verified"])
+        self.assertEqual(rec["session_total_tokens"], 300)
+        matching = summary(200, {"totalTokens": 300}, followup=True)
+        rec = build_episode_telemetry(first, matching, turn2_executed=True)
+        self.assertEqual(rec["usage_source"], "events_slice")
+        self.assertEqual(rec["session_total_tokens"], 300)
+        components = summary(200, {"inputTokens": 300, "cachedReadTokens": 0, "outputTokens": 0}, followup=True)
+        rec = build_episode_telemetry(first, components, turn2_executed=True)
+        self.assertEqual(rec["usage_source"], "events_slice")
+        self.assertEqual(rec["session_total_tokens"], 300)
+        for checkpoint in (None, {"cachedReadTokens": 0, "outputTokens": 0}):
+            with self.subTest(unconfirmed_checkpoint=checkpoint):
+                second = summary(120, checkpoint, followup=True)
+                rec = build_episode_telemetry(first, second, turn2_executed=True)
+                self.assertEqual(rec["usage_source"], "incomplete")
+                self.assertFalse(rec["reconciliation_verified"])
+                self.assertIsNone(rec["session_total_tokens"])
+                self.assertIsNone(rec["added_token_cost_pct"])
+        events = _framed_events({"type": "assistant.usage", "data": _usage(inputTokens=100, outputTokens=10)})
+        observed_total = {"result": {"usage": _usage(inputTokens=100, outputTokens=10, totalTokens=130)}}
+        saturated = driver._summarize_events_slice(events, observed_total)
+        rec = build_episode_telemetry(saturated, None, turn2_executed=False)
+        self.assertEqual(rec["usage_source"], "acp_response_usage")
+        self.assertEqual(rec["session_total_tokens"], 130)
+
+    def test_absent_usage_is_not_an_observed_zero(self) -> None:
+        for missing in (None, {}, {"unrecognized": 0}):
+            with self.subTest(missing=missing):
+                rec = reconcile_session_usage([missing], accounting_mode="per_turn")
+                self.assertIsNone(rec["session_total_tokens"])
+                self.assertFalse(rec["reconciliation_verified"])
+        zero = reconcile_session_usage([{"totalTokens": 0}])
+        self.assertEqual(zero["session_total_tokens"], 0)
+        self.assertIsNone(zero["session_total_input_tokens"])
+        self.assertFalse(zero["reconciliation_verified"])
+
+    def test_counters_absent_from_a_checkpoint_are_unknown_not_zero(self) -> None:
+        # Cumulative checkpoints: the second reports only the running total (250).
+        rec = reconcile_session_usage([
+            {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110},
+            {"totalTokens": 250},
+        ])
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertFalse(rec["non_monotonic_fallback"])
+        self.assertEqual(rec["turn_2_delta_total_tokens"], 140)
+        self.assertEqual(rec["session_total_tokens"], 250)
+        self.assertIsNone(rec["turn_2_delta_input_tokens"])
+        self.assertIsNone(rec["session_total_output_tokens"])
+        self.assertIsNone(rec["added_token_cost_pct"])
+        self.assertFalse(rec["reconciliation_verified"])
+        partial_event = {"type": "assistant.usage", "data": {"totalTokens": 5}}
+        partial = driver._summarize_events_slice(_framed_events(partial_event), None)
+        self.assertFalse(build_episode_telemetry(partial, None, turn2_executed=False)["reconciliation_verified"])
+
+    def test_event_aggregation_preserves_per_call_cache_and_explicit_totals(self) -> None:
+        events = _framed_events(
+            {"type": "assistant.usage", "data": _usage(inputTokens=100, cachedReadTokens=20, outputTokens=10, totalTokens=135)},
+            {"type": "assistant.usage", "data": _usage(inputTokens=10, cachedReadTokens=90, totalTokens=100)},
+        )
+        turn = driver._summarize_events_slice(events, {"result": {"usage": {"totalTokens": 235}}})
+        rec = build_episode_telemetry(turn, None, turn2_executed=False)
+        self.assertEqual(rec["turn_1_delta_total_tokens"], 235)
+        self.assertEqual(rec["session_total_total_prompt_input_tokens"], 220)
+        self.assertEqual(rec["session_total_uncached_input_tokens"], 110)
+        self.assertAlmostEqual(rec["session_total_stage2_usd"], 0.00024825)
+
+    def test_cache_convention_requires_distinguishing_evidence(self) -> None:
+        first = _usage(inputTokens=100, cachedReadTokens=20, outputTokens=10, totalTokens=130)
+        second = _usage(inputTokens=200, cachedReadTokens=40, outputTokens=20, totalTokens=260)
+        rec = reconcile_session_usage([first, second])
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["turn_2_delta_uncached_input_tokens"], 100)
+        self.assertEqual(rec["turn_2_delta_total_prompt_input_tokens"], 120)
+        self.assertEqual(rec["turn_2_delta_cache_read_ratio"], 0.1667)
+        self.assertAlmostEqual(rec["turn_2_delta_stage2_usd"], 0.0002265)
+
+        per_turn = _usage(inputTokens=120, cachedReadTokens=20, outputTokens=10, totalTokens=130)
+        event = {"type": "assistant.usage", "data": per_turn}
+        turn1 = driver._summarize_events_slice(_framed_events(event), {"result": {"usage": first}})
+        turn2 = driver._summarize_events_slice(
+            _framed_events(event, turn_id="second"), {"result": {"usage": second}}, followup=True,
+        )
+        rec = build_episode_telemetry(turn1, turn2, turn2_executed=True)
+        self.assertEqual(rec["usage_source"], "events_slice")
+        self.assertEqual(rec["turn_2_delta_uncached_input_tokens"], 100)
+        self.assertAlmostEqual(rec["turn_2_delta_stage2_usd"], 0.0002265)
+
+        ambiguous = _usage(inputTokens=100, cachedReadTokens=20, outputTokens=10)
+        for payloads in ([ambiguous], [first, {**second, "totalTokens": 220}]):
+            with self.subTest(payloads=payloads):
+                rec = reconcile_session_usage(payloads)
+                self.assertFalse(rec["reconciliation_verified"])
+                self.assertEqual(rec["session_total_input_tokens"], payloads[-1]["inputTokens"])
+                self.assertIsNone(rec["session_total_uncached_input_tokens"])
+                self.assertIsNone(rec["session_total_total_prompt_input_tokens"])
+                self.assertIsNone(rec["session_total_cache_read_ratio"])
+                self.assertIsNone(rec["session_total_stage2_usd"])
+
+    def test_derived_counters_cannot_turn_cumulative_usage_into_per_turn_usage(self) -> None:
+        rec = reconcile_session_usage([
+            _usage(inputTokens=100, outputTokens=10, totalTokens=130),
+            _usage(inputTokens=110, outputTokens=11),
+        ])
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertEqual(rec["session_total_input_tokens"], 110)
+        self.assertEqual(rec["turn_2_delta_input_tokens"], 10)
+        self.assertIsNone(rec["turns"][1]["raw_usage"]["total_tokens"])
+        self.assertIsNone(rec["session_total_tokens"])
+        rec = reconcile_session_usage([
+            _usage(inputTokens=100, cachedReadTokens=110),
+            _usage(inputTokens=120, cachedReadTokens=115),
+        ])
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["turn_2_delta_total_prompt_input_tokens"], 25)
+        self.assertEqual(rec["turn_2_delta_uncached_input_tokens"], 20)
+        self.assertEqual(rec["session_total_total_prompt_input_tokens"], 235)
+        self.assertEqual(rec["session_total_input_tokens"], 120)
+
+    def test_explicit_total_only_drop_selects_per_turn_fallback(self) -> None:
+        rec = reconcile_session_usage([
+            {"inputTokens": 100, "outputTokens": 10, "totalTokens": 115},
+            {"inputTokens": 101, "outputTokens": 10, "totalTokens": 114},
+        ])
+        self.assertEqual(rec["usage_accounting_mode"], "per_turn_fallback")
+        self.assertEqual(rec["turn_2_delta_total_tokens"], 114)
+        self.assertEqual(rec["session_total_tokens"], 229)
+
+    def test_served_models_need_attributed_frames_and_fail_closed_on_conflict(self) -> None:
+        model = "gemini-4-hydrogen"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t"}}
+        named_end = {"type": "assistant.turn_end", "data": {"turnId": "t", "model": model}}
+        stray_usage = {"type": "assistant.usage", "data": _usage(model="other-model", inputTokens=1)}
+        late_usage = {"type": "assistant.usage", "data": _usage(model=model, inputTokens=1)}
+        attributed = _framed_events(late_usage)
+        record = {"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}
+        conflict = {"type": "session.usage_record", "data": {"modelMetrics": {model: {}, "other-model": {}}}}
+        for followup, events, expected in (
+            (True, [start, stray_usage, named_end], ["gemini-4-hydrogen", "other-model"]),
+            (True, [start, named_end, start, end], []),
+            (False, [start, named_end, start, end], []),
+            (False, [record], [model]),
+            (False, [conflict], [model, "other-model"]),
+            (True, [record], []),
+            (False, [start, end, record], [model]),
+            (False, [*attributed, conflict], [model, "other-model"]),
+            (True, [start, end, record], []),
+            (True, [*attributed, conflict], [model, "other-model"]),
+            (True, [{"type": "assistant.turn_start"}, late_usage, {"type": "assistant.turn_end"}], []),
+            (True, [start, {"type": "assistant.turn_end", "data": {"model": model}}], []),
+        ):
+            with self.subTest(followup=followup, events=events):
+                summary = driver._summarize_events_slice(events, None, followup=followup)
+                self.assertEqual(summary["served_models"], expected)
+
+
+class TestDefaultOffBaselineParity(unittest.TestCase):
+    """Proves Turn-2 verification is strictly default-OFF and preserves byte-identical workspace."""
+
+    def test_missing_readiness_helper_stops_before_requesting_token(self) -> None:
+        with (
+            mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+            mock.patch.object(
+                driver, "_resolve_helper_file",
+                side_effect=[Path("fake-taskbox.py"), FileNotFoundError("readiness_check_v15a.py")],
+            ),
+            mock.patch.object(driver, "get_personal_token") as token,
+        ):
+            with self.assertRaisesRegex(FileNotFoundError, "readiness_check_v15a"):
+                driver.run_acp_episode(task_container="offline", workdir=".", turn1_prompt="synthetic")
+            token.assert_not_called()
+
+    def test_failed_readiness_command_cannot_report_passed(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, '{"passed": true}\n', "")
+        with mock.patch.object(driver, "_docker_exec_in_task", return_value=failed):
+            self.assertFalse(driver.run_container_readiness("tb", "tc", ".", 0)["passed"])
+
+    def test_closed_stdio_fails_new_and_in_flight_rpc_without_timeout(self) -> None:
+        script = textwrap.dedent("""\
+            import json
+            import sys
+
+            request = json.loads(sys.stdin.readline())
+            print(json.dumps({"id": request["id"], "result": {"sessionId": "offline"}}), flush=True)
+            if sys.argv[1] == "in-flight":
+                sys.stdin.readline()
+        """)
+        with tempfile.TemporaryDirectory() as td:
+            for scenario in ("before-prompt", "in-flight"):
+                with self.subTest(scenario=scenario):
+                    client = driver.ACPClient(
+                        [sys.executable, "-c", script, scenario], cwd=td, env=dict(os.environ)
+                    )
+                    try:
+                        response = client.request("session/new", {}, timeout_s=5)
+                        self.assertEqual(response["result"]["sessionId"], "offline")
+                        if scenario == "in-flight":
+                            response, status, latency = client.send_prompt("offline", "synthetic", timeout_s=5)
+                            self.assertEqual(status, "error")
+                            self.assertIn("EOF", response["error"]["message"])
+                            self.assertIsNone(latency)
+                        client.proc.wait(timeout=5)
+                        client._stdout_thread.join(timeout=5)
+                        with self.assertRaises(ConnectionError):
+                            client.send_prompt("offline", "synthetic", timeout_s=0.1)
+                        with self.assertRaises(ConnectionError):
+                            client.request("session/new", {}, timeout_s=0.1)
+                        with self.assertRaises(ConnectionError):
+                            client.cancel_and_await_prompt("offline", queue.Queue(), grace_s=0.5)
+                    finally:
+                        client.close()
+
+    def _assert_turn2_wire_prompt(self, blocks: list[dict], budget: int) -> None:
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["type"], "text")
+        intro, manifest, checklist, edit_policy = blocks[0]["text"].split("\n### ")
+        self.assertIn(f"**{budget} seconds**", intro)
+        self.assertEqual(manifest.splitlines()[0], "Workspace Manifest (Read-Only Snapshot)")
+        self.assertIn("Participant-supplied inputs (1):", manifest)
+        self.assertIn("- `inputs/params.csv` (12 bytes;", manifest)
+        self.assertIn("Current deliverables (1):", manifest)
+        self.assertIn("- `output/deliverable.csv` (33 bytes;", manifest)
+        self.assertEqual(checklist.splitlines()[0], "Mandatory 3-Point Verification Checklist")
+        self.assertEqual(
+            [line.split(" (", 1)[0] for line in checklist.splitlines() if line[:1].isdigit()],
+            ["1. **Prompt & Exclusion Audit", "2. **Source Coverage Audit",
+             "3. **Independent Numerical Recomputation"],
+        )
+        self.assertIn("exact prompt clause and exact artifact location", checklist)
+        self.assertIn("every sheet of every `.xlsx`", checklist)
+        self.assertIn("independently recompute key calculations in Python", checklist)
+        self.assertTrue(edit_policy.startswith("Strict Edit Policy (Additive & Verified-Defect Only)"))
+
+    def _write_fake_acp_server(
+        self, path: Path, prompt_log_path: Path, *, corrupt: Path | None = None,
+        models: tuple[str, str] = ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+        turn2_stop: str = "end_turn", turn2_edit: bytes = b"id,value\nBAD\n",
+    ) -> None:
+        """Write a minimal JSON-RPC 2.0 ACP server script that records prompts & returns cumulative usage.
+
+        Turn 1 reports its model only through a session-wide ``session.usage_record``;
+        Turn 2 names its model on its own ``assistant.turn_end`` frame.
+        """
+        script = textwrap.dedent(f"""\
+            import json
+            import os
+            import pathlib
+            import sys
+
+            PROMPT_LOG = pathlib.Path({str(prompt_log_path)!r})
+            SESSION_ID = "fake-acp-session-001"
+            EVENTS = pathlib.Path(os.environ["COPILOT_HOME"]) / "session-state" / SESSION_ID / "events.jsonl"
+            TARGET = {str(corrupt) if corrupt is not None else None!r}
+            MODELS = {models!r}
+            STOPS = ("end_turn", {turn2_stop!r})
+            EDIT = {turn2_edit!r}
+            CUMULATIVE_USAGES = [
+                {json.dumps(SDS_TURN1_USAGE)},
+                {json.dumps(SDS_TURN2_CUMULATIVE_USAGE)},
+            ]
+            prompt_count = 0
+
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                mid = msg.get("id")
+                method = msg.get("method")
+                if method == "initialize":
+                    resp = {{
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {{"agentInfo": {{"name": "FakeCopilot", "version": "1.0.127"}}}},
+                    }}
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                elif method == "session/new":
+                    resp = {{
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {{"sessionId": SESSION_ID}},
+                    }}
+                    with PROMPT_LOG.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({{"created_session": resp["result"]["sessionId"]}}) + "\\n")
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                elif method == "session/prompt":
+                    prompt_count += 1
+                    with PROMPT_LOG.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({{"turn": prompt_count, "params": msg.get("params")}}) + "\\n")
+                    EVENTS.parent.mkdir(parents=True, exist_ok=True)
+                    with EVENTS.open("a", encoding="utf-8") as fh:
+                        if prompt_count == 1:
+                            fh.write(json.dumps({{"type": "session.usage_record", "data": {{"modelMetrics": {{MODELS[0]: {{}}}}}}}}) + "\\n")
+                        else:
+                            fh.write(json.dumps({{"type": "assistant.turn_start", "data": {{}}}}) + "\\n")
+                            fh.write(json.dumps({{"type": "assistant.turn_end", "data": {{"model": MODELS[1]}}}}) + "\\n")
+                    if TARGET and prompt_count == 2:
+                        pathlib.Path(TARGET).write_bytes(EDIT)
+                        pathlib.Path(TARGET).with_name("stray.csv").write_bytes(b"x\\n1\\n")
+                    sys.stderr.write("PRIVATE_PROCESS_OUTPUT\\n")
+                    usage = CUMULATIVE_USAGES[min(prompt_count - 1, len(CUMULATIVE_USAGES) - 1)]
+                    notif = {{
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {{
+                            "update": {{
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {{"type": "text", "text": f"TURN_{{prompt_count}}_OK"}},
+                            }}
+                        }},
+                    }}
+                    sys.stdout.write(json.dumps(notif) + "\\n")
+                    resp = {{
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {{"stopReason": STOPS[min(prompt_count, 2) - 1], "usage": usage}},
+                    }}
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+            if TARGET and prompt_count == 2:
+                pathlib.Path(TARGET).with_name("shutdown.csv").write_bytes(b"x\\n1\\n")
+        """)
+        path.write_text(script, encoding="utf-8")
+
+    def _run_offline_episode(
+        self,
+        *,
+        ws: Path,
+        snap_dir: Path,
+        init_snap: dict,
+        fake_server: Path,
+        mode: str | None = None,
+        snapshot_delay: float = 0,
+        manifest_render_delay: float = 0,
+        fail_post_manifest: bool = False,
+        out_receipt: Path | None = None,
+    ) -> dict:
+        orig_acp_client = driver.ACPClient
+
+        def _fake_client_factory(_cmd, *, cwd, env):
+            return orig_acp_client([sys.executable, str(fake_server)], cwd=cwd, env=env)
+
+        snapshot_calls: list[int] = []
+        manifest_calls = 0
+        offset = 0.0
+        format_manifest = wm._format_manifest_section
+
+        def _render_manifest(manifest):
+            nonlocal offset
+            offset += manifest_render_delay
+            return format_manifest(manifest)
+
+        def _local_snapshot(_tb, _tc, _wd, snapshot_dir=None):
+            nonlocal offset
+            snapshot_calls.append(1)
+            offset += snapshot_delay
+            return wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap)
+
+        def _local_rollback(_tb, _tc, _wd, *, expected_snapshot):
+            return wm.rollback_outputs(ws, snap_dir, expected_snapshot=expected_snapshot)
+
+        def _local_manifest(_tb, _tc, _wd):
+            nonlocal manifest_calls
+            manifest_calls += 1
+            if fail_post_manifest and manifest_calls == 2:
+                raise subprocess.TimeoutExpired("synthetic-manifest", 30)
+            return wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+
+        kwargs = dict(
+            task_container="offline-test-container",
+            workdir=str(ws),
+            turn1_prompt="Solve synthetic task",
+            wall_clock_cap_s=600.0,
+            out_receipt_path=out_receipt,
+        )
+        if mode is not None:
+            kwargs["mode"] = mode
+
+        with (
+            mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+            mock.patch.object(driver, "get_personal_token", return_value="fake-token"),
+            mock.patch.object(driver, "_resolve_helper_file", return_value=fake_server),
+            mock.patch.object(driver, "inject_container_helpers", return_value={"ok": True}),
+            mock.patch.object(driver, "run_container_readiness", return_value={"passed": True, "telemetry": {"check_wall_ms": 1.0}}),
+            mock.patch.object(driver, "run_container_manifest", side_effect=_local_manifest),
+            mock.patch.object(driver, "run_container_snapshot", side_effect=_local_snapshot),
+            mock.patch.object(driver, "run_container_rollback", side_effect=_local_rollback),
+            mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
+            mock.patch.object(orig_acp_client, "send_prompt", autospec=True,
+                              side_effect=orig_acp_client.send_prompt) as send_prompt,
+            mock.patch.object(wm, "_format_manifest_section", side_effect=_render_manifest),
+            mock.patch.object(driver, "time", wraps=driver.time) as clock,
+        ):
+            clock.monotonic.side_effect = lambda: 100.0 + offset
+            receipt = driver.run_acp_episode(**kwargs)
+        receipt["_test_snapshot_calls"] = len(snapshot_calls)
+        receipt["_test_prompt_timeouts"] = [call.kwargs["timeout_s"] for call in send_prompt.call_args_list]
+        return receipt
+
+    def test_default_control_mode_never_runs_turn2_and_keeps_workspace_byte_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "ws"
+            snap_dir = root / "snap"
+            (ws / "inputs").mkdir(parents=True)
+            (ws / "inputs" / "params.csv").write_text("k,v\nA,1\nB,2\n", encoding="utf-8")
+            init_snap = wm.capture_initial_snapshot(ws)
+
+            # Seed Turn-1 deliverable that WOULD trigger Turn 2 if opted in
+            (ws / "output").mkdir()
+            deliverable = ws / "output" / "deliverable.csv"
+            orig_bytes = b"id,value\nITEM-A,10.0\nITEM-B,20.0\n"
+            deliverable.write_bytes(orig_bytes)
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            fake_server = root / "fake_acp_server.py"
+            prompt_log = root / "prompts.jsonl"
+            self._write_fake_acp_server(fake_server, prompt_log)
+
+            # Call run_acp_episode with NO mode argument -> strictly default-OFF control
+            receipt = self._run_offline_episode(
+                ws=ws,
+                snap_dir=snap_dir,
+                init_snap=init_snap,
+                fake_server=fake_server,
+                mode=None,
+            )
+
+            logged_prompts = [
+                json.loads(ln) for ln in prompt_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+            ]
+            self.assertEqual(
+                [p["params"]["sessionId"] for p in logged_prompts[1:]],
+                [logged_prompts[0]["created_session"]],
+            )
+            self.assertEqual(
+                [p["params"]["prompt"] for p in logged_prompts[1:]],
+                [[{"type": "text", "text": "Solve synthetic task"}]],
+            )
+            self.assertEqual(receipt["served_models"], ["gemini-4-hydrogen"])
+            self.assertTrue(receipt["served_model_verified_chk2"])
+            self.assertEqual(receipt["mode"], "control")
+            self.assertFalse(receipt["turn2_opt_in"])
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertEqual(receipt["turn2"]["status"], "skipped")
+            self.assertEqual(receipt["interlude"]["trigger_reason"], "control_mode")
+            self.assertTrue(receipt["interlude"]["manifest_inventory_complete"])
+            self.assertEqual(receipt["interlude"]["manifest_counts"]["outputs"], 1)
+            self.assertEqual(receipt["_test_snapshot_calls"], 0)
+            self.assertFalse(receipt["post_turn2"]["rollback_applied"])
+            self.assertEqual(receipt["telemetry"]["added_token_cost_pct"], 0.0)
+            self.assertTrue(receipt["telemetry"]["reconciliation_verified"])
+            self.assertEqual(
+                receipt["telemetry"]["session_total_input_tokens"],
+                SDS_TURN1_USAGE["inputTokens"],
+            )
+            # Workspace remained byte-identical
+            self.assertEqual(hashlib.sha256(deliverable.read_bytes()).hexdigest(), orig_sha)
+            self.assertEqual(sorted(p.name for p in (ws / "output").iterdir()), ["deliverable.csv"])
+
+    def test_opt_in_verify_mode_reconciles_cumulative_usage_and_rollback_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "ws"
+            snap_dir = root / "snap"
+            (ws / "inputs").mkdir(parents=True)
+            (ws / "inputs" / "params.csv").write_bytes(b"k,v\nA,1\nB,2\n")
+            init_snap = wm.capture_initial_snapshot(ws)
+
+            (ws / "output").mkdir()
+            deliverable = ws / "output" / "deliverable.csv"
+            orig_bytes = b"id,value\nITEM-A,10.0\nITEM-B,20.0\n"
+            deliverable.write_bytes(orig_bytes)
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            fake_server = root / "fake_acp_server.py"
+            prompt_log = root / "prompts.jsonl"
+            self._write_fake_acp_server(fake_server, prompt_log)
+
+            # 1. Clean opt-in Turn 2 with cumulative SDS usage reconciliation
+            rec_ok = self._run_offline_episode(
+                ws=ws,
+                snap_dir=snap_dir,
+                init_snap=init_snap,
+                fake_server=fake_server,
+                mode="verify",
+                snapshot_delay=340,
+                manifest_render_delay=2.25,
+            )
+            self.assertTrue(rec_ok["turn2_opt_in"])
+            self.assertTrue(rec_ok["turn2"]["executed"])
+            self.assertTrue(rec_ok["same_session_verified"])
+            self.assertEqual(rec_ok["usage_accounting_mode"], "cumulative")
+            self.assertEqual(rec_ok["turn2"]["summary"]["delta_cache_read_ratio"], 0.9837)
+            self.assertEqual(rec_ok["telemetry"]["added_token_cost_pct"], 7.34)
+            self.assertEqual(
+                rec_ok["turn1"]["summary"]["input_tokens"] + rec_ok["turn2"]["summary"]["input_tokens"],
+                rec_ok["telemetry"]["session_total_input_tokens"],
+            )
+            self.assertTrue(rec_ok["telemetry"]["reconciliation_verified"])
+            self.assertFalse(rec_ok["post_turn2"]["rollback_applied"])
+            logged = [json.loads(row) for row in prompt_log.read_text(encoding="utf-8").splitlines()]
+            self._assert_turn2_wire_prompt(logged[2]["params"]["prompt"], 197)
+            self.assertEqual(rec_ok["turn2"]["sub_deadline_s"], 197)
+            self.assertEqual(rec_ok["_test_prompt_timeouts"], [600, 197])
+
+            hydrogen = ("gemini-4-hydrogen", "gemini-4-hydrogen")
+            additive = orig_bytes + b"ITEM-C,30.0\n"
+            for mode, reason, kwargs, models, count, server in (
+                ("verify", "triggered", {}, hydrogen, 2, {}),
+                ("ic_w16_v", "triggered", {"fail_post_manifest": True}, hydrogen, 2, {}),
+                ("verify", "triggered", {}, ("gemini-4-hydrogen", "wrong-model"), 2, {}),
+                ("verify", "turn1_model_unverified", {}, ("wrong-model", "gemini-4-hydrogen"), 1, {}),
+                ("verify", "insufficient_time_left", {"snapshot_delay": 425}, hydrogen, 1, {}),
+                ("verify", "insufficient_time_left",
+                 {"snapshot_delay": 419, "manifest_render_delay": 2}, hydrogen, 1, {}),
+                ("verify", "triggered", {}, hydrogen, 2, {"turn2_stop": "max_tokens", "turn2_edit": additive}),
+            ):
+                with self.subTest(mode=mode, reason=reason, models=models, kwargs=kwargs, server=server):
+                    prompt_log.unlink()
+                    receipt_path = root / "receipt.json"
+                    self._write_fake_acp_server(
+                        fake_server, prompt_log, corrupt=deliverable, models=models, **server
+                    )
+                    receipt = self._run_offline_episode(
+                        ws=ws, snap_dir=snap_dir, init_snap=init_snap, fake_server=fake_server,
+                        mode=mode, out_receipt=receipt_path, **kwargs,
+                    )
+                    logged = [json.loads(row) for row in prompt_log.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(
+                        [row["params"]["sessionId"] for row in logged[1:]],
+                        [logged[0]["created_session"]] * count,
+                    )
+                    self.assertEqual(
+                        logged[1]["params"]["prompt"], [{"type": "text", "text": "Solve synthetic task"}]
+                    )
+                    if count == 2:
+                        self._assert_turn2_wire_prompt(logged[2]["params"]["prompt"], 300)
+                    self.assertEqual(receipt["interlude"]["trigger_reason"], reason)
+                    self.assertEqual(receipt["served_model_verified_chk2"], "wrong-model" not in models)
+                    self.assertEqual(receipt["post_turn2"]["rollback_applied"], count == 2)
+                    self.assertEqual(hashlib.sha256(deliverable.read_bytes()).hexdigest(), orig_sha)
+                    self.assertFalse((ws / "output" / "stray.csv").exists())
+                    self.assertFalse((ws / "output" / "shutdown.csv").exists())
+                    persisted = receipt_path.read_text(encoding="utf-8")
+                    self.assertNotIn("PRIVATE_PROCESS_OUTPUT", persisted)
+                    self.assertNotIn("TURN_1_OK", persisted)
+
+
+class TestWorkspaceManifestAndRollback(unittest.TestCase):
+    """Offline manifest determinism, budget, trigger boundary, and rollback tests."""
+
+    def test_manifest_extraction_deterministic_and_no_host_pdf_docx_parse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            _make_minimal_xlsx(
+                ws / "inputs" / "schedule.xlsx",
+                [
+                    ("Summary", [["id", "val"], ["A1", "10"]]),
+                    ("Addendum", [["id", "val"], ["B2", "20"]]),
+                ],
+            )
+            (ws / "inputs" / "params.csv").write_text(
+                "item_id,load_kn\nP1,12.5\nP2,18.0\n", encoding="utf-8"
+            )
+            # Deliberately invalid PDF/DOCX bytes — must never be parsed on host
+            (ws / "inputs" / "spec.pdf").write_bytes(b"%PDF-1.4\x00CORRUPT_BINARY_NOT_PARSED")
+            (ws / "inputs" / "notes.docx").write_bytes(b"NOT_A_VALID_ZIP_DOCX")
+            (ws / ".hidden_file").write_text("secret", encoding="utf-8")
+
+            init_snap = wm.capture_initial_snapshot(ws)
+
+            (ws / "output").mkdir()
+            (ws / "output" / "result.csv").write_text("item_id,value\nA1,10\n", encoding="utf-8")
+            (ws / "output" / "report.md").write_text("# Report\nLine 2\n", encoding="utf-8")
+            (ws / "scratch_helper.py").write_text("print('scratch')\n", encoding="utf-8")
+
+            with mock.patch.object(wm.time, "monotonic", return_value=100.0):
+                man1 = wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+                man2 = wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+            self.assertFalse(man1["budget_exceeded"])
+            self.assertFalse(man2["budget_exceeded"])
+
+            # Deterministic JSON output (excluding monotonic wall-clock elapsed_ms)
+            d1 = {k: v for k, v in man1.items() if k != "elapsed_ms"}
+            d2 = {k: v for k, v in man2.items() if k != "elapsed_ms"}
+            self.assertEqual(json.dumps(d1, sort_keys=True), json.dumps(d2, sort_keys=True))
+
+            inputs_by_rel = {r["relpath"]: r for r in man1["inputs"]}
+            self.assertNotIn(".hidden_file", inputs_by_rel)
+            self.assertEqual(
+                inputs_by_rel["inputs/schedule.xlsx"]["metadata"]["sheets"],
+                ["Summary", "Addendum"],
+            )
+            self.assertEqual(
+                inputs_by_rel["inputs/params.csv"]["metadata"]["header"],
+                ["item_id", "load_kn"],
+            )
+            self.assertEqual(inputs_by_rel["inputs/params.csv"]["metadata"]["row_count"], 2)
+            self.assertEqual(
+                inputs_by_rel["inputs/spec.pdf"]["metadata"],
+                {"size_bytes": 34, "host_parsed": False},
+            )
+            self.assertEqual(
+                inputs_by_rel["inputs/notes.docx"]["metadata"],
+                {"size_bytes": 20, "host_parsed": False},
+            )
+
+            outputs_by_rel = {r["relpath"]: r for r in man1["outputs"]}
+            self.assertIn("output/result.csv", outputs_by_rel)
+            self.assertIn("output/report.md", outputs_by_rel)
+            self.assertNotIn("scratch_helper.py", outputs_by_rel)
+            self.assertEqual(outputs_by_rel["output/result.csv"]["metadata"]["row_count"], 1)
+            self.assertEqual(outputs_by_rel["output/report.md"]["metadata"]["line_count"], 2)
+
+    def test_budget_exhaustion_emits_unknown_never_omits_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "inputs").mkdir()
+            for i in range(10):
+                (ws / "inputs" / f"data_{i}.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            init_snap = wm.capture_initial_snapshot(ws)
+            (ws / "output").mkdir()
+            (ws / "output" / "out.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+            man = wm.build_workspace_manifest(ws, initial_snapshot=init_snap, budget_ms=0.0)
+            self.assertTrue(man["budget_exceeded"])
+            self.assertEqual(len(man["inputs"]), 10)
+            self.assertEqual(len(man["outputs"]), 1)
+            for rec in man["inputs"] + man["outputs"]:
+                self.assertEqual(rec["metadata"], "unknown")
+
+    def test_50ms_budget_stops_enrichment_mid_loop_without_omitting_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "inputs").mkdir()
+            for i in range(4):
+                (ws / "inputs" / f"data_{i}.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            init_snap = wm.capture_initial_snapshot(ws)
+            (ws / "output").mkdir()
+            (ws / "output" / "out.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+            ticks = [100.0, 100.01, 100.02, 100.025, 100.055, 100.056, 100.057]
+            with mock.patch.object(wm.time, "monotonic", side_effect=ticks):
+                man = wm.build_workspace_manifest(ws, initial_snapshot=init_snap, budget_ms=500.0)
+
+            self.assertTrue(man["budget_exceeded"])
+            self.assertEqual(man["budget_ms"], 50.0)
+            self.assertEqual(len(man["outputs"]), 1)
+            self.assertEqual(len(man["inputs"]), 4)
+            self.assertIsInstance(man["outputs"][0]["metadata"], dict)
+            for rec in man["inputs"]:
+                self.assertEqual(rec["metadata"], "unknown")
+
+    def test_inventory_overrun_is_reported_even_without_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(wm.time, "monotonic", side_effect=[0.0, 0.052]):
+                manifest = wm.build_workspace_manifest(td)
+            self.assertTrue(manifest["budget_exceeded"])
+            self.assertEqual(manifest["elapsed_ms"], 52.0)
+            self.assertTrue(manifest["inventory_complete"])
+
+    def test_incomplete_inventory_cannot_admit_or_validate_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / "ws"
+            denied = ws / "denied"
+            denied.mkdir(parents=True)
+            (ws / "output").mkdir()
+            (ws / "output" / "report.csv").write_bytes(b"x\n1\n")
+            (ws / "output" / "report.txt").write_bytes(b"report")
+            (denied / "input.csv").write_bytes(b"y\n2\n")
+            self.assertFalse(wm.build_workspace_manifest(root / "absent")["inventory_complete"])
+            self.assertFalse(wm.capture_initial_snapshot(denied / "input.csv")["inventory_complete"])
+
+            scandir = os.scandir
+
+            def refuse_directory(path):
+                if Path(path) == denied:
+                    raise PermissionError("synthetic access failure")
+                return scandir(path)
+
+            def refuse_stat(path):
+                if Path(path) == denied:
+                    entry = mock.Mock()
+                    entry.name = "input.csv"
+                    entry.stat.side_effect = FileNotFoundError("synthetic disappeared entry")
+                    return nullcontext([entry])
+                return scandir(path)
+
+            baseline = wm.capture_initial_snapshot(ws)
+            complete = wm.build_workspace_manifest(ws, initial_snapshot=baseline)
+            with mock.patch.object(wm.os, "scandir", side_effect=refuse_directory):
+                partial_boot = wm.capture_initial_snapshot(ws)
+                partial = wm.build_workspace_manifest(ws, initial_snapshot=baseline)
+            with mock.patch.object(wm.os, "scandir", side_effect=refuse_stat):
+                disappeared = wm.build_workspace_manifest(ws, initial_snapshot=baseline)
+            recovered = wm.build_workspace_manifest(ws, initial_snapshot=partial_boot)
+            self.assertFalse(partial_boot["inventory_complete"])
+            self.assertEqual(partial["counts"]["outputs"], 2)
+            self.assertEqual(wm.should_trigger_verification(complete, 200, 0), (True, "triggered"))
+            for manifest in (partial, disappeared, recovered):
+                self.assertFalse(manifest["inventory_complete"])
+                self.assertEqual(
+                    wm.should_trigger_verification(manifest, 200, 0), (False, "manifest_inventory_incomplete"),
+                )
+                self.assertEqual(
+                    wm.validate_post_turn2(complete, manifest, {"passed": True}),
+                    (False, "manifest_inventory_incomplete"),
+                )
+            with self.assertRaisesRegex(ValueError, "incomplete workspace inventory"):
+                wm.snapshot_outputs(ws, root / "snap", initial_snapshot=partial_boot)
+
+    def test_trigger_boundaries_179s_skip_vs_180s_fire_and_max_one_turn(self) -> None:
+        one_out_one_in = {
+            "inventory_complete": True,
+            "outputs": [{"relpath": "output/a.csv"}],
+            "structured_inputs": [{"relpath": "inputs/b.xlsx"}],
+        }
+        two_outs_zero_in = {
+            "inventory_complete": True,
+            "outputs": [{"relpath": "output/a.csv"}, {"relpath": "output/b.md"}],
+            "structured_inputs": [],
+        }
+        one_out_zero_in = {
+            "inventory_complete": True,
+            "outputs": [{"relpath": "output/a.csv"}],
+            "structured_inputs": [],
+        }
+        zero_outs = {
+            "inventory_complete": True, "outputs": [], "structured_inputs": [{"relpath": "inputs/b.pdf"}],
+        }
+
+        self.assertEqual(
+            wm.should_trigger_verification(one_out_one_in, 179.0, 0),
+            (False, "insufficient_time_left"),
+        )
+        self.assertEqual(
+            wm.should_trigger_verification(one_out_one_in, 179.999, 0),
+            (False, "insufficient_time_left"),
+        )
+        self.assertEqual(
+            wm.should_trigger_verification(one_out_one_in, 180.0, 0),
+            (True, "triggered"),
+        )
+        self.assertEqual(
+            wm.should_trigger_verification(one_out_one_in, 500.0, 1),
+            (False, "gate_turns_exhausted"),
+        )
+        self.assertEqual(
+            wm.should_trigger_verification(two_outs_zero_in, 180.0, 0),
+            (True, "triggered"),
+        )
+        self.assertEqual(
+            wm.should_trigger_verification(one_out_zero_in, 500.0, 0),
+            (False, "insufficient_inputs_and_outputs"),
+        )
+        self.assertEqual(
+            wm.should_trigger_verification(zero_outs, 500.0, 0),
+            (False, "no_outputs"),
+        )
+
+    def test_snapshot_rollback_and_post_turn2_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            snap_dir = Path(td) / "snap"
+            (ws / "inputs").mkdir(parents=True)
+            (ws / "inputs" / "in.csv").write_text("k,v\n1,10\n", encoding="utf-8")
+            init_snap = wm.capture_initial_snapshot(ws)
+
+            (ws / "output").mkdir()
+            orig_bytes = b"id,value\nITEM-A,10.0\nITEM-B,20.0\n"
+            out_file = ws / "output" / "deliverable.csv"
+            out_file.write_bytes(orig_bytes)
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            before_man = wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+            wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap)
+
+            # Simulate Turn-2 destructive corruption + stray new file
+            out_file.write_bytes(b"id,value\nCORRUPT\n")
+            stray_file = ws / "output" / "corrupt_extra.csv"
+            stray_file.write_text("bad\n", encoding="utf-8")
+            after_man = wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+
+            ok, reason = wm.validate_post_turn2(
+                before_man, after_man, {"passed": True}, turn2_status="ok"
+            )
+            self.assertFalse(ok)
+            self.assertIn("destructive", reason)
+
+            ok_to, reason_to = wm.validate_post_turn2(
+                before_man, before_man, {"passed": True}, turn2_status="cancelled"
+            )
+            self.assertFalse(ok_to)
+            self.assertEqual(reason_to, "turn2_status_cancelled")
+
+            ok_rd, reason_rd = wm.validate_post_turn2(
+                before_man,
+                before_man,
+                {"passed": False, "findings": ["CSV_DEFECT"]},
+                turn2_status="ok",
+            )
+            self.assertFalse(ok_rd)
+            self.assertTrue(reason_rd.startswith("readiness_failed:"))
+
+            rb = wm.rollback_outputs(ws, snap_dir)
+            self.assertTrue(rb["all_hashes_verified"])
+            self.assertEqual(hashlib.sha256(out_file.read_bytes()).hexdigest(), orig_sha)
+            self.assertFalse(stray_file.exists())
+            self.assertIn("output/corrupt_extra.csv", rb["deleted_new_files"])
+
+    def test_verification_prompt_includes_manifest_and_three_audit_sections(self) -> None:
+        manifest = {
+            "inputs": [
+                {"relpath": "inputs/a.xlsx", "size_bytes": 1200, "metadata": {"sheets": ["S1", "S2"]}},
+                {"relpath": "inputs/b.pdf", "size_bytes": 4096, "metadata": {"size_bytes": 4096, "host_parsed": False}},
+            ],
+            "outputs": [
+                {"relpath": "output/reg.csv", "size_bytes": 250, "metadata": {"row_count": 2, "column_count": 3}},
+            ],
+            "budget_exceeded": False,
+        }
+        prompt = wm.build_verification_prompt(wm._format_manifest_section(manifest), 240)
+        self.assertIn("240 seconds", prompt)
+        self.assertIn("Prompt & Exclusion Audit", prompt)
+        self.assertIn("Source Coverage Audit", prompt)
+        self.assertIn("Independent Numerical Recomputation", prompt)
+        self.assertIn("sheets=['S1', 'S2']", prompt)
+        self.assertIn("mark the evidence `unknown`", prompt)
+        self.assertIn("NEVER delete, rename, restructure, or reformat", prompt)
+
+    def test_byte_shrink_guard_uses_the_exact_threshold(self) -> None:
+        for before, after, valid in ((9, 7, False), (9, 8, True), (10, 8, True)):
+            with self.subTest(before=before, after=after):
+                path = "output/report.txt"
+                result, reason = wm.validate_post_turn2(
+                    {"inventory_complete": True, "outputs": [{"relpath": path, "size_bytes": before}]},
+                    {"inventory_complete": True, "outputs": [{"relpath": path, "size_bytes": after}]},
+                    {"passed": True},
+                )
+                self.assertIs(result, valid)
+                if not valid:
+                    self.assertEqual(reason, "destructive_byte_shrinkage:output/report.txt(9->7)")
+
+    def test_symlink_escape_skipped_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            outside = Path(td) / "outside"
+            ws.mkdir()
+            outside.mkdir()
+            (outside / "data.csv").write_bytes(b"synthetic,data\n")
+            (ws / "legit.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            link_path = ws / "escape"
+            try:
+                os.symlink(outside, link_path, target_is_directory=True)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                subprocess.run(
+                    [os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(link_path), str(outside)],
+                    check=True, capture_output=True,
+                )
+            try:
+                man = wm.build_workspace_manifest(ws)
+                self.assertEqual([r["relpath"] for r in man["inputs"] + man["outputs"]], ["legit.csv"])
+            finally:
+                if link_path.is_symlink() and os.name != "nt":
+                    link_path.unlink()
+                else:
+                    link_path.rmdir()
+
+    def test_rollback_replaces_link_without_mutating_its_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            output = ws / "output" / "report.csv"
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"original")
+            outside = root / "outside"
+            outside.write_bytes(b"outside")
+            wm.snapshot_outputs(ws, snap_dir)
+            output.unlink()
+            try:
+                output.symlink_to(outside)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                os.link(outside, output)
+            rb = wm.rollback_outputs(ws, snap_dir)
+            self.assertTrue(rb["rollback_complete"])
+            self.assertFalse(output.is_symlink())
+            self.assertEqual(outside.read_bytes(), b"outside")
+            self.assertEqual(output.read_bytes(), b"original")
+
+    def test_rollback_validates_snapshot_before_cleanup_and_reports_unlink_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            output = ws / "output" / "report.csv"
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"original")
+            (ws / ".git").mkdir()
+            wm.snapshot_outputs(ws, snap_dir)
+            backup = snap_dir / "files" / "output" / "report.csv"
+            stray = ws / "stray.txt"
+            stray.write_bytes(b"new")
+            hidden_new = ws / ".git" / "HEAD.new"
+            hidden_new.write_bytes(b"metadata")
+            output.write_bytes(b"changed")
+            backup.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                wm.rollback_outputs(ws, snap_dir)
+            self.assertEqual(output.read_bytes(), b"changed")
+            self.assertTrue(stray.exists())
+            backup.write_bytes(b"original")
+            unlink = Path.unlink
+            canonical_stray = stray.resolve()
+
+            def refuse_stray(path, **kwargs):
+                if path == canonical_stray:
+                    raise PermissionError
+                return unlink(path, **kwargs)
+
+            with mock.patch.object(Path, "unlink", refuse_stray):
+                rb = wm.rollback_outputs(ws, snap_dir)
+            self.assertFalse(rb["rollback_complete"])
+            self.assertTrue(rb["all_hashes_verified"])
+            self.assertEqual(rb["failures"], ["stray.txt"])
+            self.assertEqual(hidden_new.read_bytes(), b"metadata")
+
+    def test_standalone_rollback_rejects_out_of_scope_snapshot_paths_before_writing(self) -> None:
+        for excluded in (".hidden", "node_modules"):
+            with self.subTest(excluded=excluded), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws, snap_dir = root / "ws", root / "snap"
+                outside = root / "outside"
+                output = ws / "output" / "report.csv"
+                output.parent.mkdir(parents=True)
+                output.write_bytes(b"original")
+                outside.mkdir()
+                victim = outside / "report.csv"
+                victim.write_bytes(b"untouched")
+                meta = wm.snapshot_outputs(ws, snap_dir)
+                hidden = ws / excluded
+                if excluded == ".hidden":
+                    try:
+                        hidden.symlink_to(outside, target_is_directory=True)
+                    except OSError:
+                        if os.name != "nt":
+                            raise
+                        subprocess.run(
+                            [os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(hidden), str(outside)],
+                            check=True, capture_output=True,
+                        )
+                else:
+                    hidden.mkdir()
+                    (hidden / "report.csv").write_bytes(b"untouched")
+                relpath = f"{excluded}/report.csv"
+                backup = snap_dir / "files" / excluded / "report.csv"
+                backup.parent.mkdir()
+                backup.write_bytes(b"original")
+                meta["pre_turn2_entries"].update({excluded: "directory", relpath: "file"})
+                meta["snapshotted_outputs"].append({**meta["snapshotted_outputs"][0], "relpath": relpath})
+                (snap_dir / "snapshot_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+                output.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    wm.rollback_outputs(ws, snap_dir)
+                self.assertEqual(victim.read_bytes(), b"untouched")
+                self.assertEqual((hidden / "report.csv").read_bytes(), b"untouched")
+                self.assertEqual(output.read_bytes(), b"changed")
+
+    def test_parent_collision_does_not_prevent_restoring_other_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            blocked = ws / "output" / "nested" / "blocked.txt"
+            other = ws / "output" / "other.txt"
+            blocked.parent.mkdir(parents=True)
+            blocked.write_bytes(b"first")
+            other.write_bytes(b"second")
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            blocked.unlink()
+            blocked.parent.rmdir()
+            blocked.parent.write_bytes(b"collision")
+            other.write_bytes(b"changed")
+            rb = wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)
+            self.assertFalse(rb["rollback_complete"])
+            self.assertFalse(rb["all_hashes_verified"])
+            self.assertIn("output/nested/blocked.txt", rb["failures"])
+            self.assertEqual(blocked.parent.read_bytes(), b"collision")
+            self.assertEqual(other.read_bytes(), b"second")
+
+    def test_native_names_round_trip_across_manifest_snapshot_and_rollback(self) -> None:
+        name = "report.txt" if os.name == "nt" else r"report:final\rev.txt"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / name
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"original")
+            relpath = f"output/{name}"
+            self.assertIn(relpath, wm.capture_initial_snapshot(ws)["files"])
+            self.assertEqual([r["relpath"] for r in wm.build_workspace_manifest(ws)["outputs"]], [relpath])
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual([r["relpath"] for r in meta["snapshotted_outputs"]], [relpath])
+            report.write_bytes(b"changed")
+            self.assertTrue(wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"original")
+
+    def test_existing_deliverable_is_snapshotted_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / "report.csv"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"id,value\nA,1\n")
+            init_snap = wm.capture_initial_snapshot(ws)
+            (ws / "output" / "second.csv").write_bytes(b"id,value\nB,2\n")
+
+            manifest = wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+            expected = ["output/report.csv", "output/second.csv"]
+            self.assertEqual(sorted(r["relpath"] for r in manifest["outputs"]), expected)
+            meta = wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap)
+            self.assertEqual(sorted(r["relpath"] for r in meta["snapshotted_outputs"]), expected)
+
+            report.write_bytes(b"id,value\nA,changed\n")
+            rb = wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)
+            self.assertTrue(rb["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"id,value\nA,1\n")
+
+    def test_snapshot_retry_succeeds_after_failed_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            (ws / "output").mkdir(parents=True)
+            (ws / "output" / "a.csv").write_bytes(b"x\n1\n")
+            with mock.patch.object(wm.shutil, "copy2", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["ws"])
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual([r["relpath"] for r in meta["snapshotted_outputs"]], ["output/a.csv"])
+            self.assertEqual((snap_dir / "files" / "output" / "a.csv").read_bytes(), b"x\n1\n")
+            receipt = snap_dir / "receipt.json"
+            receipt.write_bytes(b'{"caller": true}')
+            (ws / "output" / "a.csv").write_bytes(b"x\n2\n")
+            with mock.patch.object(wm.shutil, "copy2", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual((snap_dir / "files" / "output" / "a.csv").read_bytes(), b"x\n1\n")
+            wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual((snap_dir / "files" / "output" / "a.csv").read_bytes(), b"x\n2\n")
+            self.assertEqual(receipt.read_bytes(), b'{"caller": true}')
+
+    def test_snapshot_refresh_preserves_nested_caller_files_and_prior_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / "report.csv"
+            report.parent.mkdir(parents=True)
+            retired = report.with_name("retired.csv")
+            report.write_bytes(b"before")
+            retired.write_bytes(b"retired")
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            saved_outputs = snap_dir / "files" / "output"
+            receipt = saved_outputs / "receipts" / "caller.json"
+            receipt.parent.mkdir()
+            receipt.write_bytes(b'{"caller": true}')
+
+            collision = report.parent / "receipts" / "caller.json"
+            collision.parent.mkdir()
+            collision.write_bytes(b"deliverable")
+            with self.assertRaises(FileExistsError):
+                wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual(receipt.read_bytes(), b'{"caller": true}')
+            collision.unlink()
+            collision.parent.rmdir()
+
+            replace = Path.replace
+
+            def refuse_publish(path, dest):
+                if dest == snap_dir / "snapshot_meta.json":
+                    raise PermissionError("synthetic publication failure")
+                return replace(path, dest)
+
+            report.write_bytes(b"after")
+            retired.unlink()
+            with mock.patch.object(Path, "replace", refuse_publish):
+                with self.assertRaises(PermissionError):
+                    wm.snapshot_outputs(ws, snap_dir)
+            self.assertTrue(wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"before")
+            self.assertEqual(retired.read_bytes(), b"retired")
+
+            report.write_bytes(b"after")
+            retired.unlink()
+            new_meta = wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual((saved_outputs / "report.csv").read_bytes(), b"after")
+            self.assertFalse((saved_outputs / "retired.csv").exists())
+            self.assertEqual(receipt.read_bytes(), b'{"caller": true}')
+            report.write_bytes(b"corrupted")
+            self.assertTrue(wm.rollback_outputs(ws, snap_dir, expected_snapshot=new_meta)["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"after")
+
+
+if __name__ == "__main__":
+    unittest.main()
