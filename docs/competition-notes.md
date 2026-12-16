@@ -291,6 +291,9 @@ From the [Guide][guide], the [Agents][agents] page and the
   `node-protocol`, and `taskbridge.py`. The [Template][template] is the Pi
   agent on Claude Opus 5.5, with dev artifacts ready to check.
 
+For tooling outside the submission, see the
+[local ACP practice driver](../tools/acp/README.md).
+
 ## 7. Tasks and scoring
 
 - 85 tasks in total: **29 public dev** and **56 hidden**. Dev split:

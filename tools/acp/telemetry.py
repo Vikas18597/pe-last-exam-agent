@@ -57,7 +57,9 @@ COUNTERS = (
 )
 
 
-def _with_derived_counters(usages: Sequence[dict[str, int | None]]) -> list[dict[str, int | None]]:
+def _with_derived_counters(
+    usages: Sequence[dict[str, int | None]], *, complete_missing_totals: bool = False,
+) -> list[dict[str, int | None]]:
     conventions: set[str] = set()
     for usage in usages:
         inp, cached = usage["input_tokens"], usage["cached_read_tokens"]
@@ -71,7 +73,7 @@ def _with_derived_counters(usages: Sequence[dict[str, int | None]]) -> list[dict
         elif output is not None and total == inp + cached + output:
             conventions.add("exclusive")
 
-    derive_total = all(u["total_tokens"] is None for u in usages)
+    derive_total = complete_missing_totals or all(u["total_tokens"] is None for u in usages)
     convention = next(iter(conventions)) if len(conventions) == 1 else None
     completed = []
     for usage in usages:
@@ -88,7 +90,7 @@ def _with_derived_counters(usages: Sequence[dict[str, int | None]]) -> list[dict
         else:
             prompt = uncached = None
         total = usage["total_tokens"]
-        if derive_total and None not in (prompt, output):
+        if derive_total and total is None and None not in (prompt, output):
             total = prompt + output
         completed.append({
             **usage,

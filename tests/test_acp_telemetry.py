@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -623,7 +625,21 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
     def test_failed_readiness_command_cannot_report_passed(self) -> None:
         failed = subprocess.CompletedProcess([], 1, '{"passed": true}\n', "")
         with mock.patch.object(driver, "_docker_exec_in_task", return_value=failed):
-            self.assertFalse(driver.run_container_readiness("tb", "tc", ".", 0)["passed"])
+            self.assertFalse(driver.run_container_readiness(
+                "tb", "tc", ".", 0, host_backup=dict.fromkeys(driver._BACKUP_NAMES, ""),
+            )["passed"])
+
+    def test_missing_backup_stops_before_starting_acp(self) -> None:
+        with (
+            mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+            mock.patch.object(driver, "get_personal_token", return_value="offline"),
+            mock.patch.object(driver, "_resolve_helper_file", return_value=Path("offline")),
+            mock.patch.object(driver, "inject_container_helpers", return_value={"ok": True}),
+            mock.patch.object(driver, "ACPClient") as client,
+        ):
+            with self.assertRaisesRegex(ValueError, "helper backup is incomplete"):
+                driver.run_acp_episode(task_container="offline", workdir=".", turn1_prompt="synthetic")
+            client.assert_not_called()
 
     def test_closed_stdio_fails_new_and_in_flight_rpc_without_timeout(self) -> None:
         script = textwrap.dedent("""\
@@ -802,16 +818,19 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             offset += manifest_render_delay
             return format_manifest(manifest)
 
-        def _local_snapshot(_tb, _tc, _wd, snapshot_dir=None):
+        def _local_snapshot(_tb, _tc, _wd, *, host_backup, owner):
             nonlocal offset
             snapshot_calls.append(1)
             offset += snapshot_delay
-            return wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap)
+            return wm.snapshot_episode_outputs(ws, snap_dir, initial_snapshot=init_snap, owner=owner)
 
-        def _local_rollback(_tb, _tc, _wd, *, expected_snapshot):
+        def _local_cleanup(_tb, _tc, _wd, *, host_backup, owner):
+            return wm.cleanup_episode_snapshot(snap_dir, owner)
+
+        def _local_rollback(_tb, _tc, _wd, *, host_backup, expected_snapshot):
             return wm.rollback_outputs(ws, snap_dir, expected_snapshot=expected_snapshot)
 
-        def _local_manifest(_tb, _tc, _wd):
+        def _local_manifest(_tb, _tc, _wd, *, host_backup):
             nonlocal manifest_calls
             manifest_calls += 1
             if fail_post_manifest and manifest_calls == 2:
@@ -832,11 +851,14 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
             mock.patch.object(driver, "get_personal_token", return_value="fake-token"),
             mock.patch.object(driver, "_resolve_helper_file", return_value=fake_server),
-            mock.patch.object(driver, "inject_container_helpers", return_value={"ok": True}),
+            mock.patch.object(driver, "inject_container_helpers", return_value={
+                "ok": True, "_host_backup": dict.fromkeys(driver._BACKUP_NAMES, ""),
+            }),
             mock.patch.object(driver, "run_container_readiness", return_value={"passed": True, "telemetry": {"check_wall_ms": 1.0}}),
             mock.patch.object(driver, "run_container_manifest", side_effect=_local_manifest),
             mock.patch.object(driver, "run_container_snapshot", side_effect=_local_snapshot),
             mock.patch.object(driver, "run_container_rollback", side_effect=_local_rollback),
+            mock.patch.object(driver, "cleanup_container_snapshot", side_effect=_local_cleanup),
             mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
             mock.patch.object(orig_acp_client, "send_prompt", autospec=True,
                               side_effect=orig_acp_client.send_prompt) as send_prompt,
@@ -1554,6 +1576,802 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
             report.write_bytes(b"corrupted")
             self.assertTrue(wm.rollback_outputs(ws, snap_dir, expected_snapshot=new_meta)["rollback_complete"])
             self.assertEqual(report.read_bytes(), b"after")
+
+
+class TestAcpReliabilityFixes(unittest.TestCase):
+    """Regression tests for Copilot CLI >=1.0.127 usage_record parsing and /tmp helper/snapshot hardening."""
+
+    def test_mixed_usage_event_totals_match_total_only_checkpoint(self) -> None:
+        model = "gemini-4-hydrogen"
+        common = {"model": model, "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0}
+        legacy = {"type": "assistant.usage", "data": {**common, "inputTokens": 100, "outputTokens": 10}}
+        current = {"type": "session.usage_record", "data": {"usage": {
+            **common, "inputTokens": 200, "outputTokens": 20,
+            "copilotUsage": {"tokenDetails": [
+                {"tokenType": "input", "tokenCount": 200},
+                {"tokenType": "cache_read", "tokenCount": 0},
+                {"tokenType": "output", "tokenCount": 20},
+            ]},
+        }}}
+        for calls in ((legacy, current), (current, legacy)):
+            with self.subTest(first=calls[0]["type"]):
+                summary = driver._summarize_events_slice([
+                    {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                    *calls,
+                    {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+                ], {"result": {"usage": {"totalTokens": 330}}})
+                episode = driver.build_episode_telemetry(summary, None, turn2_executed=False)
+                self.assertEqual(summary["served_models"], [model])
+                self.assertEqual(episode["usage_source"], "events_slice")
+                self.assertEqual(episode["session_total_tokens"], 330)
+                self.assertIsNone(episode["turns"][0]["raw_usage"]["total_tokens"])
+
+    def test_mixed_usage_needs_observed_total_for_an_unproven_call(self) -> None:
+        legacy = _usage(inputTokens=100, outputTokens=10, thoughtTokens=5)
+        events = _framed_events(
+            {"type": "assistant.usage", "data": {**legacy, "totalTokens": 115}},
+            {"type": "assistant.usage", "data": legacy},
+            {"type": "session.usage_record", "data": {"usage": {
+                **_usage(inputTokens=200, outputTokens=20),
+                "copilotUsage": {"tokenDetails": [
+                    {"tokenType": "input", "tokenCount": 200},
+                    {"tokenType": "cache_read", "tokenCount": 0},
+                    {"tokenType": "output", "tokenCount": 20},
+                ]},
+            }}},
+        )
+        components = _usage(inputTokens=400, outputTokens=40, thoughtTokens=10)
+        for mode in ("auto", "per_turn", "cumulative"):
+            with self.subTest(mode=mode):
+                summary = driver._summarize_events_slice(events, {"result": {"usage": components}})
+                episode = build_episode_telemetry(summary, None, turn2_executed=False, accounting_mode=mode)
+                self.assertFalse(episode["reconciliation_verified"])
+                self.assertIsNone(episode["session_total_tokens"])
+                self.assertEqual(episode["session_total_output_tokens"], 40)
+
+        observed = driver._summarize_events_slice(
+            events, {"result": {"usage": {**components, "totalTokens": 450}}},
+        )
+        episode = build_episode_telemetry(observed, None, turn2_executed=False)
+        self.assertTrue(episode["reconciliation_verified"])
+        self.assertEqual(episode["session_total_tokens"], 450)
+        self.assertEqual(episode["usage_source"], "acp_response_usage")
+
+    def test_usage_record_1_0_127_multi_turn_per_turn_reconciliation(self) -> None:
+        model = "gemini-4-hydrogen"
+        t1_events = [
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {
+                "type": "session.usage_record",
+                "data": {
+                    "usage": {
+                        "model": model,
+                        "inputTokens": 1000,
+                        "outputTokens": 120,
+                        "cacheReadTokens": 700,
+                        "cacheWriteTokens": 0,
+                        "reasoningTokens": 40,
+                        "copilotUsage": {
+                            "tokenDetails": [
+                                {"tokenType": "input", "tokenCount": 300},
+                                {"tokenType": "cache_read", "tokenCount": 700},
+                                {"tokenType": "output", "tokenCount": 120},
+                            ]
+                        },
+                    }
+                },
+            },
+            {
+                "type": "session.usage_record",
+                "data": {
+                    "usage": {
+                        "model": model,
+                        "inputTokens": 2000,
+                        "outputTokens": 180,
+                        "cacheReadTokens": 1800,
+                        "cacheWriteTokens": 0,
+                        "reasoningTokens": 60,
+                        "copilotUsage": {
+                            "tokenDetails": [
+                                {"tokenType": "input", "tokenCount": 200},
+                                {"tokenType": "cache_read", "tokenCount": 1800},
+                                {"tokenType": "output", "tokenCount": 180},
+                            ]
+                        },
+                    }
+                },
+            },
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+        ]
+        t2_events = [
+            {"type": "assistant.turn_start", "data": {"turnId": "1"}},
+            {
+                "type": "session.usage_record",
+                "data": {
+                    "usage": {
+                        "model": model,
+                        "inputTokens": 2500,
+                        "outputTokens": 90,
+                        "cacheReadTokens": 2400,
+                        "cacheWriteTokens": 0,
+                        "reasoningTokens": 25,
+                        "copilotUsage": {
+                            "tokenDetails": [
+                                {"tokenType": "input", "tokenCount": 100},
+                                {"tokenType": "cache_read", "tokenCount": 2400},
+                                {"tokenType": "output", "tokenCount": 90},
+                            ]
+                        },
+                    }
+                },
+            },
+            {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+        ]
+        t1_resp = {
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 3000,
+                    "outputTokens": 300,
+                    "cachedReadTokens": 2500,
+                    "cachedWriteTokens": 0,
+                    "thoughtTokens": 100,
+                    "totalTokens": 3300,
+                },
+            }
+        }
+        t2_resp = {
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 5500,
+                    "outputTokens": 390,
+                    "cachedReadTokens": 4900,
+                    "cachedWriteTokens": 0,
+                    "thoughtTokens": 125,
+                    "totalTokens": 5890,
+                },
+            }
+        }
+
+        s1 = driver._summarize_events_slice(t1_events, t1_resp)
+        s2 = driver._summarize_events_slice(t2_events, t2_resp, followup=True)
+        self.assertEqual(s1["served_models"], [model])
+        self.assertEqual(s2["served_models"], [model])
+        self.assertTrue(s1["event_frames_complete"])
+        self.assertTrue(s2["event_frames_complete"])
+        self.assertEqual(s1["usage_event_count"], 2)
+        self.assertEqual(s2["usage_event_count"], 1)
+        self.assertIsNone(s1["per_call_usage"][0]["total_tokens"])
+        self.assertIsNone(s2["per_call_usage"][0]["total_tokens"])
+
+        ep = driver.build_episode_telemetry(s1, s2, turn2_executed=True, accounting_mode="auto")
+        self.assertEqual(ep["usage_accounting_mode"], "per_turn")
+        self.assertEqual(ep["usage_source"], "events_slice")
+        self.assertTrue(ep["reconciliation_verified"])
+        self.assertEqual(ep["turns"][0]["delta_input_tokens"], 3000)
+        self.assertEqual(ep["turns"][0]["delta_cached_read_tokens"], 2500)
+        self.assertEqual(ep["turns"][1]["delta_input_tokens"], 2500)
+        for turn, delta in zip(ep["turns"], (3300, 2590)):
+            self.assertIsNone(turn["raw_usage"]["total_tokens"])
+            self.assertEqual(turn["delta_total_tokens"], delta)
+        self.assertEqual(ep["turns"][1]["delta_cached_read_tokens"], 2400)
+        self.assertEqual(ep["session_total_input_tokens"], 5500)
+        self.assertEqual(ep["session_total_output_tokens"], 390)
+        self.assertEqual(ep["session_total_tokens"], 5890)
+
+    def test_usage_record_1_0_127_edge_cases_fail_closed(self) -> None:
+        model = "gemini-4-hydrogen"
+        # 1. Unframed session.usage_record must NOT mark event_frames_complete,
+        #    while still recording model provenance on Turn 1.
+        unframed = [
+            {
+                "type": "session.usage_record",
+                "data": {
+                    "usage": {
+                        "model": "wrong-model",
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "reasoningTokens": 0,
+                    }
+                },
+            }
+        ]
+        s_unframed = driver._summarize_events_slice(unframed, None)
+        self.assertFalse(s_unframed["event_frames_complete"])
+        self.assertEqual(s_unframed["served_models"], ["wrong-model"])
+
+        # 2. Mismatched tokenDetails does not synthesize total_tokens.
+        mismatched = driver._normalize_session_usage_record({
+            "model": model,
+            "inputTokens": 1000,
+            "outputTokens": 50,
+            "cacheReadTokens": 700,
+            "cacheWriteTokens": 0,
+            "reasoningTokens": 0,
+            "copilotUsage": {
+                "tokenDetails": [
+                    {"tokenType": "input", "tokenCount": 999},
+                    {"tokenType": "cache_read", "tokenCount": 700},
+                ]
+            },
+        })
+        self.assertIsNotNone(mismatched)
+        self.assertIsNone(mismatched.get("token_details_total_tokens"))
+
+        # 3. Missing component counter marks event_frames_complete False.
+        missing_counter = [
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {
+                "type": "session.usage_record",
+                "data": {"usage": {"model": model, "inputTokens": 500, "outputTokens": 20}},
+            },
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+        ]
+        s_missing = driver._summarize_events_slice(missing_counter, None)
+        self.assertFalse(s_missing["event_frames_complete"])
+        self.assertEqual(s_missing["served_models"], [model])
+
+        # 4. Followup frame with no turnId fails closed on event_frames_complete.
+        no_tid = [
+            {"type": "assistant.turn_start", "data": {}},
+            {
+                "type": "session.usage_record",
+                "data": {
+                    "usage": {
+                        "model": model,
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cacheReadTokens": 50,
+                        "cacheWriteTokens": 0,
+                        "reasoningTokens": 0,
+                    }
+                },
+            },
+            {"type": "assistant.turn_end", "data": {}},
+        ]
+        self.assertFalse(driver._summarize_events_slice(no_tid, None, followup=True)["event_frames_complete"])
+
+        # 5. Legacy modelMetrics-only session.usage_record stays backwards-compatible.
+        legacy = [{"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}]
+        self.assertEqual(driver._summarize_events_slice(legacy, None)["served_models"], [model])
+
+    def test_mismatched_usage_record_cannot_prove_a_model(self) -> None:
+        model = "gemini-4-hydrogen"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "active"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "active"}}
+        mismatches = (
+            {"turnId": "other", "usage": {"model": model}},
+            {"usage": {"turnId": "other", "model": model}},
+            {"turnId": "active", "usage": {"turnId": "other", "model": model}},
+        )
+        for data in mismatches:
+            for followup in (False, True):
+                with self.subTest(data=data, followup=followup):
+                    usage = {"type": "session.usage_record", "data": data}
+                    summary = driver._summarize_events_slice([start, usage, end], None, followup=followup)
+                    self.assertEqual(summary["served_models"], [])
+                    self.assertFalse(summary["event_frames_complete"])
+
+    def _link_or_hardlink(self, link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror not in (5, 1314):
+                raise
+            os.link(target, link)
+
+    def _run_local_command(self, cmd, fake_tmp, snap_dir, *, stdin_text=None, timeout_s=30):
+        mapped = list(cmd[1:])
+        for i, arg in enumerate(mapped):
+            if arg == "/var/tmp/.fm_w16_snapshot":
+                mapped[i] = str(snap_dir)
+        if "-c" in mapped:
+            i = mapped.index("-c") + 1
+            mapped[i] = mapped[i].replace("/tmp", fake_tmp.as_posix())
+        return subprocess.run(
+            [sys.executable, *mapped],
+            input=stdin_text,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=timeout_s,
+        )
+
+    def _write_readiness_stub(self, path: Path) -> None:
+        path.write_text(
+            "import argparse, hashlib, json, pathlib\n"
+            f"FROZEN_GATE = {driver.FROZEN_PRE_EXIT_GATE_SHA256!r}\n"
+            "def build_boot_manifest(workdir, *, out_path, started_epoch, budget_sec, pre_exit_gate_path):\n"
+            "    assert pathlib.Path(pre_exit_gate_path).parent == pathlib.Path(out_path).parent\n"
+            "    assert hashlib.sha256(pathlib.Path(pre_exit_gate_path).read_bytes()).hexdigest() == FROZEN_GATE\n"
+            "    pathlib.Path(out_path).write_text(json.dumps({'workdir': workdir, 'budget_sec': budget_sec}) + '\\n', encoding='utf-8')\n"
+            "if __name__ == '__main__':\n"
+            "    parser = argparse.ArgumentParser()\n"
+            "    parser.add_argument('--workdir', required=True)\n"
+            "    parser.add_argument('--boot-manifest', type=pathlib.Path, required=True)\n"
+            "    parser.add_argument('--tool-calls', type=int, required=True)\n"
+            "    parser.add_argument('--json', action='store_true')\n"
+            "    args = parser.parse_args()\n"
+            "    assert args.boot_manifest.parent == pathlib.Path(__file__).parent\n"
+            "    assert json.loads(args.boot_manifest.read_bytes())['workdir'] == args.workdir\n"
+            "    print(json.dumps({'passed': True, 'telemetry': {'check_wall_ms': 1.0}}))\n",
+            encoding="utf-8",
+        )
+
+    def test_checks_restore_helpers_and_isolate_imports_after_tmp_wipe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            fake_tmp = root / "fake_tmp"
+            fake_ws = root / "ws"
+            fake_tmp.mkdir()
+            fake_ws.mkdir()
+            (fake_ws / "input.csv").write_text("k,v\na,1\n", encoding="utf-8")
+            victim = root / "caller.txt"
+            victim.write_bytes(b"caller data")
+            names = (
+                "pre_exit_gate.py", "readiness_check_v15a.py", "workspace_manifest.py",
+                ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+            )
+            for name in (*names, ".fm_tool_calls"):
+                self._link_or_hardlink(fake_tmp / name, victim)
+
+            def _run_remapped(toolbox, container, workdir, cmd, *, stdin_text=None, timeout_s=30):
+                return self._run_local_command(
+                    cmd, fake_tmp, root / "snap", stdin_text=stdin_text, timeout_s=timeout_s
+                )
+
+            readiness_path = root / "readiness_check_v15a.py"
+            self._write_readiness_stub(readiness_path)
+            with mock.patch.object(driver, "_docker_exec_in_task", side_effect=_run_remapped):
+                boot_info = driver.inject_container_helpers(
+                    "ple-practice",
+                    "task-c",
+                    str(fake_ws),
+                    readiness_path=readiness_path,
+                    started_epoch=1700000000.0,
+                    budget_sec=600.0,
+                )
+                self.assertTrue(boot_info["ok"])
+                self.assertNotIn("boot_manifest_b64", boot_info)
+                self.assertNotIn("initial_snapshot_b64", boot_info)
+                host_backup = boot_info.pop("_host_backup")
+                expected_keys = set(names)
+                self.assertEqual(set(host_backup.keys()), expected_keys)
+                self.assertEqual(victim.read_bytes(), b"caller data")
+                self.assertEqual((fake_tmp / ".fm_tool_calls").read_bytes(), b"0\n")
+                originals = {
+                    k: (fake_tmp / Path(k).name).read_bytes() for k in expected_keys
+                }
+
+                # Simulate solver running rm -rf /tmp/* and overwriting one helper.
+                for p in list(fake_tmp.iterdir()):
+                    if p.is_dir():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                (fake_tmp / "workspace_manifest.py").write_bytes(b"corrupted")
+                (fake_tmp / "argparse.py").write_text("raise RuntimeError('untrusted import')\n", encoding="utf-8")
+                self._link_or_hardlink(fake_tmp / ".fm_boot_manifest.json", victim)
+
+                with mock.patch.dict(os.environ, {"PYTHONPATH": str(fake_tmp)}):
+                    readiness = driver.run_container_readiness(
+                        "ple-practice", "task-c", str(fake_ws), 0, host_backup=host_backup,
+                    )
+                self.assertTrue(readiness["passed"])
+                self.assertEqual(victim.read_bytes(), b"caller data")
+                for k, orig_bytes in originals.items():
+                    self.assertEqual((fake_tmp / Path(k).name).read_bytes(), orig_bytes)
+                    self.assertFalse((fake_tmp / Path(k).name).is_symlink())
+
+                previous = {name: (fake_tmp / name).stat() for name in names}
+                manifest = driver.run_container_manifest(
+                    "ple-practice", "task-c", str(fake_ws), host_backup=host_backup,
+                )
+                self.assertTrue(manifest["inventory_complete"])
+                self.assertEqual(manifest["counts"]["inputs"], 1)
+                for name in names:
+                    self.assertTrue(os.path.samestat(previous[name], (fake_tmp / name).stat()))
+
+    def test_episode_restores_helpers_and_cleans_snapshot_in_control_and_verify(self) -> None:
+        for mode, scenario in (
+            ("control", "normal"), ("verify", "normal"), ("verify", "cleanup_timeout"),
+            ("verify", "foreign"), ("verify", "foreign_snapshot"), ("verify", "snapshot_timeout"),
+            ("verify", "snapshot_bad_receipt"),
+        ):
+            cleanup_timeout = scenario == "cleanup_timeout"
+            with self.subTest(mode=mode, scenario=scenario):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    ws = root / "ws"
+                    fake_tmp = root / "tmp"
+                    fake_tmp.mkdir()
+                    snap_dir = root / "var" / "tmp" / ".fm_w16_snapshot"
+                    (ws / "output").mkdir(parents=True)
+                    (ws / "input.csv").write_text("k,v\na,1\n", encoding="utf-8")
+                    delivered = ws / "output" / "deliverable.csv"
+                    helper_dir = root / "helpers"
+                    helper_dir.mkdir()
+                    (helper_dir / "task_container_mcp_v5.py").write_text("# stub\n", encoding="utf-8")
+                    self._write_readiness_stub(helper_dir / "readiness_check_v15a.py")
+                    phases = []
+                    boot_files = {}
+                    cleanup_owner = None
+                    caller = snap_dir.parent / "caller.txt"
+                    caller.parent.mkdir(parents=True)
+                    caller.write_bytes(b"keep")
+                    if scenario.startswith("foreign"):
+                        if scenario == "foreign_snapshot":
+                            delivered.write_bytes(b"prior run")
+                            wm.snapshot_outputs(ws, snap_dir)
+                            delivered.unlink()
+                        inside = snap_dir / "caller" / "keep.txt"
+                        inside.parent.mkdir(parents=True)
+                        inside.write_bytes(b"keep inside")
+
+                    def corrupt():
+                        for path in boot_files:
+                            path.write_bytes(b"corrupted")
+
+                    def on_turn(turn):
+                        if turn == 1:
+                            delivered.write_bytes(b"id,v\nA,1\n")
+                        corrupt()
+
+                    def run_local(_tb, _tc, _wd, cmd, *, stdin_text=None, timeout_s=30):
+                        nonlocal cleanup_owner
+                        phase = cmd[4] if len(cmd) > 4 else "boot"
+                        phases.append(phase)
+                        if phase == "cleanup" and cleanup_timeout:
+                            cleanup_owner = json.loads(stdin_text)["owner"]
+                            raise subprocess.TimeoutExpired(cmd, timeout_s)
+                        proc = self._run_local_command(
+                            cmd, fake_tmp, snap_dir, stdin_text=stdin_text, timeout_s=timeout_s
+                        )
+                        if proc.returncode == 0:
+                            if phase in ("readiness", "manifest", "snapshot", "rollback"):
+                                for path, content in boot_files.items():
+                                    self.assertEqual(path.read_bytes(), content, str(path))
+                            if phase == "boot":
+                                boot_files.update(
+                                    (p, p.read_bytes()) for p in fake_tmp.iterdir()
+                                    if p.is_file() and p.name != ".fm_tool_calls"
+                                )
+                            elif phase == "manifest":
+                                corrupt()
+                            elif phase == "snapshot":
+                                snap_file = snap_dir / "files" / "output" / delivered.name
+                                self.assertEqual(snap_file.read_bytes(), b"id,v\nA,1\n")
+                                self.assertEqual(snap_file.stat().st_mode & 0o222, 0)
+                                if os.name != "nt":
+                                    self.assertEqual(snap_dir.stat().st_mode & 0o222, 0)
+                                if scenario == "snapshot_timeout":
+                                    raise subprocess.TimeoutExpired(cmd, timeout_s)
+                                if scenario == "snapshot_bad_receipt":
+                                    proc.stdout = "{}"
+                        return proc
+
+                    with (
+                        mock.patch.dict(os.environ, {"PLE_ACP_HELPER_DIR": str(helper_dir)}),
+                        mock.patch.object(driver, "_docker_exec_in_task", side_effect=run_local),
+                        mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+                        mock.patch.object(driver, "get_personal_token", return_value="fake-token"),
+                    ):
+                        if scenario.startswith("foreign"):
+                            with self.assertRaisesRegex(RuntimeError, "Container snapshot failed"):
+                                self._run_episode_with_fake_client(
+                                    ws, mode=mode, on_turn=on_turn, drop_on_turn2=False
+                                )
+                            self.assertEqual(inside.read_bytes(), b"keep inside")
+                            self.assertEqual(phases, [
+                                "boot", "readiness", "manifest", "snapshot", "cleanup"
+                            ])
+                            continue
+                        if scenario.startswith("snapshot_"):
+                            with self.assertRaises((subprocess.TimeoutExpired, ValueError)):
+                                self._run_episode_with_fake_client(
+                                    ws, mode=mode, on_turn=on_turn, drop_on_turn2=False
+                                )
+                            self.assertEqual(phases, ["boot", "readiness", "manifest", "snapshot", "cleanup"])
+                            self.assertFalse(snap_dir.exists())
+                            self.assertEqual(caller.read_bytes(), b"keep")
+                            continue
+                        receipt = self._run_episode_with_fake_client(
+                            ws,
+                            mode=mode,
+                            on_turn=on_turn,
+                            drop_on_turn2=mode == "verify",
+                        )
+
+                    self.assertNotIn("_host_backup", receipt["boot_info"])
+                    expected = ["boot", "readiness", "manifest"]
+                    if mode == "control":
+                        self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "not_needed")
+                    else:
+                        expected += ["snapshot", "readiness", "manifest", "rollback", "cleanup"]
+                        self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+                        self.assertEqual(receipt["post_turn2"]["reason"], "all_outputs_missing")
+                        self.assertEqual(receipt["interlude"]["snapshot_cleanup"],
+                                         "failed" if cleanup_timeout else "removed")
+                        self.assertEqual(delivered.read_bytes(), b"id,v\nA,1\n")
+                        delivered.write_bytes(b"id,v\nA,2\n")
+                    self.assertEqual(phases, expected)
+                    self.assertEqual(snap_dir.exists(), cleanup_timeout)
+                    self.assertEqual(caller.read_bytes(), b"keep")
+                    if cleanup_timeout:
+                        wm.cleanup_episode_snapshot(snap_dir, cleanup_owner)
+
+    def _run_episode_with_fake_client(
+        self,
+        ws: Path,
+        *,
+        mode: str,
+        on_turn,
+        drop_on_turn2: bool,
+    ) -> dict:
+        model = "gemini-4-hydrogen"
+
+        class _FakeClient:
+            def __init__(self, cmd, *, cwd, env):
+                self._cop_home = Path(env["COPILOT_HOME"])
+                self.permission_requests: list = []
+                self.stderr_lines: list[str] = []
+                self._turn = 0
+                self._closed = False
+
+            def request(self, method, params, *, timeout_s=30.0):
+                if method == "initialize":
+                    return {"result": {"agentInfo": {"name": "fake", "version": "1.0.127"}}}
+                if method == "session/new":
+                    return {"result": {"sessionId": f"sess-{mode}"}}
+                raise AssertionError(method)
+
+            def send_prompt(self, session_id, prompt_text, *, timeout_s=30.0):
+                ev_dir = self._cop_home / "session-state" / session_id
+                ev_dir.mkdir(parents=True, exist_ok=True)
+                ev_file = ev_dir / "events.jsonl"
+                self._turn += 1
+                on_turn(self._turn)
+                if self._turn == 1:
+                    lines = [
+                        {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                        {
+                            "type": "session.usage_record",
+                            "data": {
+                                "usage": {
+                                    "model": model,
+                                    "inputTokens": 1000,
+                                    "outputTokens": 100,
+                                    "cacheReadTokens": 800,
+                                    "cacheWriteTokens": 0,
+                                    "reasoningTokens": 10,
+                                }
+                            },
+                        },
+                        {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+                    ]
+                    with ev_file.open("a", encoding="utf-8") as fh:
+                        for row in lines:
+                            fh.write(json.dumps(row) + "\n")
+                    return (
+                        {
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "inputTokens": 1000,
+                                    "outputTokens": 100,
+                                    "cachedReadTokens": 800,
+                                    "cachedWriteTokens": 0,
+                                    "thoughtTokens": 10,
+                                },
+                            }
+                        },
+                        "ok",
+                        None,
+                    )
+                if drop_on_turn2:
+                    (ws / "output" / "deliverable.csv").unlink()
+                lines = [
+                    {"type": "assistant.turn_start", "data": {"turnId": "1"}},
+                    {
+                        "type": "session.usage_record",
+                        "data": {
+                            "usage": {
+                                "model": model,
+                                "inputTokens": 1200,
+                                "outputTokens": 50,
+                                "cacheReadTokens": 1100,
+                                "cacheWriteTokens": 0,
+                                "reasoningTokens": 5,
+                            }
+                        },
+                    },
+                    {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+                ]
+                with ev_file.open("a", encoding="utf-8") as fh:
+                    for row in lines:
+                        fh.write(json.dumps(row) + "\n")
+                return (
+                    {
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {
+                                "inputTokens": 2200,
+                                "outputTokens": 150,
+                                "cachedReadTokens": 1900,
+                                "cachedWriteTokens": 0,
+                                "thoughtTokens": 15,
+                            },
+                        }
+                    },
+                    "ok",
+                    None,
+                )
+
+            def close(self):
+                self._closed = True
+                return 0
+
+        with mock.patch.object(driver, "ACPClient", _FakeClient):
+            return driver.run_acp_episode(
+                mode=mode,
+                task_container="task-c",
+                workdir=str(ws),
+                turn1_prompt="solve",
+                model=model,
+                wall_clock_cap_s=600.0,
+            )
+
+    def test_snapshot_protection_failure_does_not_leave_a_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / "ws"
+            snap_dir = root / "snap"
+            (ws / "output").mkdir(parents=True)
+            report = ws / "output" / "report.md"
+            report.write_bytes(b"# Turn 1 Deliverable\n")
+            chmod = Path.chmod
+
+            def refuse_protection(path, mode):
+                if path.name == "snapshot_meta.json" and not mode & 0o222:
+                    raise PermissionError("test chmod failure")
+                return chmod(path, mode)
+
+            with mock.patch.object(Path, "chmod", refuse_protection):
+                with self.assertRaisesRegex(PermissionError, "test chmod failure"):
+                    wm.snapshot_episode_outputs(ws, snap_dir, owner="1" * 32)
+            self.assertFalse(snap_dir.exists())
+            self.assertEqual(set(root.iterdir()), {ws})
+            self.assertEqual(report.read_bytes(), b"# Turn 1 Deliverable\n")
+
+    def test_rollback_uses_content_not_snapshot_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / "report.md"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"# Turn 1 Deliverable\n")
+
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            snap_file = snap_dir / "files" / "output" / "report.md"
+            if os.name != "nt":
+                snap_file.chmod(0o777)
+            report.write_bytes(b"corrupted by turn 2")
+            rb = wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)
+            self.assertTrue(rb["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"# Turn 1 Deliverable\n")
+            if os.name != "nt":
+                self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+            report.write_bytes(b"# Writable After Rollback\n")
+
+    def test_cleanup_distinguishes_replaced_snapshot_from_absence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir, moved = root / "ws", root / "snap", root / "moved"
+            ws.mkdir()
+            owner = "1" * 32
+            wm.snapshot_episode_outputs(ws, snap_dir, owner=owner)
+            snap_dir.rename(moved)
+            snap_dir.mkdir()
+            victim = snap_dir / "caller.txt"
+            victim.write_bytes(b"keep")
+
+            with self.assertRaisesRegex(ValueError, "no longer owned"):
+                wm.cleanup_episode_snapshot(snap_dir, owner)
+            self.assertEqual(victim.read_bytes(), b"keep")
+            victim.unlink()
+            snap_dir.rmdir()
+            self.assertFalse(wm.cleanup_episode_snapshot(snap_dir, owner))
+            self.assertTrue(wm.cleanup_episode_snapshot(moved, owner))
+
+    @unittest.skipUnless(sys.platform == "linux", "Container directory descriptors require Linux")
+    def test_cleanup_deletes_from_owned_directory_if_public_name_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir, moved = root / "ws", root / "snap", root / "moved"
+            report = ws / "output" / "report.md"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"# Original deliverable\n")
+            owner = "1" * 32
+            wm.snapshot_episode_outputs(ws, snap_dir, owner=owner)
+            victim = snap_dir / "files" / "caller.txt"
+            rmtree = shutil.rmtree
+
+            def replace_public_name(path, *args, **kwargs):
+                if not moved.exists():
+                    snap_dir.rename(moved)
+                    victim.parent.mkdir(parents=True)
+                    victim.write_bytes(b"keep")
+                return rmtree(path, *args, **kwargs)
+
+            with mock.patch.object(shutil, "rmtree", side_effect=replace_public_name):
+                with self.assertRaisesRegex(ValueError, "no longer owned"):
+                    wm.cleanup_episode_snapshot(snap_dir, owner)
+            self.assertEqual(victim.read_bytes(), b"keep")
+            self.assertFalse((moved / "files" / "output" / report.name).exists())
+            self.assertTrue(wm.cleanup_episode_snapshot(moved, owner))
+
+    def test_snapshot_publish_does_not_replace_an_existing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir = root / "ws", root / "snap"
+            ws.mkdir()
+            publish = wm._publish_snapshot
+            caller = None
+
+            def create_competing_directory(stage, dest):
+                nonlocal caller
+                dest.mkdir()
+                caller = dest.stat()
+                publish(stage, dest)
+
+            with mock.patch.object(wm, "_publish_snapshot", side_effect=create_competing_directory):
+                with self.assertRaises(FileExistsError):
+                    wm.snapshot_episode_outputs(ws, snap_dir, owner="1" * 32)
+            self.assertTrue(os.path.samestat(caller, snap_dir.stat()))
+            self.assertEqual(list(snap_dir.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {ws, snap_dir})
+
+    def test_custom_snapshot_cli_refresh_portable_rollback_and_required_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir = root / "ws", root / "custom"
+            report = ws / "output" / "report.md"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"# First version\n")
+            command = [sys.executable, wm.__file__]
+            args = ["--action", "snapshot", "--workspace", str(ws), "--snapshot-dir", str(snap_dir)]
+            subprocess.run(command + args, check=True, capture_output=True)
+            caller = snap_dir / "files" / "output" / "caller.txt"
+            caller.write_bytes(b"keep")
+            report.write_bytes(b"# Latest version\n")
+            refreshed = subprocess.run(command + args, check=True, capture_output=True, text=True)
+            self.assertEqual((caller.parent / report.name).read_bytes(), b"# Latest version\n")
+            self.assertEqual(caller.read_bytes(), b"keep")
+            for expected in ([], ["--expect-snapshot-stdin"]):
+                with self.subTest(expected_receipt=bool(expected)):
+                    report.write_bytes(b"# Turn 2 edit\n")
+                    with (
+                        mock.patch.object(wm, "_snapshot_directory", side_effect=FileNotFoundError("/proc/self/fd")),
+                        mock.patch.object(sys, "stdin", io.StringIO(refreshed.stdout)),
+                        redirect_stdout(io.StringIO()) as stdout,
+                    ):
+                        self.assertEqual(wm._cli([
+                            "--action", "rollback", "--workspace", str(ws),
+                            "--snapshot-dir", str(snap_dir), *expected,
+                        ]), 0)
+                    self.assertTrue(json.loads(stdout.getvalue())["rollback_complete"])
+                    self.assertEqual(report.read_bytes(), b"# Latest version\n")
+                    self.assertEqual(caller.read_bytes(), b"keep")
+            for action in ("manifest", "snapshot", "rollback"):
+                with self.subTest(action=action):
+                    missing_workspace = subprocess.run(
+                        command + ["--action", action], capture_output=True, text=True,
+                    )
+                    self.assertEqual(missing_workspace.returncode, 2)
+                    self.assertIn("--workspace", missing_workspace.stderr)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 import csv
 import hashlib
 import io
@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -35,6 +36,7 @@ SCHEMA_VERSION = "w16v-manifest-1.0.0"
 
 DEFAULT_BUDGET_MS = 50.0
 MIN_TIME_LEFT_FOR_TURN2_S = 180.0
+DEFAULT_SNAPSHOT_DIR = "/var/tmp/.fm_w16_snapshot"
 
 PRUNE_DIRS = frozenset({
     ".git",
@@ -414,6 +416,11 @@ def _snapshot_root(workspace: Path, snapshot_dir: str | Path) -> Path:
     return root
 
 
+def _is_default_snapshot_root(root: Path) -> bool:
+    default = Path(DEFAULT_SNAPSHOT_DIR)
+    return root == default.parent.resolve() / default.name
+
+
 def _relative_path(value: Any) -> Path:
     if (not isinstance(value, str) or "\0" in value
             or (os.name == "nt" and ("\\" in value or ":" in value))):
@@ -441,6 +448,145 @@ def _regular_path(root: Path, relative: Path) -> Path:
     return dest
 
 
+def _make_tree_readonly(path: Path) -> None:
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        for child in path.iterdir():
+            _make_tree_readonly(child)
+        if os.name == "nt":
+            return
+    elif not stat.S_ISREG(mode):
+        raise ValueError(f"Unexpected snapshot entry: {path.name}")
+    path.chmod(stat.S_IMODE(mode) & ~0o222)
+
+
+@contextmanager
+def _snapshot_directory(root: Path):
+    if os.name == "nt":
+        if _entry_kind(root) != "directory":
+            raise ValueError("Snapshot root is not a regular directory")
+        yield root, root.stat(), None
+    else:
+        import fcntl
+
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            st = os.fstat(fd)
+            if not os.path.samestat(st, root.lstat()):
+                raise ValueError("Snapshot root is no longer owned by this episode")
+            yield Path("/proc/self/fd") / str(fd), st, fd
+        finally:
+            os.close(fd)
+
+
+def _owner_marker(directory: Path, owner: str, st: os.stat_result) -> Path:
+    return directory / f".owner-{owner}-{st.st_dev}-{st.st_ino}"
+
+
+def _episode_stage(root: Path, owner: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{32}", owner):
+        raise ValueError("Invalid snapshot owner")
+    return root.with_name(f"{root.name}.partial-{owner}")
+
+
+def _publish_snapshot(stage: Path, root: Path) -> None:
+    if os.name == "nt":
+        stage.rename(root)
+    else:
+        import ctypes
+
+        at_fdcwd, rename_noreplace = -100, 1
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        if rename(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(root), rename_noreplace) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno), str(root))
+
+
+def _remove_owned_snapshot(root: Path, owner: str) -> bool:
+    def fail(exc):
+        raise exc
+
+    with ExitStack() as stack:
+        try:
+            directory, st, fd = stack.enter_context(_snapshot_directory(root))
+        except FileNotFoundError:
+            return False
+        marker = _owner_marker(directory, owner, st)
+        try:
+            has_marker = _entry_kind(marker) == "file"
+        except FileNotFoundError:
+            has_marker = False
+        if not has_marker:
+            raise ValueError("Snapshot root is no longer owned by this episode")
+        if fd is None:
+            def unlock_file(remove, path, exc):
+                entry = Path(path)
+                if _entry_kind(entry) != "file":
+                    raise exc[1]
+                entry.chmod(stat.S_IWRITE)
+                remove(path)
+
+            shutil.rmtree(directory, onerror=unlock_file)
+        else:
+            for _, _, _, child_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False, onerror=fail):
+                os.fchmod(child_fd, stat.S_IMODE(os.fstat(child_fd).st_mode) | stat.S_IWUSR)
+            for name in os.listdir(fd):
+                if name == marker.name:
+                    continue
+                if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    shutil.rmtree(name, dir_fd=fd)
+                else:
+                    os.unlink(name, dir_fd=fd)
+            if not os.path.samestat(st, root.lstat()):
+                raise ValueError("Snapshot root is no longer owned by this episode")
+            os.unlink(marker.name, dir_fd=fd)
+            root.rmdir()
+    return True
+
+
+def cleanup_episode_snapshot(snapshot_dir: str | Path, owner: str) -> bool:
+    root = Path(snapshot_dir)
+    removed_stage = _remove_owned_snapshot(_episode_stage(root, owner), owner)
+    return _remove_owned_snapshot(root, owner) or removed_stage
+
+
+def snapshot_episode_outputs(
+    workspace: str | Path,
+    snapshot_dir: str | Path,
+    *,
+    owner: str,
+    initial_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    root = Path(workspace).resolve(strict=True)
+    snap_root = _snapshot_root(root, snapshot_dir)
+    if os.path.lexists(snap_root):
+        raise FileExistsError(f"Snapshot directory already exists: {snap_root}")
+    snap_root.parent.mkdir(parents=True, exist_ok=True)
+    stage = _episode_stage(snap_root, owner)
+    stage.mkdir(mode=0o700)
+    published = False
+    try:
+        with _snapshot_directory(stage) as (directory, st, fd):
+            _owner_marker(directory, owner, st).touch(exist_ok=False)
+            meta = _write_snapshot(root, directory, initial_snapshot, identity=[st.st_dev, st.st_ino])
+            if fd is None:
+                _make_tree_readonly(directory)
+            else:
+                for child in directory.iterdir():
+                    _make_tree_readonly(child)
+                os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~0o222)
+            if not os.path.samestat(st, stage.lstat()):
+                raise ValueError("Snapshot staging directory is no longer owned by this episode")
+            _publish_snapshot(stage, snap_root)
+            published = True
+    finally:
+        if not published:
+            _remove_owned_snapshot(stage, owner)
+    return meta
+
+
 def snapshot_outputs(
     workspace: str | Path,
     snapshot_dir: str | Path,
@@ -450,8 +596,15 @@ def snapshot_outputs(
     """Create a byte-identical pre-Turn-2 snapshot of deliverables outside the workspace."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
-    previous_outputs = _load_snapshot(root, snap_root)[1] if os.path.lexists(snap_root) else None
+    if _is_default_snapshot_root(snap_root):
+        return snapshot_episode_outputs(root, snap_root, owner=uuid.uuid4().hex, initial_snapshot=initial_snapshot)
     snap_root.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(snap_root):
+        previous_meta, previous_outputs = _load_snapshot(root, snap_root)
+        if "snapshot_identity" in previous_meta:
+            raise FileExistsError("Cannot refresh an episode-owned snapshot")
+    else:
+        previous_outputs = None
     staging = Path(tempfile.mkdtemp(dir=snap_root.parent, prefix=f"{snap_root.name}.partial-"))
     undo = ExitStack()
     try:
@@ -498,6 +651,7 @@ def snapshot_outputs(
 
 def _write_snapshot(
     root: Path, snap_root: Path, initial_snapshot: dict[str, Any] | None,
+    *, identity: list[int] | None = None,
 ) -> dict[str, Any]:
     files_dir = snap_root / "files"
     files_dir.mkdir()
@@ -533,6 +687,8 @@ def _write_snapshot(
         "pre_turn2_entries": pre_turn2_entries,
         "snapshotted_outputs": snapshotted,
     }
+    if identity is not None:
+        meta["snapshot_identity"] = identity
     (snap_root / "snapshot_meta.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -543,11 +699,18 @@ def _write_snapshot(
 def _load_snapshot(
     root: Path, snap_root: Path, expected_snapshot: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[Path, tuple[Path, str]]]:
-    meta = json.loads(_regular_path(snap_root, Path("snapshot_meta.json")).read_text(encoding="utf-8"))
+    meta_path = snap_root / "snapshot_meta.json"
+    if _entry_kind(meta_path) != "file":
+        raise ValueError("Snapshot metadata is not a regular file")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if (not isinstance(meta, dict) or meta.get("workspace_real") != str(root)
             or meta.get("schema_version") != SCHEMA_VERSION
             or (expected_snapshot is not None and meta != expected_snapshot)):
         raise ValueError("Snapshot does not match the selected workspace or episode")
+    if "snapshot_identity" in meta:
+        st = snap_root.stat()
+        if meta["snapshot_identity"] != [st.st_dev, st.st_ino]:
+            raise ValueError("Snapshot directory no longer matches the episode")
     files_dir = snap_root / "files"
     if _entry_kind(files_dir) != "directory":
         raise ValueError("Snapshot files must be a regular directory")
@@ -586,7 +749,19 @@ def rollback_outputs(
     """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
+    if _is_default_snapshot_root(snap_root) or (
+        expected_snapshot is not None and "snapshot_identity" in expected_snapshot
+    ):
+        with _snapshot_directory(snap_root) as (directory, _, _):
+            meta, restore = _load_snapshot(root, directory, expected_snapshot)
+            return _restore_outputs(root, meta, restore)
     meta, restore = _load_snapshot(root, snap_root, expected_snapshot)
+    return _restore_outputs(root, meta, restore)
+
+
+def _restore_outputs(
+    root: Path, meta: dict[str, Any], restore: dict[Path, tuple[Path, str]]
+) -> dict[str, Any]:
     pre = meta["pre_turn2_entries"]
     paths = {_relative_path(rel) for rel in pre}
 
@@ -636,7 +811,7 @@ def rollback_outputs(
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
                 pending = Path(handle.name)
-            shutil.copy2(src, pending)
+            shutil.copyfile(src, pending)
             if relative in existing_directories:
                 dst.rmdir()
             os.replace(pending, dst)
@@ -821,7 +996,7 @@ def _cli(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--workspace", required=True)
     ap.add_argument("--initial-snapshot-file", default=None)
-    ap.add_argument("--snapshot-dir", default="/tmp/.fm_w16_snapshot")
+    ap.add_argument("--snapshot-dir", default=DEFAULT_SNAPSHOT_DIR)
     ap.add_argument("--expect-snapshot-stdin", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)

@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -57,10 +58,15 @@ DEFAULT_WALL_CLOCK_CAP_S = 5400.0
 DEFAULT_SUB_DEADLINE_CAP_S = 300.0
 DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
+DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 
 FROZEN_PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
 )
+_BACKUP_NAMES = {
+    "pre_exit_gate.py", "readiness_check_v15a.py", "workspace_manifest.py",
+    ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+}
 
 
 def utc_now() -> str:
@@ -183,6 +189,31 @@ def _docker_exec_in_task(
     )
 
 
+_INSTALL_HELPERS = """\
+import base64, json, os, pathlib, stat, sys, tempfile
+
+def matches(path, content):
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return False
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        with os.fdopen(fd, 'rb') as handle:
+            current = os.fstat(handle.fileno())
+            return (stat.S_ISREG(current.st_mode) and os.path.samestat(before, current)
+                    and handle.read(len(content) + 1) == content
+                    and os.path.samestat(current, path.lstat()))
+    except OSError:
+        return False
+
+def install(stage, path, content):
+    pending = stage / 'pending'
+    pending.write_bytes(content)
+    os.replace(pending, path)
+"""
+
+
 def inject_container_helpers(
     toolbox: str,
     task_container: str,
@@ -205,41 +236,51 @@ def inject_container_helpers(
     rc_bytes = readiness_path.read_bytes()
     wm_bytes = wm_path.read_bytes()
 
-    boot_script = (
-        "import base64, hashlib, json, pathlib, sys\n"
-        "d = json.loads(sys.stdin.read())\n"
-        "for key, dest in [('peg_b64', '/tmp/pre_exit_gate.py'), "
-        "('rc_b64', '/tmp/readiness_check_v15a.py'), "
-        "('wm_b64', '/tmp/workspace_manifest.py')]:\n"
-        "    pathlib.Path(dest).write_bytes(base64.b64decode(d[key]))\n"
-        "pathlib.Path('/tmp/.fm_tool_calls').write_text('0\\n', encoding='utf-8')\n"
-        "sys.path.insert(0, '/tmp')\n"
-        "import readiness_check_v15a as rc_mod\n"
-        "import workspace_manifest as wm_mod\n"
-        "rc_mod.build_boot_manifest(\n"
-        "    d['workdir'],\n"
-        "    out_path='/tmp/.fm_boot_manifest.json',\n"
-        "    started_epoch=float(d['started_epoch']),\n"
-        "    budget_sec=float(d['budget_sec']),\n"
-        "    pre_exit_gate_path='/tmp/pre_exit_gate.py',\n"
-        ")\n"
-        "init_snap = wm_mod.capture_initial_snapshot(d['workdir'])\n"
-        "pathlib.Path('/tmp/.fm_w16_initial_snapshot.json').write_text(\n"
-        "    json.dumps(init_snap, sort_keys=True) + '\\n', encoding='utf-8'\n"
-        ")\n"
-        "print(json.dumps({\n"
-        "    'ok': True,\n"
-        "    'pre_exit_gate_sha256': hashlib.sha256(pathlib.Path('/tmp/pre_exit_gate.py').read_bytes()).hexdigest(),\n"
-        "    'readiness_sha256': hashlib.sha256(pathlib.Path('/tmp/readiness_check_v15a.py').read_bytes()).hexdigest(),\n"
-        "    'workspace_manifest_sha256': hashlib.sha256(pathlib.Path('/tmp/workspace_manifest.py').read_bytes()).hexdigest(),\n"
-        "    'initial_inventory_complete': init_snap['inventory_complete'],\n"
-        "    'initial_files_count': len(init_snap['files']) if init_snap['inventory_complete'] else None,\n"
-        "}))\n"
+    boot_script = _INSTALL_HELPERS + r"""
+import hashlib
+
+d = json.load(sys.stdin)
+target = pathlib.Path('/tmp')
+with tempfile.TemporaryDirectory(dir=target) as tmp:
+    stage = pathlib.Path(tmp)
+    helpers = {name: base64.b64decode(encoded) for name, encoded in d['helpers'].items()}
+    for name, content in helpers.items():
+        (stage / name).write_bytes(content)
+        install(stage, target / name, content)
+    install(stage, target / '.fm_tool_calls', b'0\n')
+    sys.path.insert(0, tmp)
+    import readiness_check_v15a as rc_mod
+    import workspace_manifest as wm_mod
+
+    boot_path = stage / '.fm_boot_manifest.json'
+    rc_mod.build_boot_manifest(
+        d['workdir'], out_path=str(boot_path),
+        started_epoch=float(d['started_epoch']), budget_sec=float(d['budget_sec']),
+        pre_exit_gate_path=str(stage / 'pre_exit_gate.py'),
     )
+    initial = wm_mod.capture_initial_snapshot(d['workdir'])
+    boot = boot_path.read_bytes()
+    initial_bytes = (json.dumps(initial, sort_keys=True) + '\n').encode('utf-8')
+    install(stage, target / boot_path.name, boot)
+    install(stage, target / '.fm_w16_initial_snapshot.json', initial_bytes)
+    print(json.dumps({
+        'ok': True,
+        'pre_exit_gate_sha256': hashlib.sha256(helpers['pre_exit_gate.py']).hexdigest(),
+        'readiness_sha256': hashlib.sha256(helpers['readiness_check_v15a.py']).hexdigest(),
+        'workspace_manifest_sha256': hashlib.sha256(helpers['workspace_manifest.py']).hexdigest(),
+        'initial_inventory_complete': initial['inventory_complete'],
+        'initial_files_count': len(initial['files']) if initial['inventory_complete'] else None,
+        'boot_manifest_b64': base64.b64encode(boot).decode('ascii'),
+        'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
+    }))
+"""
+    helpers = {
+        "pre_exit_gate.py": base64.b64encode(peg_bytes).decode("ascii"),
+        "readiness_check_v15a.py": base64.b64encode(rc_bytes).decode("ascii"),
+        "workspace_manifest.py": base64.b64encode(wm_bytes).decode("ascii"),
+    }
     envelope = json.dumps({
-        "peg_b64": base64.b64encode(peg_bytes).decode("ascii"),
-        "rc_b64": base64.b64encode(rc_bytes).decode("ascii"),
-        "wm_b64": base64.b64encode(wm_bytes).decode("ascii"),
+        "helpers": helpers,
         "workdir": workdir,
         "started_epoch": started_epoch,
         "budget_sec": budget_sec,
@@ -248,13 +289,84 @@ def inject_container_helpers(
         toolbox,
         task_container,
         workdir,
-        ["python3", "-c", boot_script],
+        ["python3", "-I", "-c", boot_script],
         stdin_text=envelope,
         timeout_s=45,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container boot injection failed rc={proc.returncode}: {proc.stderr[:400]}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    boot_info = json.loads(proc.stdout.strip().splitlines()[-1])
+    boot_info["_host_backup"] = {
+        **helpers,
+        ".fm_boot_manifest.json": boot_info.pop("boot_manifest_b64"),
+        ".fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
+    }
+    return boot_info
+
+
+_RUN_CONTAINER_CHECK = _INSTALL_HELPERS + r"""
+import runpy
+
+d = json.load(sys.stdin)
+action, workdir, *args = sys.argv[1:]
+target = pathlib.Path('/tmp')
+with tempfile.TemporaryDirectory(dir=target) as tmp:
+    stage = pathlib.Path(tmp)
+    for name, encoded in d['helpers'].items():
+        expected = base64.b64decode(encoded)
+        (stage / name).write_bytes(expected)
+        if action != 'cleanup' and not matches(target / name, expected):
+            install(stage, target / name, expected)
+    sys.path.insert(0, tmp)
+    if action == 'readiness':
+        script = str(stage / 'readiness_check_v15a.py')
+        sys.argv = [script, '--workdir', workdir, '--boot-manifest',
+                    str(stage / '.fm_boot_manifest.json'), '--tool-calls', args[0], '--json']
+        runpy.run_path(script, run_name='__main__')
+    else:
+        import workspace_manifest as wm
+
+        if action == 'cleanup':
+            print(json.dumps({'removed': wm.cleanup_episode_snapshot(args[0], d['owner'])}))
+        elif action == 'rollback':
+            receipt = wm.rollback_outputs(workdir, args[0], expected_snapshot=d['expected_snapshot'])
+            print(json.dumps(receipt))
+            sys.exit(0 if receipt['rollback_complete'] else 1)
+        else:
+            initial = json.loads((stage / '.fm_w16_initial_snapshot.json').read_text(encoding='utf-8'))
+            if not isinstance(initial, dict):
+                raise ValueError('Initial snapshot must be an object')
+            if action == 'snapshot':
+                receipt = wm.snapshot_episode_outputs(
+                    workdir, args[0], owner=d['owner'], initial_snapshot=initial,
+                )
+            elif action == 'manifest':
+                receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
+            else:
+                raise ValueError(f'Unsupported container check: {action}')
+            print(json.dumps(receipt))
+"""
+
+
+def _run_container_check(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    host_backup: dict[str, str],
+    action: str,
+    *args: str,
+    **payload: Any,
+) -> subprocess.CompletedProcess[str]:
+    if host_backup.keys() != _BACKUP_NAMES:
+        raise ValueError("Container helper backup is incomplete")
+    return _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        ["python3", "-I", "-c", _RUN_CONTAINER_CHECK, action, workdir, *args],
+        stdin_text=json.dumps({"helpers": host_backup, **payload}),
+        timeout_s=30,
+    )
 
 
 def run_container_readiness(
@@ -262,23 +374,11 @@ def run_container_readiness(
     task_container: str,
     workdir: str,
     tool_calls: int,
+    *,
+    host_backup: dict[str, str],
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/readiness_check_v15a.py",
-            "--workdir",
-            workdir,
-            "--boot-manifest",
-            "/tmp/.fm_boot_manifest.json",
-            "--tool-calls",
-            str(int(tool_calls)),
-            "--json",
-        ],
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "readiness", str(int(tool_calls)),
     )
     out = proc.stdout.strip()
     if proc.returncode != 0 or not out:
@@ -295,23 +395,10 @@ def run_container_manifest(
     toolbox: str,
     task_container: str,
     workdir: str,
+    *,
+    host_backup: dict[str, str],
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/workspace_manifest.py",
-            "--action",
-            "manifest",
-            "--workspace",
-            workdir,
-            "--initial-snapshot-file",
-            "/tmp/.fm_w16_initial_snapshot.json",
-        ],
-        timeout_s=30,
-    )
+    proc = _run_container_check(toolbox, task_container, workdir, host_backup, "manifest")
     if proc.returncode != 0:
         raise RuntimeError(f"Container manifest failed rc={proc.returncode}: {proc.stderr[:300]}")
     return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -321,29 +408,22 @@ def run_container_snapshot(
     toolbox: str,
     task_container: str,
     workdir: str,
-    snapshot_dir: str = "/tmp/.fm_w16_snapshot",
+    *,
+    host_backup: dict[str, str],
+    owner: str,
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/workspace_manifest.py",
-            "--action",
-            "snapshot",
-            "--workspace",
-            workdir,
-            "--initial-snapshot-file",
-            "/tmp/.fm_w16_initial_snapshot.json",
-            "--snapshot-dir",
-            snapshot_dir,
-        ],
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "snapshot", DEFAULT_SNAPSHOT_DIR, owner=owner,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container snapshot failed rc={proc.returncode}: {proc.stderr[:300]}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    receipt = json.loads(proc.stdout.strip())
+    identity = receipt.get("snapshot_identity") if isinstance(receipt, dict) else None
+    if not isinstance(identity, list) or len(identity) != 2 or any(
+        type(part) is not int or part < 0 for part in identity
+    ):
+        raise ValueError("Container snapshot did not return its directory identity")
+    return receipt
 
 
 def run_container_rollback(
@@ -352,25 +432,11 @@ def run_container_rollback(
     workdir: str,
     *,
     expected_snapshot: dict[str, Any],
-    snapshot_dir: str = "/tmp/.fm_w16_snapshot",
+    host_backup: dict[str, str],
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/workspace_manifest.py",
-            "--action",
-            "rollback",
-            "--workspace",
-            workdir,
-            "--snapshot-dir",
-            snapshot_dir,
-            "--expect-snapshot-stdin",
-        ],
-        stdin_text=json.dumps(expected_snapshot),
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "rollback", DEFAULT_SNAPSHOT_DIR,
+        expected_snapshot=expected_snapshot,
     )
     if proc.returncode not in (0, 1) or not proc.stdout.strip():
         raise RuntimeError(f"Container rollback failed rc={proc.returncode}: {proc.stderr[:300]}")
@@ -378,6 +444,25 @@ def run_container_rollback(
     if not isinstance(receipt, dict) or receipt.get("rollback_complete") is not (proc.returncode == 0):
         raise ValueError("Container rollback verdict disagrees with its exit status")
     return receipt
+
+
+def cleanup_container_snapshot(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    *,
+    owner: str,
+    host_backup: dict[str, str],
+) -> bool:
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "cleanup", DEFAULT_SNAPSHOT_DIR, owner=owner,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container snapshot cleanup failed rc={proc.returncode}: {proc.stderr[-300:].strip()}")
+    receipt = json.loads(proc.stdout.strip())
+    if not isinstance(receipt, dict) or type(receipt.get("removed")) is not bool:
+        raise ValueError("Invalid container snapshot cleanup receipt")
+    return receipt["removed"]
 
 
 class ACPClient:
@@ -660,12 +745,53 @@ def _event_models(data: dict[str, Any]) -> set[str]:
     }
 
 
+def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | None] | None:
+    """Normalize a Copilot CLI >=1.0.127 session.usage_record data.usage payload."""
+    usage = telemetry.normalize_usage_payload(u_obj)
+    if usage is None:
+        return None
+    if (
+        usage["total_tokens"] is None
+        and usage["input_tokens"] is not None
+        and usage["output_tokens"] is not None
+    ):
+        copilot_usage = u_obj.get("copilotUsage")
+        token_details = (
+            copilot_usage.get("tokenDetails") if isinstance(copilot_usage, dict) else None
+        )
+        if isinstance(token_details, list):
+            by_type: dict[str, int] = {}
+            valid_details = True
+            for item in token_details:
+                if not isinstance(item, dict):
+                    valid_details = False
+                    break
+                ttype = item.get("tokenType")
+                tcount = item.get("tokenCount")
+                if not isinstance(ttype, str) or type(tcount) is not int or tcount < 0 or ttype in by_type:
+                    valid_details = False
+                    break
+                by_type[ttype] = tcount
+            expected_total = usage["input_tokens"] + usage["output_tokens"]
+            if (
+                valid_details
+                and "input" in by_type
+                and "cache_read" in by_type
+                and by_type["cache_read"] == usage["cached_read_tokens"]
+                and by_type["input"] + by_type["cache_read"] == usage["input_tokens"]
+                and sum(by_type.values()) == expected_total
+            ):
+                usage["token_details_total_tokens"] = expected_total
+    return usage
+
+
 def _summarize_events_slice(
     events: list[dict[str, Any]], acp_resp: dict[str, Any] | None, *, followup: bool = False,
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     models: set[str] = set()
     record_models: set[str] = set()
+    unframed_models: set[str] = set()
     active = False
     complete = True
     route_complete = True
@@ -723,6 +849,32 @@ def _summarize_events_slice(
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
+            u_obj = data.get("usage")
+            if isinstance(u_obj, dict):
+                u_models = _event_models(u_obj)
+                models |= u_models
+                event_turn_ids = (data.get("turnId"), u_obj.get("turnId"))
+                if (
+                    not active
+                    or any(value is not None and value != turn_id for value in event_turn_ids)
+                    or (followup and turn_id is None)
+                ):
+                    if not active and not closed and all(value is None for value in event_turn_ids):
+                        unframed_models |= u_models
+                    complete = False
+                    continue
+                frame_has_model = frame_has_model or bool(u_models)
+                usage = _normalize_session_usage_record(u_obj)
+                if usage is None or any(
+                    value is None for key, value in usage.items() if key != "total_tokens"
+                ):
+                    complete = False
+                    continue
+                frame_has_usage = True
+                per_call_usage.append({
+                    "call_index": len(per_call_usage) + 1,
+                    **usage,
+                })
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -732,7 +884,8 @@ def _summarize_events_slice(
 
     models |= record_models
     route_verified = route_complete and not active and (
-        (closed and unattributed_frames == 0) or (not followup and bool(record_models))
+        (closed and unattributed_frames == 0)
+        or (not followup and (bool(record_models) or (not closed and bool(unframed_models))))
     )
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
@@ -772,24 +925,44 @@ def build_episode_telemetry(
 ) -> dict[str, Any]:
     """Reconcile Turn 1 and optional Turn 2 summaries into exact incremental session telemetry.
 
-    Uses per-turn ``assistant.usage`` slices only when ACP checkpoints confirm their coverage.
+    Uses per-turn event slices only when ACP checkpoints confirm their coverage.
     Otherwise reconciles ACP ``session/prompt`` payloads on one basis across the episode.
     """
+    if accounting_mode not in telemetry.VALID_ACCOUNTING_MODES:
+        raise ValueError(f"Unsupported accounting_mode: {accounting_mode!r}")
     summaries = [turn1_summary, turn2_summary or {}]
     executed_flags = [True, turn2_executed]
     executed_summaries = summaries if turn2_executed else summaries[:1]
-    receipt = telemetry.reconcile_session_usage(
-        [s.get("acp_response_usage") for s in summaries],
-        accounting_mode=accounting_mode,
-        executed_flags=executed_flags,
-    )
+    checkpoints = [s.get("acp_response_usage") if ran else None for s, ran in zip(summaries, executed_flags)]
+    calls_by_turn = [s.get("per_call_usage", []) for s in executed_summaries]
+    exact_calls_by_turn = [
+        [
+            {
+                **call,
+                "total_tokens": call["total_tokens"] if call["total_tokens"] is not None
+                else call.get("token_details_total_tokens"),
+            }
+            for call in turn
+        ]
+        for turn in calls_by_turn
+    ]
+    has_exact_total = any(call["total_tokens"] is not None for turn in exact_calls_by_turn for call in turn)
+    needs_total_checkpoint = [
+        has_exact_total and any(call["total_tokens"] is None for call in turn)
+        for turn in exact_calls_by_turn
+    ]
+    derived_checkpoints = iter(telemetry._with_derived_counters([u for u in checkpoints if u is not None]))
+    checkpoint_usage = [next(derived_checkpoints) if u is not None else None for u in checkpoints]
+    for raw, derived, needs_total in zip(checkpoints, checkpoint_usage, needs_total_checkpoint):
+        if needs_total and raw is not None and derived is not None and raw["total_tokens"] is None:
+            derived["total_tokens"] = None
+    receipt = telemetry._reconcile_usage(checkpoints, checkpoint_usage, executed_flags, accounting_mode)
     receipt["usage_source"] = "acp_response_usage" if receipt["reconciliation_verified"] else "incomplete"
     if accounting_mode == "cumulative" or not all(s.get("event_frames_complete") for s in executed_summaries):
         return receipt
 
-    calls_by_turn = [s["per_call_usage"] for s in executed_summaries]
-    calls = [call for turn in calls_by_turn for call in turn]
-    derived_calls = iter(telemetry._with_derived_counters(calls))
+    calls = [call for turn in exact_calls_by_turn for call in turn]
+    derived_calls = iter(telemetry._with_derived_counters(calls, complete_missing_totals=True))
     reported_events: list[dict[str, int | None] | None] = []
     event_usage: list[dict[str, int | None] | None] = []
     for turn in calls_by_turn:
@@ -802,31 +975,31 @@ def build_episode_telemetry(
             totals[field] = sum(values)
         event_usage.append(totals)
         reported_events.append({
-            field: totals[field] if turn[0][field] is not None else None
-            for field in turn[0] if field != "call_index"
+            field: totals[field] if all(call[field] is not None for call in turn) else None
+            for field in turn[0] if field not in ("call_index", "token_details_total_tokens")
         })
 
     compare_as_cumulative = accounting_mode == "auto" and not receipt["non_monotonic_fallback"]
-    checkpoints = [turn["raw_usage"] for turn in receipt["turns"]]
-    derived_checkpoints = iter(telemetry._with_derived_counters([u for u in checkpoints if u is not None]))
     comparable = (
         "total_prompt_input_tokens", "cached_read_tokens", "cached_write_tokens",
         "output_tokens", "thought_tokens", "total_tokens",
     )
     running = dict.fromkeys(comparable, 0)
-    for totals, checkpoint in zip(event_usage, checkpoints):
+    for totals, checkpoint, observed, needs_total in zip(
+        event_usage, checkpoints, checkpoint_usage, needs_total_checkpoint,
+    ):
         assert totals is not None
-        if checkpoint is None:
+        if checkpoint is None or observed is None:
             return receipt
-        observed = next(derived_checkpoints)
-        if checkpoint["total_tokens"] is None and (
-            observed["total_prompt_input_tokens"] is None or observed["output_tokens"] is None
+        checkpoint_total = checkpoint["total_tokens"]
+        if checkpoint_total is None and (
+            needs_total or observed["total_prompt_input_tokens"] is None or observed["output_tokens"] is None
         ):
             return receipt
         for field in comparable:
             expected = totals[field] + (running[field] if compare_as_cumulative else 0)
             running[field] = expected
-            actual = checkpoint[field] if field == "total_tokens" else observed[field]
+            actual = checkpoint_total if field == "total_tokens" else observed[field]
             if actual is not None and actual != expected:
                 return receipt
 
@@ -882,6 +1055,9 @@ def run_acp_episode(
         started_epoch=episode_started_epoch,
         budget_sec=float(wall_clock_cap_s),
     )
+    host_backup = boot_info.pop("_host_backup", None)
+    if not isinstance(host_backup, dict) or host_backup.keys() != _BACKUP_NAMES:
+        raise ValueError("Container helper backup is incomplete")
 
     with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
         blind_cwd = os.path.join(tmp_root, "blind_cwd")
@@ -955,6 +1131,8 @@ def run_acp_episode(
         trigger_reason = "control_mode"
         gate_turns_used = 0
         snapshot_meta: dict[str, Any] | None = None
+        snapshot_owner: str | None = None
+        snapshot_cleanup = "not_needed"
 
         turn2_executed = False
         turn2_session_id = ""
@@ -1034,8 +1212,11 @@ def run_acp_episode(
                     task_container,
                     workdir,
                     tool_calls=int(turn1_summary.get("tool_call_count") or 0),
+                    host_backup=host_backup,
                 )
-                interlude_manifest = run_container_manifest(toolbox, task_container, workdir)
+                interlude_manifest = run_container_manifest(
+                    toolbox, task_container, workdir, host_backup=host_backup,
+                )
                 interlude_elapsed_ms = round((time.monotonic() - inter_t0) * 1000.0, 2)
 
                 if verify_opt_in:
@@ -1046,7 +1227,10 @@ def run_acp_episode(
                     )
 
                 if trigger_bool:
-                    snapshot_meta = run_container_snapshot(toolbox, task_container, workdir)
+                    snapshot_owner = uuid.uuid4().hex
+                    snapshot_meta = run_container_snapshot(
+                        toolbox, task_container, workdir, host_backup=host_backup, owner=snapshot_owner,
+                    )
                     if {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]} != {
                         item["relpath"] for item in interlude_manifest["outputs"]
                     }:
@@ -1102,9 +1286,11 @@ def run_acp_episode(
                             else:
                                 total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
                                 after_readiness = run_container_readiness(
-                                    toolbox, task_container, workdir, tool_calls=total_tc
+                                    toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
                                 )
-                                after_manifest = run_container_manifest(toolbox, task_container, workdir)
+                                after_manifest = run_container_manifest(
+                                    toolbox, task_container, workdir, host_backup=host_backup,
+                                )
                                 post_valid, reason = wm.validate_post_turn2(
                                     interlude_manifest, after_manifest, after_readiness,
                                     turn2_status=turn2_status,
@@ -1117,23 +1303,37 @@ def run_acp_episode(
                     "turn1_model_unverified" if turn1_status == "ok" else f"turn1_status_{turn1_status}"
                 )
         finally:
-            acp_exit_code = client.close()
-            if turn2_executed and not post_valid and acp_exit_code is not None:
-                rollback_attempted = True
-                try:
-                    assert snapshot_meta is not None
-                    rollback = run_container_rollback(
-                        toolbox, task_container, workdir, expected_snapshot=snapshot_meta
-                    )
-                    rollback_applied = rollback.get("rollback_complete") is True
-                    rollback_receipt = {
-                        "restored_files_count": len(rollback["restored_files"]),
-                        "deleted_new_files_count": len(rollback["deleted_new_files"]),
-                        "failure_count": len(rollback["failures"]),
-                    }
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                    rollback_applied = False
-                    rollback_receipt = {"error": "rollback_command_failed"}
+            try:
+                acp_exit_code = client.close()
+                if turn2_executed and not post_valid and acp_exit_code is not None:
+                    rollback_attempted = True
+                    try:
+                        assert snapshot_meta is not None
+                        rollback = run_container_rollback(
+                            toolbox, task_container, workdir, expected_snapshot=snapshot_meta,
+                            host_backup=host_backup,
+                        )
+                        rollback_applied = rollback.get("rollback_complete") is True
+                        rollback_receipt = {
+                            "restored_files_count": len(rollback["restored_files"]),
+                            "deleted_new_files_count": len(rollback["deleted_new_files"]),
+                            "failure_count": len(rollback["failures"]),
+                        }
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                        rollback_applied = False
+                        rollback_receipt = {"error": "rollback_command_failed"}
+            finally:
+                if snapshot_owner is not None:
+                    episode_error = sys.exception()
+                    try:
+                        removed = cleanup_container_snapshot(
+                            toolbox, task_container, workdir, owner=snapshot_owner, host_backup=host_backup,
+                        )
+                        snapshot_cleanup = "removed" if removed else "already_absent"
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        snapshot_cleanup = "failed"
+                        if episode_error is not None:
+                            episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
             turn1_summary = _summarize_events_slice(_read_session_events(cop_home, session_id), turn1_resp)
@@ -1205,6 +1405,7 @@ def run_acp_episode(
                 "trigger_reason": trigger_reason,
                 "gate_turns_used": gate_turns_used,
                 "snapshot_outputs_count": len((snapshot_meta or {}).get("snapshotted_outputs") or []),
+                "snapshot_cleanup": snapshot_cleanup,
             },
             "turn2": {
                 "executed": turn2_executed,
