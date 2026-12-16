@@ -35,6 +35,7 @@ SCHEMA_VERSION = "w16v-manifest-1.0.0"
 
 DEFAULT_BUDGET_MS = 50.0
 MIN_TIME_LEFT_FOR_TURN2_S = 180.0
+DEFAULT_SNAPSHOT_DIR = "/var/tmp/.fm_w16_snapshot"
 
 PRUNE_DIRS = frozenset({
     ".git",
@@ -441,16 +442,97 @@ def _regular_path(root: Path, relative: Path) -> Path:
     return dest
 
 
+def _make_tree_readonly(root: Path) -> None:
+    """Strip write bits (a-w) from regular files and directories (bottom-up, never following symlinks)."""
+    if not os.path.lexists(root) or stat.S_ISLNK(root.lstat().st_mode):
+        return
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        for name in filenames:
+            p = dp / name
+            try:
+                st = p.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if os.name == "nt":
+                    os.chmod(p, stat.S_IREAD)
+                else:
+                    os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o222)
+            except OSError:
+                pass
+        if os.name != "nt":
+            try:
+                st = dp.lstat()
+                if not stat.S_ISLNK(st.st_mode):
+                    os.chmod(dp, stat.S_IMODE(st.st_mode) & ~0o222)
+            except OSError:
+                pass
+
+
+def _make_tree_writable(root: Path) -> None:
+    """Restore owner write bits across a snapshot tree (top-down, never following symlinks)."""
+    if not os.path.lexists(root):
+        return
+    st_root = root.lstat()
+    if stat.S_ISLNK(st_root.st_mode):
+        return
+    if os.name != "nt":
+        try:
+            os.chmod(root, stat.S_IMODE(st_root.st_mode) | 0o700)
+        except OSError:
+            pass
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        if os.name != "nt":
+            for name in dirnames:
+                p = dp / name
+                try:
+                    st = p.lstat()
+                    if not stat.S_ISLNK(st.st_mode):
+                        os.chmod(p, stat.S_IMODE(st.st_mode) | 0o700)
+                except OSError:
+                    pass
+        for name in filenames:
+            p = dp / name
+            try:
+                st = p.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if os.name == "nt":
+                    os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+                else:
+                    os.chmod(p, stat.S_IMODE(st.st_mode) | 0o200)
+            except OSError:
+                pass
+
+
+def cleanup_snapshot(snapshot_dir: str | Path) -> bool:
+    """Remove a snapshot directory cleanly, restoring write bits on read-only entries first."""
+    snap_root = Path(snapshot_dir)
+    if not os.path.lexists(snap_root):
+        return False
+    if stat.S_ISLNK(snap_root.lstat().st_mode):
+        raise ValueError("Snapshot root must not be a symlink")
+    _make_tree_writable(snap_root)
+    shutil.rmtree(snap_root, ignore_errors=False)
+    return True
+
+
 def snapshot_outputs(
     workspace: str | Path,
     snapshot_dir: str | Path,
     *,
     initial_snapshot: dict[str, Any] | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Create a byte-identical pre-Turn-2 snapshot of deliverables outside the workspace."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
-    previous_outputs = _load_snapshot(root, snap_root)[1] if os.path.lexists(snap_root) else None
+    if os.path.lexists(snap_root):
+        previous_outputs = _load_snapshot(root, snap_root)[1]
+        _make_tree_writable(snap_root)
+    else:
+        previous_outputs = None
     snap_root.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=snap_root.parent, prefix=f"{snap_root.name}.partial-"))
     undo = ExitStack()
@@ -492,7 +574,10 @@ def snapshot_outputs(
         undo.pop_all()
     finally:
         undo.close()
+        _make_tree_writable(staging)
         shutil.rmtree(staging, ignore_errors=True)
+    if read_only:
+        _make_tree_readonly(snap_root)
     return meta
 
 
@@ -636,7 +721,10 @@ def rollback_outputs(
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
                 pending = Path(handle.name)
-            shutil.copy2(src, pending)
+            # Copy content only so read-only snapshot bits (a-w) are never inherited.
+            shutil.copyfile(src, pending)
+            if os.name != "nt":
+                os.chmod(pending, stat.S_IMODE(src.stat().st_mode) | 0o200)
             if relative in existing_directories:
                 dst.rmdir()
             os.replace(pending, dst)
@@ -816,22 +904,29 @@ def _cli(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Workspace manifest & snapshot/rollback CLI")
     ap.add_argument(
         "--action",
-        choices=("manifest", "snapshot", "rollback"),
+        choices=("manifest", "snapshot", "rollback", "cleanup-snapshot"),
         required=True,
     )
-    ap.add_argument("--workspace", required=True)
+    ap.add_argument("--workspace", default=None)
     ap.add_argument("--initial-snapshot-file", default=None)
-    ap.add_argument("--snapshot-dir", default="/tmp/.fm_w16_snapshot")
+    ap.add_argument("--snapshot-dir", default=DEFAULT_SNAPSHOT_DIR)
+    ap.add_argument("--read-only", action="store_true")
     ap.add_argument("--expect-snapshot-stdin", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
 
-    if args.action == "rollback":
+    if args.action == "cleanup-snapshot":
+        res: dict[str, Any] = {"removed": cleanup_snapshot(args.snapshot_dir)}
+    elif args.action == "rollback":
+        if not args.workspace:
+            raise ValueError("--workspace is required for rollback")
         expected = json.load(sys.stdin) if args.expect_snapshot_stdin else None
         if args.expect_snapshot_stdin and not isinstance(expected, dict):
             raise ValueError("Expected snapshot metadata must be an object")
         res = rollback_outputs(args.workspace, args.snapshot_dir, expected_snapshot=expected)
     else:
+        if not args.workspace:
+            raise ValueError(f"--workspace is required for {args.action}")
         init_snap = None
         if args.initial_snapshot_file is not None:
             init_snap = json.loads(Path(args.initial_snapshot_file).read_text(encoding="utf-8"))
@@ -840,7 +935,12 @@ def _cli(argv: list[str] | None = None) -> int:
         if args.action == "manifest":
             res = build_workspace_manifest(args.workspace, initial_snapshot=init_snap)
         else:
-            res = snapshot_outputs(args.workspace, args.snapshot_dir, initial_snapshot=init_snap)
+            res = snapshot_outputs(
+                args.workspace,
+                args.snapshot_dir,
+                initial_snapshot=init_snap,
+                read_only=bool(args.read_only),
+            )
 
     out_text = json.dumps(res, sort_keys=True)
     if args.out:

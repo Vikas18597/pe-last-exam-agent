@@ -57,6 +57,7 @@ DEFAULT_WALL_CLOCK_CAP_S = 5400.0
 DEFAULT_SUB_DEADLINE_CAP_S = 300.0
 DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
+DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 
 FROZEN_PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
@@ -234,12 +235,17 @@ def inject_container_helpers(
         "    'workspace_manifest_sha256': hashlib.sha256(pathlib.Path('/tmp/workspace_manifest.py').read_bytes()).hexdigest(),\n"
         "    'initial_inventory_complete': init_snap['inventory_complete'],\n"
         "    'initial_files_count': len(init_snap['files']) if init_snap['inventory_complete'] else None,\n"
+        "    'boot_manifest_b64': base64.b64encode(pathlib.Path('/tmp/.fm_boot_manifest.json').read_bytes()).decode('ascii'),\n"
+        "    'initial_snapshot_b64': base64.b64encode(pathlib.Path('/tmp/.fm_w16_initial_snapshot.json').read_bytes()).decode('ascii'),\n"
         "}))\n"
     )
+    peg_b64 = base64.b64encode(peg_bytes).decode("ascii")
+    rc_b64 = base64.b64encode(rc_bytes).decode("ascii")
+    wm_b64 = base64.b64encode(wm_bytes).decode("ascii")
     envelope = json.dumps({
-        "peg_b64": base64.b64encode(peg_bytes).decode("ascii"),
-        "rc_b64": base64.b64encode(rc_bytes).decode("ascii"),
-        "wm_b64": base64.b64encode(wm_bytes).decode("ascii"),
+        "peg_b64": peg_b64,
+        "rc_b64": rc_b64,
+        "wm_b64": wm_b64,
         "workdir": workdir,
         "started_epoch": started_epoch,
         "budget_sec": budget_sec,
@@ -254,6 +260,67 @@ def inject_container_helpers(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container boot injection failed rc={proc.returncode}: {proc.stderr[:400]}")
+    boot_info = json.loads(proc.stdout.strip().splitlines()[-1])
+    host_backup: dict[str, str] = {
+        "/tmp/pre_exit_gate.py": peg_b64,
+        "/tmp/readiness_check_v15a.py": rc_b64,
+        "/tmp/workspace_manifest.py": wm_b64,
+    }
+    boot_manifest_b64 = boot_info.pop("boot_manifest_b64", None)
+    if isinstance(boot_manifest_b64, str):
+        host_backup["/tmp/.fm_boot_manifest.json"] = boot_manifest_b64
+    initial_snapshot_b64 = boot_info.pop("initial_snapshot_b64", None)
+    if isinstance(initial_snapshot_b64, str):
+        host_backup["/tmp/.fm_w16_initial_snapshot.json"] = initial_snapshot_b64
+    boot_info["_host_backup"] = host_backup
+    return boot_info
+
+
+def ensure_container_helpers(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    host_backup: dict[str, str],
+) -> dict[str, Any]:
+    """Idempotently restore any deleted or altered /tmp helper scripts and boot state."""
+    if not host_backup:
+        return {"restored": [], "present": []}
+    restore_script = (
+        "import base64, json, os, pathlib, shutil, stat, sys\n"
+        "files = json.loads(sys.stdin.read())\n"
+        "restored, present = [], []\n"
+        "for dest, b64 in files.items():\n"
+        "    p = pathlib.Path(dest)\n"
+        "    expected = base64.b64decode(b64)\n"
+        "    try:\n"
+        "        st = p.lstat()\n"
+        "        ok = stat.S_ISREG(st.st_mode) and p.read_bytes() == expected\n"
+        "    except OSError:\n"
+        "        ok = False\n"
+        "    if ok:\n"
+        "        present.append(dest)\n"
+        "    else:\n"
+        "        if os.path.lexists(p):\n"
+        "            st = p.lstat()\n"
+        "            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):\n"
+        "                shutil.rmtree(p)\n"
+        "            else:\n"
+        "                p.unlink()\n"
+        "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        p.write_bytes(expected)\n"
+        "        restored.append(dest)\n"
+        "print(json.dumps({'restored': restored, 'present': present}))\n"
+    )
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        ["python3", "-c", restore_script],
+        stdin_text=json.dumps(host_backup),
+        timeout_s=30,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"Container helper restore failed rc={proc.returncode}: {proc.stderr[:300]}")
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
@@ -321,24 +388,29 @@ def run_container_snapshot(
     toolbox: str,
     task_container: str,
     workdir: str,
-    snapshot_dir: str = "/tmp/.fm_w16_snapshot",
+    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
+    *,
+    read_only: bool = True,
 ) -> dict[str, Any]:
+    cmd = [
+        "python3",
+        "/tmp/workspace_manifest.py",
+        "--action",
+        "snapshot",
+        "--workspace",
+        workdir,
+        "--initial-snapshot-file",
+        "/tmp/.fm_w16_initial_snapshot.json",
+        "--snapshot-dir",
+        snapshot_dir,
+    ]
+    if read_only:
+        cmd.append("--read-only")
     proc = _docker_exec_in_task(
         toolbox,
         task_container,
         workdir,
-        [
-            "python3",
-            "/tmp/workspace_manifest.py",
-            "--action",
-            "snapshot",
-            "--workspace",
-            workdir,
-            "--initial-snapshot-file",
-            "/tmp/.fm_w16_initial_snapshot.json",
-            "--snapshot-dir",
-            snapshot_dir,
-        ],
+        cmd,
         timeout_s=30,
     )
     if proc.returncode != 0:
@@ -352,7 +424,7 @@ def run_container_rollback(
     workdir: str,
     *,
     expected_snapshot: dict[str, Any],
-    snapshot_dir: str = "/tmp/.fm_w16_snapshot",
+    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
 ) -> dict[str, Any]:
     proc = _docker_exec_in_task(
         toolbox,
@@ -378,6 +450,61 @@ def run_container_rollback(
     if not isinstance(receipt, dict) or receipt.get("rollback_complete") is not (proc.returncode == 0):
         raise ValueError("Container rollback verdict disagrees with its exit status")
     return receipt
+
+
+def cleanup_container_snapshot(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
+) -> bool:
+    """Best-effort removal of the container Turn-1 snapshot directory (including read-only files)."""
+    cleanup_script = (
+        "import json, os, pathlib, shutil, stat, sys\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "if not os.path.lexists(p):\n"
+        "    print(json.dumps({'removed': False}))\n"
+        "    raise SystemExit(0)\n"
+        "st_root = p.lstat()\n"
+        "if stat.S_ISLNK(st_root.st_mode):\n"
+        "    print(json.dumps({'removed': False}))\n"
+        "    raise SystemExit(1)\n"
+        "try:\n"
+        "    os.chmod(p, stat.S_IMODE(st_root.st_mode) | 0o700)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "for dp, dirs, files in os.walk(p, topdown=True, followlinks=False):\n"
+        "    root = pathlib.Path(dp)\n"
+        "    for d in dirs:\n"
+        "        try:\n"
+        "            st = (root / d).lstat()\n"
+        "            if not stat.S_ISLNK(st.st_mode):\n"
+        "                os.chmod(root / d, stat.S_IMODE(st.st_mode) | 0o700)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    for f in files:\n"
+        "        try:\n"
+        "            st = (root / f).lstat()\n"
+        "            if not stat.S_ISLNK(st.st_mode):\n"
+        "                os.chmod(root / f, stat.S_IMODE(st.st_mode) | 0o200)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "shutil.rmtree(p)\n"
+        "print(json.dumps({'removed': True}))\n"
+    )
+    proc = _docker_exec_in_task(
+        toolbox,
+        task_container,
+        workdir,
+        ["python3", "-c", cleanup_script, snapshot_dir],
+        timeout_s=30,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    try:
+        return bool(json.loads(proc.stdout.strip().splitlines()[-1]).get("removed"))
+    except (ValueError, AttributeError):
+        return False
 
 
 class ACPClient:
@@ -660,6 +787,47 @@ def _event_models(data: dict[str, Any]) -> set[str]:
     }
 
 
+def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | None] | None:
+    """Normalize a Copilot CLI >=1.0.127 session.usage_record data.usage payload."""
+    usage = telemetry.normalize_usage_payload(u_obj)
+    if usage is None:
+        return None
+    if (
+        usage["total_tokens"] is None
+        and usage["input_tokens"] is not None
+        and usage["output_tokens"] is not None
+    ):
+        copilot_usage = u_obj.get("copilotUsage")
+        token_details = (
+            copilot_usage.get("tokenDetails") if isinstance(copilot_usage, dict) else None
+        )
+        if isinstance(token_details, list):
+            by_type: dict[str, int] = {}
+            valid_details = True
+            for item in token_details:
+                if not isinstance(item, dict):
+                    valid_details = False
+                    break
+                ttype = item.get("tokenType")
+                tcount = item.get("tokenCount")
+                if not isinstance(ttype, str) or type(tcount) is not int or tcount < 0 or ttype in by_type:
+                    valid_details = False
+                    break
+                by_type[ttype] = tcount
+            expected_total = usage["input_tokens"] + usage["output_tokens"]
+            if (
+                valid_details
+                and "input" in by_type
+                and "cache_read" in by_type
+                and by_type["cache_read"] == usage["cached_read_tokens"]
+                and by_type["input"] + by_type["cache_read"] == usage["input_tokens"]
+                and sum(by_type.values()) == expected_total
+            ):
+                # tokenDetails accounts for every token and confirms inputTokens includes cacheReadTokens.
+                usage["total_tokens"] = expected_total
+    return usage
+
+
 def _summarize_events_slice(
     events: list[dict[str, Any]], acp_resp: dict[str, Any] | None, *, followup: bool = False,
 ) -> dict[str, Any]:
@@ -723,6 +891,31 @@ def _summarize_events_slice(
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
+            u_obj = data.get("usage")
+            if isinstance(u_obj, dict):
+                u_models = _event_models(u_obj)
+                event_turn_id = data.get("turnId")
+                if (
+                    not active
+                    or (event_turn_id is not None and event_turn_id != turn_id)
+                    or (followup and turn_id is None)
+                ):
+                    record_models |= u_models
+                    complete = False
+                    continue
+                models |= u_models
+                frame_has_model = frame_has_model or bool(u_models)
+                usage = _normalize_session_usage_record(u_obj)
+                if usage is None or any(
+                    value is None for key, value in usage.items() if key != "total_tokens"
+                ):
+                    complete = False
+                    continue
+                frame_has_usage = True
+                per_call_usage.append({
+                    "call_index": len(per_call_usage) + 1,
+                    **usage,
+                })
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -882,6 +1075,9 @@ def run_acp_episode(
         started_epoch=episode_started_epoch,
         budget_sec=float(wall_clock_cap_s),
     )
+    host_backup = boot_info.pop("_host_backup", None)
+    if not isinstance(host_backup, dict):
+        host_backup = None
 
     with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
         blind_cwd = os.path.join(tmp_root, "blind_cwd")
@@ -954,6 +1150,7 @@ def run_acp_episode(
         trigger_bool = False
         trigger_reason = "control_mode"
         gate_turns_used = 0
+        snapshot_attempted = False
         snapshot_meta: dict[str, Any] | None = None
 
         turn2_executed = False
@@ -1029,6 +1226,8 @@ def run_acp_episode(
             # Read-only host interlude (runs on both control and verify for matched telemetry)
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
+                if host_backup:
+                    ensure_container_helpers(toolbox, task_container, workdir, host_backup)
                 interlude_readiness = run_container_readiness(
                     toolbox,
                     task_container,
@@ -1046,6 +1245,9 @@ def run_acp_episode(
                     )
 
                 if trigger_bool:
+                    if host_backup:
+                        ensure_container_helpers(toolbox, task_container, workdir, host_backup)
+                    snapshot_attempted = True
                     snapshot_meta = run_container_snapshot(toolbox, task_container, workdir)
                     if {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]} != {
                         item["relpath"] for item in interlude_manifest["outputs"]
@@ -1100,6 +1302,8 @@ def run_acp_episode(
                             elif turn2_summary["served_models"] != [model]:
                                 post_valid_reason = "turn2_model_unverified"
                             else:
+                                if host_backup:
+                                    ensure_container_helpers(toolbox, task_container, workdir, host_backup)
                                 total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
                                 after_readiness = run_container_readiness(
                                     toolbox, task_container, workdir, tool_calls=total_tc
@@ -1118,22 +1322,31 @@ def run_acp_episode(
                 )
         finally:
             acp_exit_code = client.close()
-            if turn2_executed and not post_valid and acp_exit_code is not None:
-                rollback_attempted = True
-                try:
-                    assert snapshot_meta is not None
-                    rollback = run_container_rollback(
-                        toolbox, task_container, workdir, expected_snapshot=snapshot_meta
-                    )
-                    rollback_applied = rollback.get("rollback_complete") is True
-                    rollback_receipt = {
-                        "restored_files_count": len(rollback["restored_files"]),
-                        "deleted_new_files_count": len(rollback["deleted_new_files"]),
-                        "failure_count": len(rollback["failures"]),
-                    }
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                    rollback_applied = False
-                    rollback_receipt = {"error": "rollback_command_failed"}
+            try:
+                if turn2_executed and not post_valid and acp_exit_code is not None:
+                    rollback_attempted = True
+                    try:
+                        assert snapshot_meta is not None
+                        if host_backup:
+                            ensure_container_helpers(toolbox, task_container, workdir, host_backup)
+                        rollback = run_container_rollback(
+                            toolbox, task_container, workdir, expected_snapshot=snapshot_meta
+                        )
+                        rollback_applied = rollback.get("rollback_complete") is True
+                        rollback_receipt = {
+                            "restored_files_count": len(rollback["restored_files"]),
+                            "deleted_new_files_count": len(rollback["deleted_new_files"]),
+                            "failure_count": len(rollback["failures"]),
+                        }
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                        rollback_applied = False
+                        rollback_receipt = {"error": "rollback_command_failed"}
+            finally:
+                if (snapshot_meta is not None or snapshot_attempted) and host_backup:
+                    try:
+                        cleanup_container_snapshot(toolbox, task_container, workdir)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
 
         if not turn2_executed:
             turn1_summary = _summarize_events_slice(_read_session_events(cop_home, session_id), turn1_resp)
