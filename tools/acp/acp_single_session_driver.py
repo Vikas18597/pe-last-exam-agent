@@ -40,7 +40,6 @@ except ImportError:  # pragma: no cover - direct script execution
 
 DEFAULT_MODE = "control"
 VALID_MODES = ("control", "verify", "ic_w16_v")
-OPT_IN_VERIFY_MODES = frozenset({"verify", "ic_w16_v"})
 DEFAULT_USAGE_ACCOUNTING_MODE = "auto"
 STOP_REASON_STATUS = {
     "end_turn": "ok",
@@ -233,7 +232,8 @@ def inject_container_helpers(
         "    'pre_exit_gate_sha256': hashlib.sha256(pathlib.Path('/tmp/pre_exit_gate.py').read_bytes()).hexdigest(),\n"
         "    'readiness_sha256': hashlib.sha256(pathlib.Path('/tmp/readiness_check_v15a.py').read_bytes()).hexdigest(),\n"
         "    'workspace_manifest_sha256': hashlib.sha256(pathlib.Path('/tmp/workspace_manifest.py').read_bytes()).hexdigest(),\n"
-        "    'initial_files_count': len(init_snap.get('files') or {}),\n"
+        "    'initial_inventory_complete': init_snap['inventory_complete'],\n"
+        "    'initial_files_count': len(init_snap['files']) if init_snap['inventory_complete'] else None,\n"
         "}))\n"
     )
     envelope = json.dumps({
@@ -731,9 +731,9 @@ def _summarize_events_slice(
                 python_executed = True
 
     models |= record_models
-    if record_models and not followup:
-        unattributed_frames = 0
-    route_verified = route_complete and closed and not active and unattributed_frames == 0
+    route_verified = route_complete and not active and (
+        (closed and unattributed_frames == 0) or (not followup and bool(record_models))
+    )
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
     return {
@@ -772,10 +772,8 @@ def build_episode_telemetry(
 ) -> dict[str, Any]:
     """Reconcile Turn 1 and optional Turn 2 summaries into exact incremental session telemetry.
 
-    When ``accounting_mode == "auto"`` and every executed turn was sourced from sliced
-    ``events.jsonl`` ``assistant.usage`` events (already per-turn), automatically selects
-    ``"per_turn"`` accounting. Otherwise reconciles via ``reconcile_session_usage`` so
-    session-cumulative ACP ``session/prompt`` payloads never double-count.
+    Uses per-turn ``assistant.usage`` slices only when ACP checkpoints confirm their coverage.
+    Otherwise reconciles ACP ``session/prompt`` payloads on one basis across the episode.
     """
     summaries = [turn1_summary, turn2_summary or {}]
     executed_flags = [True, turn2_executed]
@@ -818,11 +816,17 @@ def build_episode_telemetry(
     running = dict.fromkeys(comparable, 0)
     for totals, checkpoint in zip(event_usage, checkpoints):
         assert totals is not None
-        observed = next(derived_checkpoints) if checkpoint is not None else {}
+        if checkpoint is None:
+            return receipt
+        observed = next(derived_checkpoints)
+        if checkpoint["total_tokens"] is None and (
+            observed["total_prompt_input_tokens"] is None or observed["output_tokens"] is None
+        ):
+            return receipt
         for field in comparable:
             expected = totals[field] + (running[field] if compare_as_cumulative else 0)
             running[field] = expected
-            actual = (checkpoint or {}).get(field) if field == "total_tokens" else observed.get(field)
+            actual = checkpoint[field] if field == "total_tokens" else observed[field]
             if actual is not None and actual != expected:
                 return receipt
 
@@ -859,7 +863,7 @@ def run_acp_episode(
             f"Unsupported usage_accounting_mode: {usage_accounting_mode!r} "
             f"(expected one of {telemetry.VALID_ACCOUNTING_MODES})"
         )
-    verify_opt_in = mode in OPT_IN_VERIFY_MODES
+    verify_opt_in = mode != DEFAULT_MODE
 
     copilot_exe = find_copilot_exe()
     mcp_script = _resolve_helper_file("task_container_mcp_v5.py").resolve()
@@ -958,7 +962,7 @@ def run_acp_episode(
         turn2_status = "skipped"
         turn2_cancel_lat: float | None = None
         turn2_elapsed_s = 0.0
-        turn2_sub_deadline_s: float | None = None
+        turn2_sub_deadline_s: int | None = None
         turn2_margin_at_cancel_s: float | None = None
         turn2_summary: dict[str, Any] = {}
 
@@ -1055,11 +1059,8 @@ def run_acp_episode(
                     )
                     if turn1_summary["served_models"] != [model]:
                         trigger_bool, trigger_reason = False, "turn1_model_unverified"
-                    remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
-                    if trigger_bool and remaining < 1:
-                        trigger_bool, trigger_reason = False, "insufficient_verification_budget"
                 if trigger_bool:
-                    t2_prompt = wm.build_verification_prompt(interlude_manifest, remaining)
+                    manifest_block = wm._format_manifest_section(interlude_manifest)
                     t2_start = time.monotonic()
                     time_left = t_end - t2_start
                     trigger_bool, trigger_reason = wm.should_trigger_verification(
@@ -1069,7 +1070,8 @@ def run_acp_episode(
                     if trigger_bool and remaining < 1:
                         trigger_bool, trigger_reason = False, "insufficient_verification_budget"
                 if trigger_bool:
-                    turn2_sub_deadline_s = remaining
+                    turn2_sub_deadline_s = int(remaining)
+                    t2_prompt = wm.build_verification_prompt(manifest_block, turn2_sub_deadline_s)
                     turn2_executed = True
                     gate_turns_used += 1
                     turn2_session_id = session_id
@@ -1193,7 +1195,10 @@ def run_acp_episode(
                 "host_roundtrip_ms": interlude_elapsed_ms,
                 "manifest_elapsed_ms": interlude_manifest.get("elapsed_ms"),
                 "manifest_budget_exceeded": interlude_manifest.get("budget_exceeded"),
-                "manifest_counts": interlude_manifest.get("counts"),
+                "manifest_inventory_complete": interlude_manifest.get("inventory_complete"),
+                "manifest_counts": (
+                    interlude_manifest["counts"] if interlude_manifest.get("inventory_complete") is True else None
+                ),
                 "readiness_passed": interlude_readiness.get("passed"),
                 "readiness_wall_ms": (interlude_readiness.get("telemetry") or {}).get("check_wall_ms"),
                 "trigger_fired": trigger_bool,

@@ -58,20 +58,35 @@ COUNTERS = (
 
 
 def _with_derived_counters(usages: Sequence[dict[str, int | None]]) -> list[dict[str, int | None]]:
-    cache_exclusive = any(
-        None not in (u["input_tokens"], u["cached_read_tokens"])
-        and u["cached_read_tokens"] > u["input_tokens"]
-        for u in usages
-    )
+    conventions: set[str] = set()
+    for usage in usages:
+        inp, cached = usage["input_tokens"], usage["cached_read_tokens"]
+        output, total = usage["output_tokens"], usage["total_tokens"]
+        if inp is None or not cached:
+            continue
+        if cached > inp:
+            conventions.add("exclusive")
+        if output is not None and total == inp + output:
+            conventions.add("inclusive")
+        elif output is not None and total == inp + cached + output:
+            conventions.add("exclusive")
+
     derive_total = all(u["total_tokens"] is None for u in usages)
+    convention = next(iter(conventions)) if len(conventions) == 1 else None
     completed = []
     for usage in usages:
-        prompt = uncached = usage["input_tokens"]
+        inp = usage["input_tokens"]
         cached, output = usage["cached_read_tokens"], usage["output_tokens"]
-        if cache_exclusive:
-            prompt = prompt + cached if None not in (prompt, cached) else None
+        if cached == 0:
+            prompt = uncached = inp
+        elif convention == "exclusive":
+            prompt = inp + cached if inp is not None and cached is not None else None
+            uncached = inp
+        elif convention == "inclusive":
+            prompt = inp
+            uncached = inp - cached if inp is not None and cached is not None else None
         else:
-            uncached = uncached - cached if None not in (uncached, cached) else None
+            prompt = uncached = None
         total = usage["total_tokens"]
         if derive_total and None not in (prompt, output):
             total = prompt + output

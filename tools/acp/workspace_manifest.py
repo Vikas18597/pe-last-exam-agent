@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import csv
 import hashlib
 import io
@@ -106,31 +107,19 @@ def _is_scratch(rel_posix: str) -> bool:
     return ext in SCRATCH_EXTS and not _in_deliverable_dir(rel_posix)
 
 
-def _is_link_or_junction(entry: os.DirEntry[str]) -> bool:
-    try:
-        if entry.is_symlink():
-            return True
-        isjunction = getattr(os.path, "isjunction", None)
-        if callable(isjunction) and isjunction(entry.path):
-            return True
-    except OSError:
-        return True
-    return False
-
-
-def _walk_safe_files(workspace: str | Path) -> tuple[str, list[tuple[str, str, os.stat_result]]]:
+def _walk_safe_files(workspace: str | Path) -> tuple[str, list[tuple[str, str, os.stat_result]], bool]:
     """Walk non-hidden regular files inside workspace, skipping symlinks, junctions, and escapes."""
     root_real = os.path.realpath(str(workspace))
-    if not os.path.isdir(root_real):
-        return root_real, []
-
+    complete = True
     collected: list[tuple[str, str, os.stat_result]] = []
     stack: list[str] = [root_real]
     while stack:
         current = stack.pop()
         try:
-            entries = sorted(os.scandir(current), key=lambda e: e.name)
+            with os.scandir(current) as listing:
+                entries = sorted(listing, key=lambda e: e.name)
         except OSError:
+            complete = False
             continue
         subdirs: list[str] = []
         for entry in entries:
@@ -138,38 +127,37 @@ def _walk_safe_files(workspace: str | Path) -> tuple[str, list[tuple[str, str, o
             if name.startswith("."):
                 continue
             try:
-                if _is_link_or_junction(entry):
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode) or (
+                    getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                ):
                     continue
-                if entry.is_dir(follow_symlinks=False):
-                    if os.path.normcase(name) in PRUNE_DIRS:
-                        continue
-                    sub_norm = os.path.normpath(entry.path)
-                    if _is_within_root(root_real, sub_norm):
-                        subdirs.append(sub_norm)
-                elif entry.is_file(follow_symlinks=False):
-                    st = entry.stat(follow_symlinks=False)
-                    file_norm = os.path.normpath(entry.path)
-                    if not _is_within_root(root_real, file_norm):
-                        continue
-                    collected.append((file_norm, _rel_posix(root_real, file_norm), st))
+                path = os.path.normpath(entry.path)
+                if not _is_within_root(root_real, path):
+                    continue
+                if stat.S_ISDIR(st.st_mode) and os.path.normcase(name) not in PRUNE_DIRS:
+                    subdirs.append(path)
+                elif stat.S_ISREG(st.st_mode):
+                    collected.append((path, _rel_posix(root_real, path), st))
             except OSError:
-                continue
+                complete = False
         for sd in reversed(subdirs):
             stack.append(sd)
 
     collected.sort(key=lambda item: item[1])
-    return root_real, collected
+    return root_real, collected, complete
 
 
 def capture_initial_snapshot(workspace: str | Path) -> dict[str, Any]:
     """Capture pre-Turn-1 file stats {relpath: [size_bytes, mtime_ns]} read-only."""
-    root_real, entries = _walk_safe_files(workspace)
+    root_real, entries, complete = _walk_safe_files(workspace)
     files: dict[str, list[int]] = {}
     for _abs_p, rel_p, st in entries:
         files[rel_p] = [int(st.st_size), int(st.st_mtime_ns)]
     return {
         "schema_version": SCHEMA_VERSION,
         "workspace_real": root_real,
+        "inventory_complete": complete,
         "files": files,
     }
 
@@ -286,18 +274,20 @@ def build_workspace_manifest(
 ) -> dict[str, Any]:
     """Build a read-only manifest with a metadata enrichment cutoff of at most 50 ms.
 
-    Inventory counts against the cutoff but is returned in full. An in-flight
+    Inventory counts against the cutoff but is not truncated by it. An in-flight
     filesystem read cannot be preempted; late metadata is discarded.
     """
     t0 = time.monotonic()
     budget_ms = min(DEFAULT_BUDGET_MS, max(0.0, float(budget_ms)))
     deadline = t0 + budget_ms / 1000.0
 
-    root_real, walked = _walk_safe_files(workspace)
+    root_real, walked, complete = _walk_safe_files(workspace)
     prev_files: dict[str, list[int]] = {}
     has_initial = isinstance(initial_snapshot, dict) and isinstance(initial_snapshot.get("files"), dict)
     if has_initial:
         prev_files = initial_snapshot["files"]
+    if initial_snapshot is not None:
+        complete = complete and has_initial and initial_snapshot.get("inventory_complete") is True
 
     inputs: list[dict[str, Any]] = []
     outputs: list[dict[str, Any]] = []
@@ -345,6 +335,7 @@ def build_workspace_manifest(
         "budget_ms": float(budget_ms),
         "elapsed_ms": round((finished - t0) * 1000.0, 3),
         "budget_exceeded": finished >= deadline,
+        "inventory_complete": complete,
         "inputs": inputs,
         "structured_inputs": structured_inputs,
         "outputs": outputs,
@@ -366,6 +357,7 @@ def should_trigger_verification(
     Returns True iff:
       - gate_turns_used == 0
       - time_left_s >= 180.0
+      - manifest inventory is complete
       - len(manifest["outputs"]) >= 1
       - (len(manifest["structured_inputs"]) >= 1 OR len(manifest["outputs"]) >= 2)
     """
@@ -373,6 +365,8 @@ def should_trigger_verification(
         return False, "gate_turns_exhausted"
     if not float(time_left_s) >= MIN_TIME_LEFT_FOR_TURN2_S:
         return False, "insufficient_time_left"
+    if manifest.get("inventory_complete") is not True:
+        return False, "manifest_inventory_incomplete"
     outputs = manifest.get("outputs") or []
     structured_inputs = manifest.get("structured_inputs") or []
     if len(outputs) < 1:
@@ -456,26 +450,48 @@ def snapshot_outputs(
     """Create a byte-identical pre-Turn-2 snapshot of deliverables outside the workspace."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
-    if os.path.lexists(snap_root):
-        previous = json.loads(_regular_path(snap_root, Path("snapshot_meta.json")).read_text(encoding="utf-8"))
-        if (not isinstance(previous, dict) or previous.get("workspace_real") != str(root)
-                or previous.get("schema_version") != SCHEMA_VERSION):
-            raise ValueError("Snapshot directory belongs to another workspace")
+    previous_outputs = _load_snapshot(root, snap_root)[1] if os.path.lexists(snap_root) else None
     snap_root.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=snap_root.parent, prefix=f"{snap_root.name}.partial-"))
+    undo = ExitStack()
     try:
         meta = _write_snapshot(root, staging, initial_snapshot)
-        if os.path.lexists(snap_root):
-            files = snap_root / "files"
-            if os.path.lexists(files):
-                if _entry_kind(files) != "directory":
-                    raise ValueError("Snapshot files must be a regular directory")
-                shutil.rmtree(files)
-            (staging / "files").rename(files)
-            (staging / "snapshot_meta.json").replace(snap_root / "snapshot_meta.json")
-        else:
+        if previous_outputs is None:
             staging.rename(snap_root)
+        else:
+            files = snap_root / "files"
+            backup = staging / "previous"
+            backup.mkdir()
+            for index, (src, _) in enumerate(previous_outputs.values()):
+                saved = src.rename(backup / str(index))
+                undo.callback(saved.rename, src)
+            for record in meta["snapshotted_outputs"]:
+                relative = _relative_path(record["relpath"])
+                for parent in reversed(relative.parents):
+                    if not parent.parts:
+                        continue
+                    folder = files / parent
+                    try:
+                        folder.mkdir()
+                    except FileExistsError:
+                        if _entry_kind(folder) != "directory":
+                            raise ValueError("Snapshot path traverses a non-directory") from None
+                    else:
+                        undo.callback(folder.rmdir)
+                dest = files / relative
+                try:
+                    dest.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError(f"Snapshot output would replace an unowned entry: {relative}")
+                staged = staging / "files" / relative
+                staged.rename(dest)
+                undo.callback(dest.rename, staged)
+            (staging / "snapshot_meta.json").replace(snap_root / "snapshot_meta.json")
+        undo.pop_all()
     finally:
+        undo.close()
         shutil.rmtree(staging, ignore_errors=True)
     return meta
 
@@ -490,6 +506,8 @@ def _write_snapshot(
     for relpath in pre_turn2_entries:
         _relative_path(relpath)
     manifest = build_workspace_manifest(root, initial_snapshot=initial_snapshot)
+    if not manifest["inventory_complete"]:
+        raise ValueError("Cannot snapshot an incomplete workspace inventory")
 
     snapshotted: list[dict[str, Any]] = []
     for record in manifest["outputs"]:
@@ -522,18 +540,17 @@ def _write_snapshot(
     return meta
 
 
-def rollback_outputs(
-    workspace: str | Path, snapshot_dir: str | Path, *, expected_snapshot: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
-    root = Path(workspace).resolve(strict=True)
-    snap_root = _snapshot_root(root, snapshot_dir)
+def _load_snapshot(
+    root: Path, snap_root: Path, expected_snapshot: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[Path, tuple[Path, str]]]:
     meta = json.loads(_regular_path(snap_root, Path("snapshot_meta.json")).read_text(encoding="utf-8"))
     if (not isinstance(meta, dict) or meta.get("workspace_real") != str(root)
             or meta.get("schema_version") != SCHEMA_VERSION
             or (expected_snapshot is not None and meta != expected_snapshot)):
         raise ValueError("Snapshot does not match the selected workspace or episode")
     files_dir = snap_root / "files"
+    if _entry_kind(files_dir) != "directory":
+        raise ValueError("Snapshot files must be a regular directory")
     pre = meta.get("pre_turn2_entries")
     outputs = meta.get("snapshotted_outputs")
     if not isinstance(pre, dict) or not isinstance(outputs, list):
@@ -560,6 +577,18 @@ def rollback_outputs(
         if src.stat().st_size != item["size_bytes"] or _sha256_file(src) != expected:
             raise ValueError("Snapshot output does not match its saved digest")
         restore[relative] = (src, expected)
+    return meta, restore
+
+
+def rollback_outputs(
+    workspace: str | Path, snapshot_dir: str | Path, *, expected_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
+    root = Path(workspace).resolve(strict=True)
+    snap_root = _snapshot_root(root, snapshot_dir)
+    meta, restore = _load_snapshot(root, snap_root, expected_snapshot)
+    pre = meta["pre_turn2_entries"]
+    paths = {_relative_path(rel) for rel in pre}
 
     now = [(rel, _relative_path(rel), kind) for rel, kind in sorted(_inventory(root).items(), reverse=True)]
     failures: list[str] = []
@@ -653,6 +682,9 @@ def validate_post_turn2(
     """Validate Turn-2 outputs; returns (False, reason) to trigger auto-rollback on regression."""
     if turn2_status != "ok":
         return False, f"turn2_status_{turn2_status}"
+
+    if any(m.get("inventory_complete") is not True for m in (before_manifest, after_manifest)):
+        return False, "manifest_inventory_incomplete"
 
     if readiness_result is not None and readiness_result.get("passed") is not True:
         findings = readiness_result.get("findings") or []
@@ -754,13 +786,11 @@ def _format_manifest_section(manifest: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_verification_prompt(manifest: dict[str, Any], sub_deadline_s: float) -> str:
+def build_verification_prompt(manifest_block: str, sub_deadline_s: int) -> str:
     """Build the opt-in 3-point Turn-2 verification prompt."""
-    budget_s = max(1, int(round(float(sub_deadline_s))))
-    manifest_block = _format_manifest_section(manifest)
     return (
         "## Independent Post-Solve Verification Pass (IC-W16-V)\n"
-        f"You have a bounded verification budget of **{budget_s} seconds**. "
+        f"You have a bounded verification budget of **{sub_deadline_s} seconds**. "
         "Perform a disciplined, tool-backed audit of your saved final deliverables using Python inside the task container.\n\n"
         f"{manifest_block}\n\n"
         "### Mandatory 3-Point Verification Checklist\n"
@@ -786,7 +816,7 @@ def _cli(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Workspace manifest & snapshot/rollback CLI")
     ap.add_argument(
         "--action",
-        choices=("initial-snapshot", "manifest", "snapshot", "rollback"),
+        choices=("manifest", "snapshot", "rollback"),
         required=True,
     )
     ap.add_argument("--workspace", required=True)
@@ -796,32 +826,21 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
 
-    if args.action == "initial-snapshot":
-        res = capture_initial_snapshot(args.workspace)
-    elif args.action == "manifest":
-        init_snap = None
-        if args.initial_snapshot_file and os.path.isfile(args.initial_snapshot_file):
-            init_snap = json.loads(Path(args.initial_snapshot_file).read_text(encoding="utf-8"))
-        res = build_workspace_manifest(
-            args.workspace,
-            initial_snapshot=init_snap,
-        )
-    elif args.action == "snapshot":
-        init_snap = None
-        if args.initial_snapshot_file and os.path.isfile(args.initial_snapshot_file):
-            init_snap = json.loads(Path(args.initial_snapshot_file).read_text(encoding="utf-8"))
-        res = snapshot_outputs(
-            args.workspace,
-            args.snapshot_dir,
-            initial_snapshot=init_snap,
-        )
-    elif args.action == "rollback":
+    if args.action == "rollback":
         expected = json.load(sys.stdin) if args.expect_snapshot_stdin else None
         if args.expect_snapshot_stdin and not isinstance(expected, dict):
             raise ValueError("Expected snapshot metadata must be an object")
         res = rollback_outputs(args.workspace, args.snapshot_dir, expected_snapshot=expected)
     else:
-        raise SystemExit(2)
+        init_snap = None
+        if args.initial_snapshot_file is not None:
+            init_snap = json.loads(Path(args.initial_snapshot_file).read_text(encoding="utf-8"))
+            if not isinstance(init_snap, dict):
+                raise ValueError("Initial snapshot must be an object")
+        if args.action == "manifest":
+            res = build_workspace_manifest(args.workspace, initial_snapshot=init_snap)
+        else:
+            res = snapshot_outputs(args.workspace, args.snapshot_dir, initial_snapshot=init_snap)
 
     out_text = json.dumps(res, sort_keys=True)
     if args.out:

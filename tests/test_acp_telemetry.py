@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -252,6 +253,7 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             "cachedWriteTokens": 50_000,
             "outputTokens": 20_000,
             "thoughtTokens": 5_000,
+            "totalTokens": 1_020_000,
         }
         t2 = {
             "inputTokens": 1_500_000,
@@ -259,6 +261,7 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             "cachedWriteTokens": 60_000,
             "outputTokens": 25_000,
             "thoughtTokens": 7_000,
+            "totalTokens": 1_525_000,
         }
         t3 = {
             "inputTokens": 2_250_000,
@@ -266,6 +269,7 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             "cachedWriteTokens": 65_000,
             "outputTokens": 31_000,
             "thoughtTokens": 9_500,
+            "totalTokens": 2_281_000,
         }
         rec = reconcile_session_usage([t1, t2, t3], accounting_mode="cumulative")
         self._assert_zero_double_count_invariant(rec)
@@ -284,8 +288,10 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(rec["session_total_thought_tokens"], 9_500)
 
     def test_per_turn_mode_non_cumulative_payloads(self) -> None:
-        t1 = _usage(inputTokens=2_000_000, cachedReadTokens=1_500_000, outputTokens=40_000, thoughtTokens=10_000)
-        t2 = _usage(inputTokens=600_000, cachedReadTokens=580_000, outputTokens=6_000, thoughtTokens=1_500)
+        t1 = _usage(inputTokens=2_000_000, cachedReadTokens=1_500_000, outputTokens=40_000,
+                    thoughtTokens=10_000, totalTokens=2_040_000)
+        t2 = _usage(inputTokens=600_000, cachedReadTokens=580_000, outputTokens=6_000,
+                    thoughtTokens=1_500, totalTokens=606_000)
         rec = reconcile_session_usage([t1, t2], accounting_mode="per_turn")
         self._assert_zero_double_count_invariant(rec)
         self.assertEqual(rec["usage_accounting_mode"], "per_turn")
@@ -299,8 +305,9 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertGreater(rec["added_token_cost_pct"], 0.0)
 
     def test_edge_case_zero_turn1_tokens(self) -> None:
-        t1 = _usage()
-        t2 = _usage(inputTokens=100_000, cachedReadTokens=90_000, outputTokens=1_000, thoughtTokens=200)
+        t1 = _usage(totalTokens=0)
+        t2 = _usage(inputTokens=100_000, cachedReadTokens=90_000, outputTokens=1_000,
+                    thoughtTokens=200, totalTokens=101_000)
         rec = reconcile_session_usage([t1, t2], accounting_mode="auto")
         self._assert_zero_double_count_invariant(rec)
         self.assertEqual(rec["turn_1_delta_stage2_usd"], 0.0)
@@ -339,8 +346,10 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(rec["added_token_cost_pct"], 0.0)
 
     def test_edge_case_unexpected_non_monotonic_fallback(self) -> None:
-        t1 = _usage(inputTokens=4_000_000, cachedReadTokens=3_500_000, outputTokens=100_000, thoughtTokens=20_000)
-        t2_drop = _usage(inputTokens=900_000, cachedReadTokens=850_000, outputTokens=8_000, thoughtTokens=1_200)
+        t1 = _usage(inputTokens=4_000_000, cachedReadTokens=3_500_000, outputTokens=100_000,
+                    thoughtTokens=20_000, totalTokens=4_100_000)
+        t2_drop = _usage(inputTokens=900_000, cachedReadTokens=850_000, outputTokens=8_000,
+                         thoughtTokens=1_200, totalTokens=908_000)
         for mode in ("auto", "cumulative"):
             with self.subTest(requested_mode=mode):
                 rec = reconcile_session_usage([t1, t2_drop], accounting_mode=mode)
@@ -373,11 +382,20 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(tel_acp["added_token_cost_pct"], 7.34)
 
         # Case 2: Sliced events.jsonl assistant.usage events (already per-turn)
-        t1_ev = [{"type": "assistant.usage", "data": _usage(model="gemini-4-hydrogen", inputTokens=100_000, cachedReadTokens=80_000, outputTokens=2_000)}]
-        t2_ev = [{"type": "assistant.usage", "data": _usage(model="gemini-4-hydrogen", inputTokens=120_000, cachedReadTokens=115_000, outputTokens=3_000)}]
-        t1_ev_sum = driver._summarize_events_slice(_framed_events(*t1_ev), None)
+        t1_ev = {"type": "assistant.usage", "data": _usage(
+            model="gemini-4-hydrogen", inputTokens=100_000, cachedReadTokens=80_000,
+            outputTokens=2_000, totalTokens=102_000,
+        )}
+        t2_ev = {"type": "assistant.usage", "data": _usage(
+            model="gemini-4-hydrogen", inputTokens=120_000, cachedReadTokens=115_000,
+            outputTokens=3_000, totalTokens=123_000,
+        )}
+        t1_ev_sum = driver._summarize_events_slice(
+            _framed_events(t1_ev), {"result": {"usage": {"totalTokens": 102_000}}}
+        )
         t2_ev_sum = driver._summarize_events_slice(
-            _framed_events(*t2_ev, turn_id="second-frame"), None, followup=True
+            _framed_events(t2_ev, turn_id="second-frame"),
+            {"result": {"usage": {"totalTokens": 225_000}}}, followup=True,
         )
         tel_ev = build_episode_telemetry(t1_ev_sum, t2_ev_sum, turn2_executed=True, accounting_mode="auto")
         self._assert_zero_double_count_invariant(tel_ev)
@@ -436,6 +454,18 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         rec = build_episode_telemetry(first, matching, turn2_executed=True)
         self.assertEqual(rec["usage_source"], "events_slice")
         self.assertEqual(rec["session_total_tokens"], 300)
+        components = summary(200, {"inputTokens": 300, "cachedReadTokens": 0, "outputTokens": 0}, followup=True)
+        rec = build_episode_telemetry(first, components, turn2_executed=True)
+        self.assertEqual(rec["usage_source"], "events_slice")
+        self.assertEqual(rec["session_total_tokens"], 300)
+        for checkpoint in (None, {"cachedReadTokens": 0, "outputTokens": 0}):
+            with self.subTest(unconfirmed_checkpoint=checkpoint):
+                second = summary(120, checkpoint, followup=True)
+                rec = build_episode_telemetry(first, second, turn2_executed=True)
+                self.assertEqual(rec["usage_source"], "incomplete")
+                self.assertFalse(rec["reconciliation_verified"])
+                self.assertIsNone(rec["session_total_tokens"])
+                self.assertIsNone(rec["added_token_cost_pct"])
         events = _framed_events({"type": "assistant.usage", "data": _usage(inputTokens=100, outputTokens=10)})
         observed_total = {"result": {"usage": _usage(inputTokens=100, outputTokens=10, totalTokens=130)}}
         saturated = driver._summarize_events_slice(events, observed_total)
@@ -477,12 +507,44 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             {"type": "assistant.usage", "data": _usage(inputTokens=100, cachedReadTokens=20, outputTokens=10, totalTokens=135)},
             {"type": "assistant.usage", "data": _usage(inputTokens=10, cachedReadTokens=90, totalTokens=100)},
         )
-        turn = driver._summarize_events_slice(events, None)
+        turn = driver._summarize_events_slice(events, {"result": {"usage": {"totalTokens": 235}}})
         rec = build_episode_telemetry(turn, None, turn2_executed=False)
         self.assertEqual(rec["turn_1_delta_total_tokens"], 235)
         self.assertEqual(rec["session_total_total_prompt_input_tokens"], 220)
         self.assertEqual(rec["session_total_uncached_input_tokens"], 110)
         self.assertAlmostEqual(rec["session_total_stage2_usd"], 0.00024825)
+
+    def test_cache_convention_requires_distinguishing_evidence(self) -> None:
+        first = _usage(inputTokens=100, cachedReadTokens=20, outputTokens=10, totalTokens=130)
+        second = _usage(inputTokens=200, cachedReadTokens=40, outputTokens=20, totalTokens=260)
+        rec = reconcile_session_usage([first, second])
+        self._assert_zero_double_count_invariant(rec)
+        self.assertEqual(rec["turn_2_delta_uncached_input_tokens"], 100)
+        self.assertEqual(rec["turn_2_delta_total_prompt_input_tokens"], 120)
+        self.assertEqual(rec["turn_2_delta_cache_read_ratio"], 0.1667)
+        self.assertAlmostEqual(rec["turn_2_delta_stage2_usd"], 0.0002265)
+
+        per_turn = _usage(inputTokens=120, cachedReadTokens=20, outputTokens=10, totalTokens=130)
+        event = {"type": "assistant.usage", "data": per_turn}
+        turn1 = driver._summarize_events_slice(_framed_events(event), {"result": {"usage": first}})
+        turn2 = driver._summarize_events_slice(
+            _framed_events(event, turn_id="second"), {"result": {"usage": second}}, followup=True,
+        )
+        rec = build_episode_telemetry(turn1, turn2, turn2_executed=True)
+        self.assertEqual(rec["usage_source"], "events_slice")
+        self.assertEqual(rec["turn_2_delta_uncached_input_tokens"], 100)
+        self.assertAlmostEqual(rec["turn_2_delta_stage2_usd"], 0.0002265)
+
+        ambiguous = _usage(inputTokens=100, cachedReadTokens=20, outputTokens=10)
+        for payloads in ([ambiguous], [first, {**second, "totalTokens": 220}]):
+            with self.subTest(payloads=payloads):
+                rec = reconcile_session_usage(payloads)
+                self.assertFalse(rec["reconciliation_verified"])
+                self.assertEqual(rec["session_total_input_tokens"], payloads[-1]["inputTokens"])
+                self.assertIsNone(rec["session_total_uncached_input_tokens"])
+                self.assertIsNone(rec["session_total_total_prompt_input_tokens"])
+                self.assertIsNone(rec["session_total_cache_read_ratio"])
+                self.assertIsNone(rec["session_total_stage2_usd"])
 
     def test_derived_counters_cannot_turn_cumulative_usage_into_per_turn_usage(self) -> None:
         rec = reconcile_session_usage([
@@ -527,6 +589,9 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             (True, [start, stray_usage, named_end], ["gemini-4-hydrogen", "other-model"]),
             (True, [start, named_end, start, end], []),
             (False, [start, named_end, start, end], []),
+            (False, [record], [model]),
+            (False, [conflict], [model, "other-model"]),
+            (True, [record], []),
             (False, [start, end, record], [model]),
             (False, [*attributed, conflict], [model, "other-model"]),
             (True, [start, end, record], []),
@@ -595,11 +660,11 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                     finally:
                         client.close()
 
-    def _assert_turn2_wire_prompt(self, blocks: list[dict], budget: float) -> None:
+    def _assert_turn2_wire_prompt(self, blocks: list[dict], budget: int) -> None:
         self.assertEqual(len(blocks), 1)
         self.assertEqual(blocks[0]["type"], "text")
         intro, manifest, checklist, edit_policy = blocks[0]["text"].split("\n### ")
-        self.assertIn(f"**{round(budget)} seconds**", intro)
+        self.assertIn(f"**{budget} seconds**", intro)
         self.assertEqual(manifest.splitlines()[0], "Workspace Manifest (Read-Only Snapshot)")
         self.assertIn("Participant-supplied inputs (1):", manifest)
         self.assertIn("- `inputs/params.csv` (12 bytes;", manifest)
@@ -676,11 +741,10 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                         fh.write(json.dumps({{"turn": prompt_count, "params": msg.get("params")}}) + "\\n")
                     EVENTS.parent.mkdir(parents=True, exist_ok=True)
                     with EVENTS.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps({{"type": "assistant.turn_start", "data": {{}}}}) + "\\n")
                         if prompt_count == 1:
-                            fh.write(json.dumps({{"type": "assistant.turn_end", "data": {{}}}}) + "\\n")
                             fh.write(json.dumps({{"type": "session.usage_record", "data": {{"modelMetrics": {{MODELS[0]: {{}}}}}}}}) + "\\n")
                         else:
+                            fh.write(json.dumps({{"type": "assistant.turn_start", "data": {{}}}}) + "\\n")
                             fh.write(json.dumps({{"type": "assistant.turn_end", "data": {{"model": MODELS[1]}}}}) + "\\n")
                     if TARGET and prompt_count == 2:
                         pathlib.Path(TARGET).write_bytes(EDIT)
@@ -719,6 +783,7 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
         fake_server: Path,
         mode: str | None = None,
         snapshot_delay: float = 0,
+        manifest_render_delay: float = 0,
         fail_post_manifest: bool = False,
         out_receipt: Path | None = None,
     ) -> dict:
@@ -730,7 +795,12 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
         snapshot_calls: list[int] = []
         manifest_calls = 0
         offset = 0.0
-        monotonic = driver.time.monotonic
+        format_manifest = wm._format_manifest_section
+
+        def _render_manifest(manifest):
+            nonlocal offset
+            offset += manifest_render_delay
+            return format_manifest(manifest)
 
         def _local_snapshot(_tb, _tc, _wd, snapshot_dir=None):
             nonlocal offset
@@ -768,11 +838,15 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             mock.patch.object(driver, "run_container_snapshot", side_effect=_local_snapshot),
             mock.patch.object(driver, "run_container_rollback", side_effect=_local_rollback),
             mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
+            mock.patch.object(orig_acp_client, "send_prompt", autospec=True,
+                              side_effect=orig_acp_client.send_prompt) as send_prompt,
+            mock.patch.object(wm, "_format_manifest_section", side_effect=_render_manifest),
             mock.patch.object(driver, "time", wraps=driver.time) as clock,
         ):
-            clock.monotonic.side_effect = lambda: monotonic() + offset
+            clock.monotonic.side_effect = lambda: 100.0 + offset
             receipt = driver.run_acp_episode(**kwargs)
         receipt["_test_snapshot_calls"] = len(snapshot_calls)
+        receipt["_test_prompt_timeouts"] = [call.kwargs["timeout_s"] for call in send_prompt.call_args_list]
         return receipt
 
     def test_default_control_mode_never_runs_turn2_and_keeps_workspace_byte_identical(self) -> None:
@@ -822,6 +896,8 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             self.assertFalse(receipt["turn2"]["executed"])
             self.assertEqual(receipt["turn2"]["status"], "skipped")
             self.assertEqual(receipt["interlude"]["trigger_reason"], "control_mode")
+            self.assertTrue(receipt["interlude"]["manifest_inventory_complete"])
+            self.assertEqual(receipt["interlude"]["manifest_counts"]["outputs"], 1)
             self.assertEqual(receipt["_test_snapshot_calls"], 0)
             self.assertFalse(receipt["post_turn2"]["rollback_applied"])
             self.assertEqual(receipt["telemetry"]["added_token_cost_pct"], 0.0)
@@ -860,6 +936,8 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                 init_snap=init_snap,
                 fake_server=fake_server,
                 mode="verify",
+                snapshot_delay=340,
+                manifest_render_delay=2.25,
             )
             self.assertTrue(rec_ok["turn2_opt_in"])
             self.assertTrue(rec_ok["turn2"]["executed"])
@@ -874,7 +952,9 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             self.assertTrue(rec_ok["telemetry"]["reconciliation_verified"])
             self.assertFalse(rec_ok["post_turn2"]["rollback_applied"])
             logged = [json.loads(row) for row in prompt_log.read_text(encoding="utf-8").splitlines()]
-            self._assert_turn2_wire_prompt(logged[2]["params"]["prompt"], rec_ok["turn2"]["sub_deadline_s"])
+            self._assert_turn2_wire_prompt(logged[2]["params"]["prompt"], 197)
+            self.assertEqual(rec_ok["turn2"]["sub_deadline_s"], 197)
+            self.assertEqual(rec_ok["_test_prompt_timeouts"], [600, 197])
 
             hydrogen = ("gemini-4-hydrogen", "gemini-4-hydrogen")
             additive = orig_bytes + b"ITEM-C,30.0\n"
@@ -884,6 +964,8 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                 ("verify", "triggered", {}, ("gemini-4-hydrogen", "wrong-model"), 2, {}),
                 ("verify", "turn1_model_unverified", {}, ("wrong-model", "gemini-4-hydrogen"), 1, {}),
                 ("verify", "insufficient_time_left", {"snapshot_delay": 425}, hydrogen, 1, {}),
+                ("verify", "insufficient_time_left",
+                 {"snapshot_delay": 419, "manifest_render_delay": 2}, hydrogen, 1, {}),
                 ("verify", "triggered", {}, hydrogen, 2, {"turn2_stop": "max_tokens", "turn2_edit": additive}),
             ):
                 with self.subTest(mode=mode, reason=reason, models=models, kwargs=kwargs, server=server):
@@ -905,9 +987,7 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                         logged[1]["params"]["prompt"], [{"type": "text", "text": "Solve synthetic task"}]
                     )
                     if count == 2:
-                        self._assert_turn2_wire_prompt(
-                            logged[2]["params"]["prompt"], receipt["turn2"]["sub_deadline_s"]
-                        )
+                        self._assert_turn2_wire_prompt(logged[2]["params"]["prompt"], 300)
                     self.assertEqual(receipt["interlude"]["trigger_reason"], reason)
                     self.assertEqual(receipt["served_model_verified_chk2"], "wrong-model" not in models)
                     self.assertEqual(receipt["post_turn2"]["rollback_applied"], count == 2)
@@ -1030,21 +1110,78 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
                 manifest = wm.build_workspace_manifest(td)
             self.assertTrue(manifest["budget_exceeded"])
             self.assertEqual(manifest["elapsed_ms"], 52.0)
+            self.assertTrue(manifest["inventory_complete"])
+
+    def test_incomplete_inventory_cannot_admit_or_validate_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / "ws"
+            denied = ws / "denied"
+            denied.mkdir(parents=True)
+            (ws / "output").mkdir()
+            (ws / "output" / "report.csv").write_bytes(b"x\n1\n")
+            (ws / "output" / "report.txt").write_bytes(b"report")
+            (denied / "input.csv").write_bytes(b"y\n2\n")
+            self.assertFalse(wm.build_workspace_manifest(root / "absent")["inventory_complete"])
+            self.assertFalse(wm.capture_initial_snapshot(denied / "input.csv")["inventory_complete"])
+
+            scandir = os.scandir
+
+            def refuse_directory(path):
+                if Path(path) == denied:
+                    raise PermissionError("synthetic access failure")
+                return scandir(path)
+
+            def refuse_stat(path):
+                if Path(path) == denied:
+                    entry = mock.Mock()
+                    entry.name = "input.csv"
+                    entry.stat.side_effect = FileNotFoundError("synthetic disappeared entry")
+                    return nullcontext([entry])
+                return scandir(path)
+
+            baseline = wm.capture_initial_snapshot(ws)
+            complete = wm.build_workspace_manifest(ws, initial_snapshot=baseline)
+            with mock.patch.object(wm.os, "scandir", side_effect=refuse_directory):
+                partial_boot = wm.capture_initial_snapshot(ws)
+                partial = wm.build_workspace_manifest(ws, initial_snapshot=baseline)
+            with mock.patch.object(wm.os, "scandir", side_effect=refuse_stat):
+                disappeared = wm.build_workspace_manifest(ws, initial_snapshot=baseline)
+            recovered = wm.build_workspace_manifest(ws, initial_snapshot=partial_boot)
+            self.assertFalse(partial_boot["inventory_complete"])
+            self.assertEqual(partial["counts"]["outputs"], 2)
+            self.assertEqual(wm.should_trigger_verification(complete, 200, 0), (True, "triggered"))
+            for manifest in (partial, disappeared, recovered):
+                self.assertFalse(manifest["inventory_complete"])
+                self.assertEqual(
+                    wm.should_trigger_verification(manifest, 200, 0), (False, "manifest_inventory_incomplete"),
+                )
+                self.assertEqual(
+                    wm.validate_post_turn2(complete, manifest, {"passed": True}),
+                    (False, "manifest_inventory_incomplete"),
+                )
+            with self.assertRaisesRegex(ValueError, "incomplete workspace inventory"):
+                wm.snapshot_outputs(ws, root / "snap", initial_snapshot=partial_boot)
 
     def test_trigger_boundaries_179s_skip_vs_180s_fire_and_max_one_turn(self) -> None:
         one_out_one_in = {
+            "inventory_complete": True,
             "outputs": [{"relpath": "output/a.csv"}],
             "structured_inputs": [{"relpath": "inputs/b.xlsx"}],
         }
         two_outs_zero_in = {
+            "inventory_complete": True,
             "outputs": [{"relpath": "output/a.csv"}, {"relpath": "output/b.md"}],
             "structured_inputs": [],
         }
         one_out_zero_in = {
+            "inventory_complete": True,
             "outputs": [{"relpath": "output/a.csv"}],
             "structured_inputs": [],
         }
-        zero_outs = {"outputs": [], "structured_inputs": [{"relpath": "inputs/b.pdf"}]}
+        zero_outs = {
+            "inventory_complete": True, "outputs": [], "structured_inputs": [{"relpath": "inputs/b.pdf"}],
+        }
 
         self.assertEqual(
             wm.should_trigger_verification(one_out_one_in, 179.0, 0),
@@ -1136,7 +1273,7 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
             ],
             "budget_exceeded": False,
         }
-        prompt = wm.build_verification_prompt(manifest, 240.0)
+        prompt = wm.build_verification_prompt(wm._format_manifest_section(manifest), 240)
         self.assertIn("240 seconds", prompt)
         self.assertIn("Prompt & Exclusion Audit", prompt)
         self.assertIn("Source Coverage Audit", prompt)
@@ -1150,8 +1287,8 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
             with self.subTest(before=before, after=after):
                 path = "output/report.txt"
                 result, reason = wm.validate_post_turn2(
-                    {"outputs": [{"relpath": path, "size_bytes": before}]},
-                    {"outputs": [{"relpath": path, "size_bytes": after}]},
+                    {"inventory_complete": True, "outputs": [{"relpath": path, "size_bytes": before}]},
+                    {"inventory_complete": True, "outputs": [{"relpath": path, "size_bytes": after}]},
                     {"passed": True},
                 )
                 self.assertIs(result, valid)
@@ -1367,6 +1504,56 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
             wm.snapshot_outputs(ws, snap_dir)
             self.assertEqual((snap_dir / "files" / "output" / "a.csv").read_bytes(), b"x\n2\n")
             self.assertEqual(receipt.read_bytes(), b'{"caller": true}')
+
+    def test_snapshot_refresh_preserves_nested_caller_files_and_prior_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / "report.csv"
+            report.parent.mkdir(parents=True)
+            retired = report.with_name("retired.csv")
+            report.write_bytes(b"before")
+            retired.write_bytes(b"retired")
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            saved_outputs = snap_dir / "files" / "output"
+            receipt = saved_outputs / "receipts" / "caller.json"
+            receipt.parent.mkdir()
+            receipt.write_bytes(b'{"caller": true}')
+
+            collision = report.parent / "receipts" / "caller.json"
+            collision.parent.mkdir()
+            collision.write_bytes(b"deliverable")
+            with self.assertRaises(FileExistsError):
+                wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual(receipt.read_bytes(), b'{"caller": true}')
+            collision.unlink()
+            collision.parent.rmdir()
+
+            replace = Path.replace
+
+            def refuse_publish(path, dest):
+                if dest == snap_dir / "snapshot_meta.json":
+                    raise PermissionError("synthetic publication failure")
+                return replace(path, dest)
+
+            report.write_bytes(b"after")
+            retired.unlink()
+            with mock.patch.object(Path, "replace", refuse_publish):
+                with self.assertRaises(PermissionError):
+                    wm.snapshot_outputs(ws, snap_dir)
+            self.assertTrue(wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"before")
+            self.assertEqual(retired.read_bytes(), b"retired")
+
+            report.write_bytes(b"after")
+            retired.unlink()
+            new_meta = wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual((saved_outputs / "report.csv").read_bytes(), b"after")
+            self.assertFalse((saved_outputs / "retired.csv").exists())
+            self.assertEqual(receipt.read_bytes(), b'{"caller": true}')
+            report.write_bytes(b"corrupted")
+            self.assertTrue(wm.rollback_outputs(ws, snap_dir, expected_snapshot=new_meta)["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"after")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ Isolated, pure-Python standard-library infrastructure for running single-session
 The complete, unlinked workspace inventory counts against the 50 ms cutoff.
 Filesystem calls are not interrupted; if an extractor finishes late its result
 is discarded, the receipt flags the overrun, and unenriched paths remain `unknown`.
+An incomplete inventory at boot, admission, or post-verification blocks Turn-2
+admission or acceptance regardless of the enrichment budget.
 
 ## Live prerequisites
 
@@ -49,8 +51,9 @@ and `--usage-accounting-mode` support three modes:
   totals (`delta_k = raw_k - raw_{k-1}`), automatically falling back to
   `per_turn_fallback` if a non-monotonic drop occurs. The driver uses per-turn
   `events.jsonl` usage only if every executed prompt has a complete, attributed
-  slice consistent with comparable ACP checkpoints; otherwise it uses ACP
-  checkpoints for the entire episode.
+  slice confirmed by a matching ACP total or matching prompt and output counters,
+  with no comparable counter in conflict. Otherwise it uses ACP checkpoints for
+  the entire episode.
 - `cumulative`: subtracts prior turn totals (falling back to `per_turn_fallback`
   if a non-monotonic drop is observed so deltas are never negative).
 - `per_turn`: treats each turn's payload as already incremental and sums across
@@ -58,24 +61,27 @@ and `--usage-accounting-mode` support three modes:
 
 Every receipt records `usage_accounting_mode`, raw turn payloads, per-turn
 `delta_*` fields, `session_total_*` fields, `added_token_cost_pct`
-(`0.0` when Turn 2 did not run and Turn 1 usage is known; `null` when Turn 1
-cost is zero, since the ratio is undefined), and `reconciliation_verified`.
+(`0.0` when Turn 2 did not run and Turn 1 cost is known; `null` when Turn 2
+ran and Turn 1 cost is zero), and `reconciliation_verified`.
 Missing raw counters are `null`, never zero. Only reported values can trigger
 non-monotonic fallback. Each source uses one cache convention for the whole
-episode: input includes cache unless a record reports more cached tokens than
-input tokens. A token total is derived from prompt input and output only when
-the source omits all totals. Reference costs use the fixed Hydrogen rates in
+episode, inferred from distinguishing token totals or when cached reads exceed
+reported input. Ambiguous or conflicting evidence leaves cache-dependent
+counts and costs unknown. A token total is derived from prompt input and output
+only when the source omits all totals. Reference costs use the fixed Hydrogen rates in
 [competition notes §5](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
-A receipt is verified only when every reconciled counter is known.
-Without a complete accounting basis,
-executed-turn deltas, totals and added cost are unknown (`null`), not zero.
+A receipt is verified only when every reconciled counter is known. Unconfirmed
+counts and costs are `null`, not zero. A session-wide model usage record can
+establish the Turn-1 route without assistant frames; it cannot establish the
+Turn-2 route.
 A turn counts as successful only on stop reason `end_turn`. Receipts omit
 assistant prose and subprocess stderr.
 
 Rollback covers only the visible workspace scope used by the manifest. Hidden
 entries and pruned directories such as `.git` and `.venv` are never touched.
 Blocked deliverables are reported without preventing unrelated restores.
-A snapshot refresh preserves caller files next to `files/` and `snapshot_meta.json`.
+A snapshot refresh replaces only recorded outputs and snapshot metadata. Caller
+files, including those nested under `files/`, are preserved.
 
 ## Running Unit Tests
 
