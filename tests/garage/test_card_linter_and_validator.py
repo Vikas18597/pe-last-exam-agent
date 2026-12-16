@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.garage._common import (
     GarageError,
@@ -259,8 +260,12 @@ class TestIdeaCardValidator(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws1 = Path(tmp) / "ws1"
             ws2 = Path(tmp) / "ws2"
-            boot1, freeze1, fids1 = _seed_workspace_with_failures(ws1)
-            boot2, freeze2, fids2 = _seed_workspace_with_failures(ws2)
+            # Failure IDs embed a second-resolution timestamp; pin it so both
+            # workspaces cite identical provenance across a second boundary.
+            with mock.patch("tools.garage.failure_miner.utc_compact", return_value="20260101T000000Z"):
+                boot1, freeze1, fids1 = _seed_workspace_with_failures(ws1)
+                boot2, freeze2, fids2 = _seed_workspace_with_failures(ws2)
+            self.assertEqual(fids1, fids2)
 
             prop_template = {
                 "slug": "unit_check",
