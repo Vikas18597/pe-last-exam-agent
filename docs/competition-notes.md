@@ -292,9 +292,10 @@ From the [Guide][guide], the [Agents][agents] page and the
   agent on Claude Opus 5.5, with dev artifacts ready to check.
 
 The [local ACP practice driver](../tools/acp/acp_single_session_driver.py) is
-separate from the submission. Its opt-in verification uses a read-only
-Turn-1 snapshot and reports episode-exit cleanup separately from the Turn-2
-verdict.
+separate from the submission. Its checks run from host-backed helpers and boot
+state with isolated imports. Opt-in verification uses a read-only Turn-1
+snapshot; exit cleanup uses episode ownership rather than the copy response
+and is reported separately from the Turn-2 verdict.
 
 ## 7. Tasks and scoring
 

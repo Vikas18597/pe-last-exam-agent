@@ -14,7 +14,6 @@ import argparse
 import base64
 import datetime
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -26,6 +25,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -63,6 +63,10 @@ DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 FROZEN_PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
 )
+_BACKUP_NAMES = {
+    "pre_exit_gate.py", "readiness_check_v15a.py", "workspace_manifest.py",
+    ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+}
 
 
 def utc_now() -> str:
@@ -252,7 +256,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     rc_mod.build_boot_manifest(
         d['workdir'], out_path=str(boot_path),
         started_epoch=float(d['started_epoch']), budget_sec=float(d['budget_sec']),
-        pre_exit_gate_path=str(target / 'pre_exit_gate.py'),
+        pre_exit_gate_path=str(stage / 'pre_exit_gate.py'),
     )
     initial = wm_mod.capture_initial_snapshot(d['workdir'])
     boot = boot_path.read_bytes()
@@ -293,48 +297,76 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         raise RuntimeError(f"Container boot injection failed rc={proc.returncode}: {proc.stderr[:400]}")
     boot_info = json.loads(proc.stdout.strip().splitlines()[-1])
     boot_info["_host_backup"] = {
-        **{f"/tmp/{name}": encoded for name, encoded in helpers.items()},
-        "/tmp/.fm_boot_manifest.json": boot_info.pop("boot_manifest_b64"),
-        "/tmp/.fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
+        **helpers,
+        ".fm_boot_manifest.json": boot_info.pop("boot_manifest_b64"),
+        ".fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
     }
     return boot_info
 
 
-def ensure_container_helpers(
+_RUN_CONTAINER_CHECK = _INSTALL_HELPERS + r"""
+import runpy
+
+d = json.load(sys.stdin)
+action, workdir, *args = sys.argv[1:]
+target = pathlib.Path('/tmp')
+with tempfile.TemporaryDirectory(dir=target) as tmp:
+    stage = pathlib.Path(tmp)
+    for name, encoded in d['helpers'].items():
+        expected = base64.b64decode(encoded)
+        (stage / name).write_bytes(expected)
+        if action != 'cleanup' and not matches(target / name, expected):
+            install(stage, target / name, expected)
+    sys.path.insert(0, tmp)
+    if action == 'readiness':
+        script = str(stage / 'readiness_check_v15a.py')
+        sys.argv = [script, '--workdir', workdir, '--boot-manifest',
+                    str(stage / '.fm_boot_manifest.json'), '--tool-calls', args[0], '--json']
+        runpy.run_path(script, run_name='__main__')
+    else:
+        import workspace_manifest as wm
+
+        if action == 'cleanup':
+            print(json.dumps({'removed': wm.cleanup_episode_snapshot(args[0], d['owner'])}))
+        elif action == 'rollback':
+            receipt = wm.rollback_outputs(workdir, args[0], expected_snapshot=d['expected_snapshot'])
+            print(json.dumps(receipt))
+            sys.exit(0 if receipt['rollback_complete'] else 1)
+        else:
+            initial = json.loads((stage / '.fm_w16_initial_snapshot.json').read_text(encoding='utf-8'))
+            if not isinstance(initial, dict):
+                raise ValueError('Initial snapshot must be an object')
+            if action == 'snapshot':
+                receipt = wm.snapshot_episode_outputs(
+                    workdir, args[0], owner=d['owner'], initial_snapshot=initial,
+                )
+            elif action == 'manifest':
+                receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
+            else:
+                raise ValueError(f'Unsupported container check: {action}')
+            print(json.dumps(receipt))
+"""
+
+
+def _run_container_check(
     toolbox: str,
     task_container: str,
     workdir: str,
     host_backup: dict[str, str],
-) -> dict[str, Any]:
-    """Idempotently restore any deleted or altered /tmp helper scripts and boot state."""
-    if not host_backup:
-        return {"restored": [], "present": []}
-    restore_script = _INSTALL_HELPERS + """
-files = json.load(sys.stdin)
-restored, present = [], []
-with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
-    stage = pathlib.Path(tmp)
-    for dest, b64 in files.items():
-        path = pathlib.Path(dest)
-        expected = base64.b64decode(b64)
-        if matches(path, expected):
-            present.append(dest)
-        else:
-            install(stage, path, expected)
-            restored.append(dest)
-print(json.dumps({'restored': restored, 'present': present}))
-"""
-    proc = _docker_exec_in_task(
+    action: str,
+    *args: str,
+    **payload: Any,
+) -> subprocess.CompletedProcess[str]:
+    if host_backup.keys() != _BACKUP_NAMES:
+        raise ValueError("Container helper backup is incomplete")
+    return _docker_exec_in_task(
         toolbox,
         task_container,
         workdir,
-        ["python3", "-I", "-c", restore_script],
-        stdin_text=json.dumps(host_backup),
+        ["python3", "-I", "-c", _RUN_CONTAINER_CHECK, action, workdir, *args],
+        stdin_text=json.dumps({"helpers": host_backup, **payload}),
         timeout_s=30,
     )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(f"Container helper restore failed rc={proc.returncode}: {proc.stderr[:300]}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
 def run_container_readiness(
@@ -342,23 +374,11 @@ def run_container_readiness(
     task_container: str,
     workdir: str,
     tool_calls: int,
+    *,
+    host_backup: dict[str, str],
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/readiness_check_v15a.py",
-            "--workdir",
-            workdir,
-            "--boot-manifest",
-            "/tmp/.fm_boot_manifest.json",
-            "--tool-calls",
-            str(int(tool_calls)),
-            "--json",
-        ],
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "readiness", str(int(tool_calls)),
     )
     out = proc.stdout.strip()
     if proc.returncode != 0 or not out:
@@ -375,23 +395,10 @@ def run_container_manifest(
     toolbox: str,
     task_container: str,
     workdir: str,
+    *,
+    host_backup: dict[str, str],
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/workspace_manifest.py",
-            "--action",
-            "manifest",
-            "--workspace",
-            workdir,
-            "--initial-snapshot-file",
-            "/tmp/.fm_w16_initial_snapshot.json",
-        ],
-        timeout_s=30,
-    )
+    proc = _run_container_check(toolbox, task_container, workdir, host_backup, "manifest")
     if proc.returncode != 0:
         raise RuntimeError(f"Container manifest failed rc={proc.returncode}: {proc.stderr[:300]}")
     return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -401,30 +408,16 @@ def run_container_snapshot(
     toolbox: str,
     task_container: str,
     workdir: str,
-    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
+    *,
+    host_backup: dict[str, str],
+    owner: str,
 ) -> dict[str, Any]:
-    cmd = [
-        "python3",
-        "/tmp/workspace_manifest.py",
-        "--action",
-        "snapshot",
-        "--workspace",
-        workdir,
-        "--initial-snapshot-file",
-        "/tmp/.fm_w16_initial_snapshot.json",
-        "--snapshot-dir",
-        snapshot_dir,
-    ]
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        cmd,
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "snapshot", DEFAULT_SNAPSHOT_DIR, owner=owner,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container snapshot failed rc={proc.returncode}: {proc.stderr[:300]}")
-    receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+    receipt = json.loads(proc.stdout.strip())
     identity = receipt.get("snapshot_identity") if isinstance(receipt, dict) else None
     if not isinstance(identity, list) or len(identity) != 2 or any(
         type(part) is not int or part < 0 for part in identity
@@ -439,25 +432,11 @@ def run_container_rollback(
     workdir: str,
     *,
     expected_snapshot: dict[str, Any],
-    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
+    host_backup: dict[str, str],
 ) -> dict[str, Any]:
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        [
-            "python3",
-            "/tmp/workspace_manifest.py",
-            "--action",
-            "rollback",
-            "--workspace",
-            workdir,
-            "--snapshot-dir",
-            snapshot_dir,
-            "--expect-snapshot-stdin",
-        ],
-        stdin_text=json.dumps(expected_snapshot),
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "rollback", DEFAULT_SNAPSHOT_DIR,
+        expected_snapshot=expected_snapshot,
     )
     if proc.returncode not in (0, 1) or not proc.stdout.strip():
         raise RuntimeError(f"Container rollback failed rc={proc.returncode}: {proc.stderr[:300]}")
@@ -472,23 +451,11 @@ def cleanup_container_snapshot(
     task_container: str,
     workdir: str,
     *,
-    identity: list[int],
-    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
+    owner: str,
+    host_backup: dict[str, str],
 ) -> bool:
-    cleanup_script = (
-        "import json, os, shutil, stat, sys\n"
-        "from contextlib import ExitStack\n"
-        "from pathlib import Path\n"
-        + inspect.getsource(wm._remove_owned_snapshot)
-        + "\nprint(json.dumps({'removed': _remove_owned_snapshot(Path(sys.argv[1]), json.load(sys.stdin))}))\n"
-    )
-    proc = _docker_exec_in_task(
-        toolbox,
-        task_container,
-        workdir,
-        ["python3", "-I", "-c", cleanup_script, snapshot_dir],
-        stdin_text=json.dumps(identity),
-        timeout_s=30,
+    proc = _run_container_check(
+        toolbox, task_container, workdir, host_backup, "cleanup", DEFAULT_SNAPSHOT_DIR, owner=owner,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container snapshot cleanup failed rc={proc.returncode}: {proc.stderr[-300:].strip()}")
@@ -825,6 +792,7 @@ def _summarize_events_slice(
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     models: set[str] = set()
     record_models: set[str] = set()
+    unframed_models: set[str] = set()
     active = False
     complete = True
     route_complete = True
@@ -885,16 +853,17 @@ def _summarize_events_slice(
             u_obj = data.get("usage")
             if isinstance(u_obj, dict):
                 u_models = _event_models(u_obj)
-                event_turn_id = data.get("turnId")
+                models |= u_models
+                event_turn_ids = (data.get("turnId"), u_obj.get("turnId"))
                 if (
                     not active
-                    or (event_turn_id is not None and event_turn_id != turn_id)
+                    or any(value is not None and value != turn_id for value in event_turn_ids)
                     or (followup and turn_id is None)
                 ):
-                    record_models |= u_models
+                    if not active and not closed and all(value is None for value in event_turn_ids):
+                        unframed_models |= u_models
                     complete = False
                     continue
-                models |= u_models
                 frame_has_model = frame_has_model or bool(u_models)
                 usage = _normalize_session_usage_record(u_obj)
                 if usage is None or any(
@@ -916,7 +885,8 @@ def _summarize_events_slice(
 
     models |= record_models
     route_verified = route_complete and not active and (
-        (closed and unattributed_frames == 0) or (not followup and bool(record_models))
+        (closed and unattributed_frames == 0)
+        or (not followup and (bool(record_models) or (not closed and bool(unframed_models))))
     )
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
@@ -1067,8 +1037,8 @@ def run_acp_episode(
         budget_sec=float(wall_clock_cap_s),
     )
     host_backup = boot_info.pop("_host_backup", None)
-    if not isinstance(host_backup, dict):
-        host_backup = None
+    if not isinstance(host_backup, dict) or host_backup.keys() != _BACKUP_NAMES:
+        raise ValueError("Container helper backup is incomplete")
 
     with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
         blind_cwd = os.path.join(tmp_root, "blind_cwd")
@@ -1142,6 +1112,7 @@ def run_acp_episode(
         trigger_reason = "control_mode"
         gate_turns_used = 0
         snapshot_meta: dict[str, Any] | None = None
+        snapshot_owner: str | None = None
         snapshot_cleanup = "not_needed"
 
         turn2_executed = False
@@ -1217,15 +1188,16 @@ def run_acp_episode(
             # Read-only host interlude (runs on both control and verify for matched telemetry)
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
-                if host_backup:
-                    ensure_container_helpers(toolbox, task_container, workdir, host_backup)
                 interlude_readiness = run_container_readiness(
                     toolbox,
                     task_container,
                     workdir,
                     tool_calls=int(turn1_summary.get("tool_call_count") or 0),
+                    host_backup=host_backup,
                 )
-                interlude_manifest = run_container_manifest(toolbox, task_container, workdir)
+                interlude_manifest = run_container_manifest(
+                    toolbox, task_container, workdir, host_backup=host_backup,
+                )
                 interlude_elapsed_ms = round((time.monotonic() - inter_t0) * 1000.0, 2)
 
                 if verify_opt_in:
@@ -1236,9 +1208,10 @@ def run_acp_episode(
                     )
 
                 if trigger_bool:
-                    if host_backup:
-                        ensure_container_helpers(toolbox, task_container, workdir, host_backup)
-                    snapshot_meta = run_container_snapshot(toolbox, task_container, workdir)
+                    snapshot_owner = uuid.uuid4().hex
+                    snapshot_meta = run_container_snapshot(
+                        toolbox, task_container, workdir, host_backup=host_backup, owner=snapshot_owner,
+                    )
                     if {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]} != {
                         item["relpath"] for item in interlude_manifest["outputs"]
                     }:
@@ -1292,13 +1265,13 @@ def run_acp_episode(
                             elif turn2_summary["served_models"] != [model]:
                                 post_valid_reason = "turn2_model_unverified"
                             else:
-                                if host_backup:
-                                    ensure_container_helpers(toolbox, task_container, workdir, host_backup)
                                 total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
                                 after_readiness = run_container_readiness(
-                                    toolbox, task_container, workdir, tool_calls=total_tc
+                                    toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
                                 )
-                                after_manifest = run_container_manifest(toolbox, task_container, workdir)
+                                after_manifest = run_container_manifest(
+                                    toolbox, task_container, workdir, host_backup=host_backup,
+                                )
                                 post_valid, reason = wm.validate_post_turn2(
                                     interlude_manifest, after_manifest, after_readiness,
                                     turn2_status=turn2_status,
@@ -1311,16 +1284,15 @@ def run_acp_episode(
                     "turn1_model_unverified" if turn1_status == "ok" else f"turn1_status_{turn1_status}"
                 )
         finally:
-            acp_exit_code = client.close()
             try:
+                acp_exit_code = client.close()
                 if turn2_executed and not post_valid and acp_exit_code is not None:
                     rollback_attempted = True
                     try:
                         assert snapshot_meta is not None
-                        if host_backup:
-                            ensure_container_helpers(toolbox, task_container, workdir, host_backup)
                         rollback = run_container_rollback(
-                            toolbox, task_container, workdir, expected_snapshot=snapshot_meta
+                            toolbox, task_container, workdir, expected_snapshot=snapshot_meta,
+                            host_backup=host_backup,
                         )
                         rollback_applied = rollback.get("rollback_complete") is True
                         rollback_receipt = {
@@ -1332,14 +1304,17 @@ def run_acp_episode(
                         rollback_applied = False
                         rollback_receipt = {"error": "rollback_command_failed"}
             finally:
-                if snapshot_meta is not None:
+                if snapshot_owner is not None:
+                    episode_error = sys.exception()
                     try:
                         removed = cleanup_container_snapshot(
-                            toolbox, task_container, workdir, identity=snapshot_meta["snapshot_identity"]
+                            toolbox, task_container, workdir, owner=snapshot_owner, host_backup=host_backup,
                         )
                         snapshot_cleanup = "removed" if removed else "already_absent"
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                         snapshot_cleanup = "failed"
+                        if episode_error is not None:
+                            episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
             turn1_summary = _summarize_events_slice(_read_session_events(cop_home, session_id), turn1_resp)
