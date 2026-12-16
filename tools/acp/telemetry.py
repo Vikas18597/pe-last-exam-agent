@@ -43,17 +43,10 @@ def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int:
     return 0
 
 
-def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int]:
+def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int] | None:
     """Normalize camelCase or snake_case ACP usage dict into canonical integer counters."""
-    if not isinstance(payload, dict):
-        return {
-            "input_tokens": 0,
-            "cached_read_tokens": 0,
-            "cached_write_tokens": 0,
-            "output_tokens": 0,
-            "thought_tokens": 0,
-            "total_tokens": 0,
-        }
+    if not payload:
+        return None
 
     in_tok = _first_int(payload, ("inputTokens", "input_tokens"))
     cr_tok = _first_int(
@@ -69,9 +62,16 @@ def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int]:
         payload,
         ("thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"),
     )
-    total_tok = _first_int(payload, ("totalTokens", "total_tokens"))
-    if total_tok == 0 and (in_tok > 0 or out_tok > 0):
+    total_keys = ("totalTokens", "total_tokens")
+    total_tok = _first_int(payload, total_keys)
+    if not any(payload.get(key) is not None for key in total_keys):
         total_tok = in_tok + out_tok
+    if not any(payload.get(key) is not None for key in USAGE_KEYS):
+        return None
+    prompt, uncached = _prompt_input_breakdown(in_tok, cr_tok)
+    if "total_prompt_input_tokens" in payload and "uncached_input_tokens" in payload:
+        prompt = payload["total_prompt_input_tokens"]
+        uncached = payload["uncached_input_tokens"]
 
     return {
         "input_tokens": in_tok,
@@ -80,7 +80,22 @@ def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int]:
         "output_tokens": out_tok,
         "thought_tokens": thought_tok,
         "total_tokens": total_tok,
+        "total_prompt_input_tokens": prompt,
+        "uncached_input_tokens": uncached,
     }
+
+
+USAGE_KEYS = (
+    "inputTokens", "input_tokens", "cachedReadTokens", "cacheReadTokens",
+    "cached_read_tokens", "cache_read_tokens", "cachedWriteTokens", "cacheWriteTokens",
+    "cached_write_tokens", "cache_write_tokens", "outputTokens", "output_tokens",
+    "thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens",
+    "totalTokens", "total_tokens",
+)
+COUNTERS = (
+    "input_tokens", "cached_read_tokens", "cached_write_tokens", "uncached_input_tokens",
+    "output_tokens", "thought_tokens", "total_tokens", "total_prompt_input_tokens",
+)
 
 
 def _prompt_input_breakdown(input_tokens: int, cached_read_tokens: int) -> tuple[int, int]:
@@ -94,6 +109,14 @@ def _prompt_input_breakdown(input_tokens: int, cached_read_tokens: int) -> tuple
     return total_prompt, uncached
 
 
+def _stage2_usd(counters: dict[str, int], pricing: Stage2Pricing) -> float:
+    return (
+        counters["uncached_input_tokens"] * pricing.uncached_input_per_m
+        + counters["cached_read_tokens"] * pricing.cached_read_per_m
+        + counters["output_tokens"] * pricing.output_per_m
+    ) / 1_000_000.0
+
+
 def compute_stage2_usd(
     input_tokens: int,
     cached_read_tokens: int,
@@ -101,65 +124,33 @@ def compute_stage2_usd(
     *,
     pricing: Stage2Pricing = DEFAULT_STAGE2_PRICING,
 ) -> tuple[float, int, int, int, int]:
-    """Compute Stage-2 reference USD and breakdown (usd, total_prompt_in, uncached_in, cached_read, out)."""
-    total_prompt_in, uncached_in = _prompt_input_breakdown(input_tokens, cached_read_tokens)
-    usd = (
-        uncached_in * pricing.uncached_input_per_m
-        + cached_read_tokens * pricing.cached_read_per_m
-        + output_tokens * pricing.output_per_m
-    ) / 1_000_000.0
-    return usd, total_prompt_in, uncached_in, cached_read_tokens, output_tokens
-
-
-def _is_monotonic_pair(prev: dict[str, int], curr: dict[str, int]) -> bool:
-    """Return True iff curr is a valid cumulative continuation of prev across every counter."""
-    for field in (
-        "input_tokens",
-        "cached_read_tokens",
-        "cached_write_tokens",
-        "output_tokens",
-        "thought_tokens",
-    ):
-        if curr[field] < prev[field]:
-            return False
-
-    prev_tot, prev_u = _prompt_input_breakdown(prev["input_tokens"], prev["cached_read_tokens"])
-    curr_tot, curr_u = _prompt_input_breakdown(curr["input_tokens"], curr["cached_read_tokens"])
-    if curr_tot < prev_tot or curr_u < prev_u:
-        return False
-    return True
+    """Price a single raw usage record and return its input/output breakdown."""
+    prompt, uncached = _prompt_input_breakdown(input_tokens, cached_read_tokens)
+    usd = _stage2_usd({
+        "uncached_input_tokens": uncached,
+        "cached_read_tokens": cached_read_tokens,
+        "output_tokens": output_tokens,
+    }, pricing)
+    return usd, prompt, uncached, cached_read_tokens, output_tokens
 
 
 def _build_turn_record(
     *,
     turn_index: int,
     executed: bool,
-    raw_usage: dict[str, int],
-    delta_in: int,
-    delta_cr: int,
-    delta_cw: int,
-    delta_out: int,
-    delta_thought: int,
+    raw_usage: dict[str, int] | None,
+    delta: dict[str, int] | None,
     pricing: Stage2Pricing,
 ) -> dict[str, Any]:
-    usd, total_prompt_in, uncached_in, _cr, _out = compute_stage2_usd(
-        delta_in, delta_cr, delta_out, pricing=pricing
-    )
-    cache_ratio = round(delta_cr / total_prompt_in, 4) if total_prompt_in > 0 else None
+    prompt = delta["total_prompt_input_tokens"] if delta is not None else 0
     return {
         "turn_index": turn_index,
         "executed": executed,
-        "raw_usage": dict(raw_usage),
-        "delta_input_tokens": delta_in,
-        "delta_cached_read_tokens": delta_cr,
-        "delta_cached_write_tokens": delta_cw,
-        "delta_uncached_input_tokens": uncached_in,
-        "delta_output_tokens": delta_out,
-        "delta_thought_tokens": delta_thought,
-        "delta_total_tokens": delta_in + delta_out,
-        "delta_total_prompt_input_tokens": total_prompt_in,
-        "delta_cache_read_ratio": cache_ratio,
-        "delta_stage2_usd": usd,
+        "raw_usage": raw_usage,
+        **{f"delta_{field}": delta[field] if delta is not None else None for field in COUNTERS},
+        "delta_cache_read_ratio": round(delta["cached_read_tokens"] / prompt, 4)
+        if delta is not None and prompt > 0 else None,
+        "delta_stage2_usd": _stage2_usd(delta, pricing) if delta is not None else None,
     }
 
 
@@ -202,108 +193,58 @@ def reconcile_session_usage(
         else [True] * len(turn_payloads)
     )
     normalized = [normalize_usage_payload(p) for p in turn_payloads]
-    executed_indices = [idx for idx, flag in enumerate(flags) if flag]
-
-    non_monotonic_fallback = False
-    notes: list[str] = []
-
-    if not executed_indices:
+    observed = [(i, raw) for i, raw in enumerate(normalized) if flags[i] and raw is not None]
+    missing = [i + 1 for i, flag in enumerate(flags) if flag and normalized[i] is None]
+    notes = [f"missing_usage_turn_{i}" for i in missing]
+    if missing:
+        resolved_mode = "incomplete"
+    elif not observed:
         resolved_mode = "none"
     elif accounting_mode == "per_turn":
         resolved_mode = "per_turn"
     else:
-        # Both "auto" and "cumulative" verify monotonicity across executed turns so an
-        # unexpected non-monotonic drop never produces negative deltas or corrupt totals.
-        monotonic = True
-        for pos in range(1, len(executed_indices)):
-            prev_raw = normalized[executed_indices[pos - 1]]
-            curr_raw = normalized[executed_indices[pos]]
-            if not _is_monotonic_pair(prev_raw, curr_raw):
-                monotonic = False
-                notes.append(
-                    f"non_monotonic_turn_{executed_indices[pos] + 1}_fallback_to_per_turn"
-                )
+        resolved_mode = "cumulative"
+        for (_, prev), (i, curr) in zip(observed, observed[1:]):
+            if any(curr[field] < prev[field] for field in COUNTERS):
+                resolved_mode = "per_turn_fallback"
+                notes.append(f"non_monotonic_turn_{i + 1}_fallback_to_per_turn")
                 break
-        if monotonic:
-            resolved_mode = "cumulative"
-        else:
-            resolved_mode = "per_turn_fallback"
-            non_monotonic_fallback = True
 
     turns: list[dict[str, Any]] = []
-    prev_cum: dict[str, int] | None = None
-
+    zero = dict.fromkeys(COUNTERS, 0)
+    prev_cum = zero
     for idx, (raw, executed) in enumerate(zip(normalized, flags)):
-        turn_index = idx + 1
         if not executed:
-            turns.append(
-                _build_turn_record(
-                    turn_index=turn_index,
-                    executed=False,
-                    raw_usage=raw,
-                    delta_in=0,
-                    delta_cr=0,
-                    delta_cw=0,
-                    delta_out=0,
-                    delta_thought=0,
-                    pricing=pricing,
-                )
-            )
-            continue
-
-        if resolved_mode == "cumulative":
-            if prev_cum is None:
-                d_in = raw["input_tokens"]
-                d_cr = raw["cached_read_tokens"]
-                d_cw = raw["cached_write_tokens"]
-                d_out = raw["output_tokens"]
-                d_thought = raw["thought_tokens"]
-            else:
-                d_in = raw["input_tokens"] - prev_cum["input_tokens"]
-                d_cr = raw["cached_read_tokens"] - prev_cum["cached_read_tokens"]
-                d_cw = raw["cached_write_tokens"] - prev_cum["cached_write_tokens"]
-                d_out = raw["output_tokens"] - prev_cum["output_tokens"]
-                d_thought = raw["thought_tokens"] - prev_cum["thought_tokens"]
+            delta = zero
+        elif missing or raw is None:
+            delta = None
+        elif resolved_mode == "cumulative":
+            delta = {field: raw[field] - prev_cum[field] for field in COUNTERS}
             prev_cum = raw
         else:
-            d_in = raw["input_tokens"]
-            d_cr = raw["cached_read_tokens"]
-            d_cw = raw["cached_write_tokens"]
-            d_out = raw["output_tokens"]
-            d_thought = raw["thought_tokens"]
+            delta = raw
 
         turns.append(
             _build_turn_record(
-                turn_index=turn_index,
-                executed=True,
+                turn_index=idx + 1,
+                executed=executed,
                 raw_usage=raw,
-                delta_in=d_in,
-                delta_cr=d_cr,
-                delta_cw=d_cw,
-                delta_out=d_out,
-                delta_thought=d_thought,
+                delta=delta,
                 pricing=pricing,
             )
         )
 
-    tot_in = sum(t["delta_input_tokens"] for t in turns)
-    tot_cr = sum(t["delta_cached_read_tokens"] for t in turns)
-    tot_cw = sum(t["delta_cached_write_tokens"] for t in turns)
-    tot_u = sum(t["delta_uncached_input_tokens"] for t in turns)
-    tot_out = sum(t["delta_output_tokens"] for t in turns)
-    tot_thought = sum(t["delta_thought_tokens"] for t in turns)
-    tot_prompt_in = sum(t["delta_total_prompt_input_tokens"] for t in turns)
-    tot_tokens = tot_in + tot_out
-    tot_cache_ratio = round(tot_cr / tot_prompt_in, 4) if tot_prompt_in > 0 else None
-    tot_usd = (
-        tot_u * pricing.uncached_input_per_m
-        + tot_cr * pricing.cached_read_per_m
-        + tot_out * pricing.output_per_m
-    ) / 1_000_000.0
+    totals = {
+        field: sum(t[f"delta_{field}"] for t in turns) for field in COUNTERS
+    } if not missing else None
+    tot_prompt = totals["total_prompt_input_tokens"] if totals is not None else 0
+    tot_usd = _stage2_usd(totals, pricing) if totals is not None else None
 
     # Strict incremental added cost: post-Turn-1 incremental USD / Turn-1 incremental USD.
     executed_turns = [t for t in turns if t["executed"]]
-    if len(executed_turns) >= 2 and executed_turns[0]["delta_stage2_usd"] > 0.0:
+    if missing:
+        added_token_cost_pct = None
+    elif len(executed_turns) >= 2 and executed_turns[0]["delta_stage2_usd"] > 0.0:
         followup_usd = sum(t["delta_stage2_usd"] for t in executed_turns[1:])
         added_token_cost_pct = round(
             100.0 * followup_usd / executed_turns[0]["delta_stage2_usd"], 2
@@ -311,60 +252,40 @@ def reconcile_session_usage(
     else:
         added_token_cost_pct = 0.0
 
-    sum_delta_usd = sum(t["delta_stage2_usd"] for t in turns)
     reconciliation_verified = (
-        all(
-            t["delta_input_tokens"] >= 0
-            and t["delta_cached_read_tokens"] >= 0
-            and t["delta_cached_write_tokens"] >= 0
-            and t["delta_uncached_input_tokens"] >= 0
-            and t["delta_output_tokens"] >= 0
-            and t["delta_thought_tokens"] >= 0
-            and t["delta_stage2_usd"] >= 0.0
+        tot_usd is not None
+        and all(
+            t["delta_stage2_usd"] >= 0.0 and all(t[f"delta_{field}"] >= 0 for field in COUNTERS)
             for t in turns
         )
-        and abs(sum_delta_usd - tot_usd) <= 1e-9
+        and abs(sum(t["delta_stage2_usd"] for t in turns) - tot_usd) <= 1e-9
     )
-    if resolved_mode == "cumulative" and executed_indices:
-        last_raw = normalized[executed_indices[-1]]
-        reconciliation_verified = reconciliation_verified and (
-            tot_in == last_raw["input_tokens"]
-            and tot_cr == last_raw["cached_read_tokens"]
-            and tot_cw == last_raw["cached_write_tokens"]
-            and tot_out == last_raw["output_tokens"]
-            and tot_thought == last_raw["thought_tokens"]
-        )
+    if resolved_mode == "cumulative":
+        reconciliation_verified = reconciliation_verified and totals == observed[-1][1]
 
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "requested_usage_accounting_mode": accounting_mode,
         "usage_accounting_mode": resolved_mode,
-        "non_monotonic_fallback": non_monotonic_fallback,
+        "non_monotonic_fallback": resolved_mode == "per_turn_fallback",
         "accounting_notes": notes,
         "pricing": pricing.to_dict(),
         "turns": turns,
-        "session_total_input_tokens": tot_in,
-        "session_total_cached_read_tokens": tot_cr,
-        "session_total_cached_write_tokens": tot_cw,
-        "session_total_uncached_input_tokens": tot_u,
-        "session_total_output_tokens": tot_out,
-        "session_total_thought_tokens": tot_thought,
-        "session_total_tokens": tot_tokens,
-        "session_total_prompt_input_tokens": tot_prompt_in,
-        "session_total_cache_read_ratio": tot_cache_ratio,
+        **{
+            f"session_total_{field}": totals[field] if totals is not None else None
+            for field in COUNTERS
+            if field != "total_tokens"
+        },
+        "session_total_tokens": totals["total_tokens"] if totals is not None else None,
+        "session_total_cache_read_ratio": round(totals["cached_read_tokens"] / tot_prompt, 4)
+        if totals is not None and tot_prompt > 0 else None,
         "session_total_stage2_usd": tot_usd,
         "added_token_cost_pct": added_token_cost_pct,
         "reconciliation_verified": reconciliation_verified,
     }
     for t in turns:
         prefix = f"turn_{t['turn_index']}_delta_"
-        result[f"{prefix}input_tokens"] = t["delta_input_tokens"]
-        result[f"{prefix}cached_read_tokens"] = t["delta_cached_read_tokens"]
-        result[f"{prefix}cached_write_tokens"] = t["delta_cached_write_tokens"]
-        result[f"{prefix}uncached_input_tokens"] = t["delta_uncached_input_tokens"]
-        result[f"{prefix}output_tokens"] = t["delta_output_tokens"]
-        result[f"{prefix}thought_tokens"] = t["delta_thought_tokens"]
-        result[f"{prefix}cache_read_ratio"] = t["delta_cache_read_ratio"]
-        result[f"{prefix}stage2_usd"] = t["delta_stage2_usd"]
+        for field in (*COUNTERS, "cache_read_ratio", "stage2_usd"):
+            result[f"{prefix}{field}"] = t[f"delta_{field}"]
 
     return result

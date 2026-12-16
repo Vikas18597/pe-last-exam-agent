@@ -7,7 +7,7 @@ Isolated, pure-Python standard-library infrastructure for running single-session
 ## Modules
 
 - `tools/acp/workspace_manifest.py` — Read-only workspace manifest builder
-  (strict `<= 50 ms` monotonic budget, no host PDF/DOCX parsing), deterministic
+  (50 ms monotonic enrichment cutoff, no host PDF/DOCX parsing), deterministic
   Turn-2 trigger predicate (`>= 180 s` remaining, max 1 gate turn), and
   byte-identical deliverable snapshot/rollback guards.
 - `tools/acp/telemetry.py` — Exact per-turn incremental token usage and Stage-2
@@ -17,6 +17,21 @@ Isolated, pure-Python standard-library infrastructure for running single-session
   double-counting.
 - `tools/acp/acp_single_session_driver.py` — Single-session JSON-RPC 2.0 ACP
   driver wired to `telemetry.py` and `workspace_manifest.py`.
+
+The complete, unlinked workspace inventory counts against the 50 ms cutoff.
+Filesystem calls are not interrupted; if an extractor finishes late its result
+is discarded, the receipt flags the overrun, and unenriched paths remain `unknown`.
+
+## Live prerequisites
+
+The driver needs Copilot CLI, `gh`, Docker with the configured toolbox and task
+container, and the trusted Step-0 parity helper bundle from the repo owner:
+`task_container_mcp_v5.py` and `readiness_check_v15a.py`. These two scripts are
+not shipped in this checkout; point `PLE_ACP_HELPER_DIR` at that bundle. The
+driver checks for both before requesting credentials and uses the frozen
+`harness/pre_exit_gate.py` from this repository. Before live use, follow the
+[data, runtime, model-access and budget gates](../../docs/readiness.md).
+The offline tests require no credentials, helpers, task data or spend.
 
 ## Default-OFF Turn-2 Posture
 
@@ -32,9 +47,9 @@ and `--usage-accounting-mode` support three modes:
 
 - `auto` (default): detects monotonic cumulative turns and subtracts prior turn
   totals (`delta_k = raw_k - raw_{k-1}`), automatically falling back to
-  `per_turn_fallback` if a non-monotonic drop occurs; in the driver, turns backed
-  by sliced `events.jsonl` `assistant.usage` events are automatically accounted
-  as `per_turn`.
+  `per_turn_fallback` if a non-monotonic drop occurs. The driver uses per-turn
+  `events.jsonl` usage only if every executed prompt has a complete, attributed
+  slice; otherwise it uses ACP checkpoints for the entire episode.
 - `cumulative`: subtracts prior turn totals (falling back to `per_turn_fallback`
   if a non-monotonic drop is observed so deltas are never negative).
 - `per_turn`: treats each turn's payload as already incremental and sums across
@@ -42,7 +57,10 @@ and `--usage-accounting-mode` support three modes:
 
 Every receipt records `usage_accounting_mode`, raw turn payloads, per-turn
 `delta_*` fields, `session_total_*` fields, `added_token_cost_pct`
-(`0.0` when Turn 2 did not run), and `reconciliation_verified`.
+(`0.0` when Turn 2 did not run and Turn 1 usage is known), and
+`reconciliation_verified`. Without a complete accounting basis, executed-turn
+deltas, totals and added cost are unknown (`null`), not zero. Receipts omit
+assistant prose and subprocess stderr.
 
 ## Running Unit Tests
 

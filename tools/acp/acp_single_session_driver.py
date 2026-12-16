@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -50,7 +50,6 @@ DEFAULT_EFFORT = "high"
 DEFAULT_WALL_CLOCK_CAP_S = 5400.0
 DEFAULT_SUB_DEADLINE_CAP_S = 300.0
 DEFAULT_CANCEL_MARGIN_S = 60.0
-DEFAULT_MANIFEST_BUDGET_MS = 50.0
 CANCEL_ACK_GRACE_S = 15.0
 
 FROZEN_PRE_EXIT_GATE_SHA256 = (
@@ -60,10 +59,6 @@ FROZEN_PRE_EXIT_GATE_SHA256 = (
 
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _resolve_helper_file(filename: str) -> Path:
@@ -187,12 +182,12 @@ def inject_container_helpers(
     task_container: str,
     workdir: str,
     *,
+    readiness_path: Path,
     started_epoch: float,
     budget_sec: float,
 ) -> dict[str, Any]:
     """Inject frozen pre_exit_gate.py, readiness_check_v15a.py, and workspace_manifest.py into /tmp."""
     peg_path = _resolve_helper_file("pre_exit_gate.py")
-    rc_path = _resolve_helper_file("readiness_check_v15a.py")
     wm_path = HERE / "workspace_manifest.py"
 
     peg_bytes = peg_path.read_bytes()
@@ -201,7 +196,7 @@ def inject_container_helpers(
         raise RuntimeError(
             f"Frozen pre_exit_gate.py SHA mismatch: {peg_sha} != {FROZEN_PRE_EXIT_GATE_SHA256}"
         )
-    rc_bytes = rc_path.read_bytes()
+    rc_bytes = readiness_path.read_bytes()
     wm_bytes = wm_path.read_bytes()
 
     boot_script = (
@@ -215,7 +210,7 @@ def inject_container_helpers(
         "sys.path.insert(0, '/tmp')\n"
         "import readiness_check_v15a as rc_mod\n"
         "import workspace_manifest as wm_mod\n"
-        "boot_man = rc_mod.build_boot_manifest(\n"
+        "rc_mod.build_boot_manifest(\n"
         "    d['workdir'],\n"
         "    out_path='/tmp/.fm_boot_manifest.json',\n"
         "    started_epoch=float(d['started_epoch']),\n"
@@ -232,7 +227,6 @@ def inject_container_helpers(
         "    'readiness_sha256': hashlib.sha256(pathlib.Path('/tmp/readiness_check_v15a.py').read_bytes()).hexdigest(),\n"
         "    'workspace_manifest_sha256': hashlib.sha256(pathlib.Path('/tmp/workspace_manifest.py').read_bytes()).hexdigest(),\n"
         "    'initial_files_count': len(init_snap.get('files') or {}),\n"
-        "    'deliverable_dirs': boot_man.get('deliverable_dirs') or [],\n"
         "}))\n"
     )
     envelope = json.dumps({
@@ -280,11 +274,11 @@ def run_container_readiness(
         timeout_s=30,
     )
     out = proc.stdout.strip()
-    if not out:
+    if proc.returncode != 0 or not out:
         return {
             "passed": False,
             "status": "ERROR",
-            "findings": [f"readiness_check_rc_{proc.returncode}: {proc.stderr[:200]}"],
+            "findings": [f"readiness_check_rc_{proc.returncode}"],
             "telemetry": {"check_wall_ms": None},
         }
     return json.loads(out.splitlines()[-1])
@@ -294,7 +288,6 @@ def run_container_manifest(
     toolbox: str,
     task_container: str,
     workdir: str,
-    budget_ms: float = DEFAULT_MANIFEST_BUDGET_MS,
 ) -> dict[str, Any]:
     proc = _docker_exec_in_task(
         toolbox,
@@ -309,8 +302,6 @@ def run_container_manifest(
             workdir,
             "--initial-snapshot-file",
             "/tmp/.fm_w16_initial_snapshot.json",
-            "--budget-ms",
-            str(float(budget_ms)),
         ],
         timeout_s=30,
     )
@@ -352,6 +343,8 @@ def run_container_rollback(
     toolbox: str,
     task_container: str,
     workdir: str,
+    *,
+    expected_snapshot: dict[str, Any],
     snapshot_dir: str = "/tmp/.fm_w16_snapshot",
 ) -> dict[str, Any]:
     proc = _docker_exec_in_task(
@@ -367,12 +360,17 @@ def run_container_rollback(
             workdir,
             "--snapshot-dir",
             snapshot_dir,
+            "--expect-snapshot-stdin",
         ],
+        stdin_text=json.dumps(expected_snapshot),
         timeout_s=30,
     )
-    if proc.returncode != 0:
+    if proc.returncode not in (0, 1) or not proc.stdout.strip():
         raise RuntimeError(f"Container rollback failed rc={proc.returncode}: {proc.stderr[:300]}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+    if not isinstance(receipt, dict) or receipt.get("rollback_complete") is not (proc.returncode == 0):
+        raise ValueError("Container rollback verdict disagrees with its exit status")
+    return receipt
 
 
 class ACPClient:
@@ -405,10 +403,8 @@ class ACPClient:
         self._write_lock = threading.Lock()
         self._next_id = 1
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
-        self.notifications: list[tuple[int, dict[str, Any]]] = []
         self.stderr_lines: list[str] = []
         self.permission_requests: list[dict[str, Any]] = []
-        self.current_turn: int = 0
         self._closed = False
 
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
@@ -446,9 +442,6 @@ class ACPClient:
             if "id" in msg and "method" in msg:
                 self._handle_server_request(msg)
                 continue
-
-            with self._lock:
-                self.notifications.append((self.current_turn, msg))
 
         with self._lock:
             pending = list(self._pending.values())
@@ -546,11 +539,9 @@ class ACPClient:
         session_id: str,
         text: str,
         *,
-        turn_index: int,
         timeout_s: float,
     ) -> tuple[dict[str, Any] | None, str, float | None]:
         """Send session/prompt; on timeout sends session/cancel and returns (resp, status, cancel_latency_s)."""
-        self.current_turn = turn_index
         with self._lock:
             rid = self._next_id
             self._next_id += 1
@@ -568,7 +559,7 @@ class ACPClient:
         })
         try:
             resp = q.get(timeout=max(0.1, float(timeout_s)))
-            if "error" in resp:
+            if "error" in resp or not isinstance(resp.get("result"), dict):
                 return resp, "error", None
             stop_reason = str((resp.get("result") or {}).get("stopReason") or "")
             if stop_reason == "cancelled":
@@ -579,6 +570,8 @@ class ACPClient:
             return resp, "cancelled", cancel_lat
 
     def close(self) -> int | None:
+        if self._closed:
+            return self.proc.poll()
         self._closed = True
         try:
             if self.proc.stdin and not self.proc.stdin.closed:
@@ -605,6 +598,8 @@ class ACPClient:
                     rc = self.proc.wait(timeout=5)
                 except Exception:
                     rc = self.proc.poll()
+        if rc is None:
+            return None
         self._stdout_thread.join(timeout=2.0)
         self._stderr_thread.join(timeout=2.0)
         for stream in (self.proc.stdout, self.proc.stderr):
@@ -634,117 +629,94 @@ def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, A
     return events
 
 
-def _summarize_events_slice(events: list[dict[str, Any]], acp_resp: dict[str, Any] | None) -> dict[str, Any]:
+def _stop_reason(resp: dict[str, Any] | None) -> str | None:
+    result = (resp or {}).get("result")
+    reason = result.get("stopReason") if isinstance(result, dict) else None
+    return reason if reason in ("end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled") else None
+
+
+def _summarize_events_slice(
+    events: list[dict[str, Any]], acp_resp: dict[str, Any] | None, *, followup: bool = False,
+) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     models: set[str] = set()
-    input_tokens = 0
-    output_tokens = 0
-    cache_read_tokens = 0
-    cache_write_tokens = 0
-    thought_tokens = 0
-    usage_events = 0
+    active = False
+    complete = True
+    route_complete = True
+    closed = False
+    turn_id = None
+    frame_has_usage = False
+    summed = dict.fromkeys(telemetry.COUNTERS, 0)
     per_call_usage: list[dict[str, Any]] = []
-    tool_calls: list[dict[str, Any]] = []
+    tool_call_count = 0
     python_executed = False
-    assistant_texts: list[str] = []
 
     for ev in events:
         etype = str(ev.get("type") or "")
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
 
-        for mkey in ("model", "modelId"):
-            mv = data.get(mkey)
-            if isinstance(mv, str) and mv:
-                models.add(mv)
-
-        if etype == "assistant.usage":
-            usage_events += 1
-            c_in = int(data.get("inputTokens") or 0)
-            c_out = int(data.get("outputTokens") or 0)
-            c_cr = int(data.get("cacheReadTokens") or 0)
-            c_cw = int(data.get("cacheWriteTokens") or 0)
-            c_th = int(data.get("thoughtTokens") or 0)
-            input_tokens += c_in
-            output_tokens += c_out
-            cache_read_tokens += c_cr
-            cache_write_tokens += c_cw
-            thought_tokens += c_th
-            c_tot = c_in if (c_in > 0 and c_cr <= c_in) else (c_in + c_cr)
+        if etype == "assistant.turn_start":
+            complete = complete and not active
+            route_complete = route_complete and not active
+            active = True
+            turn_id = data.get("turnId")
+            frame_has_usage = False
+        elif etype in ("assistant.usage", "assistant.turn_end"):
+            event_turn_id = data.get("turnId")
+            if not active or (turn_id is not None and event_turn_id not in (None, turn_id)):
+                complete = False
+                if etype == "assistant.turn_end":
+                    route_complete = False
+                continue
+            if etype == "assistant.usage" and followup and (
+                turn_id is None or event_turn_id != turn_id
+            ):
+                complete = False
+                continue
+            for key in ("model", "modelId"):
+                model = data.get(key)
+                if isinstance(model, str) and model:
+                    models.add(model)
+            if etype == "assistant.turn_end":
+                complete = complete and frame_has_usage
+                active = False
+                closed = True
+                continue
+            usage = telemetry.normalize_usage_payload(data)
+            if usage is None:
+                complete = False
+                continue
+            frame_has_usage = True
+            for field in summed:
+                summed[field] += usage[field]
+            prompt = usage["total_prompt_input_tokens"]
             per_call_usage.append({
-                "call_index": usage_events,
-                "model": data.get("model"),
-                "input_tokens": c_in,
-                "output_tokens": c_out,
-                "cache_read_tokens": c_cr,
-                "cache_write_tokens": c_cw,
-                "thought_tokens": c_th,
-                "cache_read_ratio": round(c_cr / c_tot, 4) if c_tot > 0 else None,
+                "call_index": len(per_call_usage) + 1,
+                **usage,
+                "cache_read_ratio": round(usage["cached_read_tokens"] / prompt, 4)
+                if prompt > 0 else None,
             })
-        elif etype == "session.usage_record":
-            if usage_events == 0:
-                mm = data.get("modelMetrics")
-                if isinstance(mm, dict):
-                    for mk in mm:
-                        if isinstance(mk, str) and mk:
-                            models.add(mk)
-        elif etype == "assistant.message":
-            content = data.get("content")
-            if isinstance(content, str) and content.strip():
-                assistant_texts.append(content)
         elif etype == "tool.execution_start":
-            tname = str(data.get("toolName") or "")
+            tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
-            tool_calls.append({"toolName": tname, "has_args": bool(targs)})
             cmd_s = str(targs.get("command") or "")
             if "python" in cmd_s.lower():
                 python_executed = True
 
-    acp_usage = (acp_resp or {}).get("result", {}).get("usage") if isinstance(acp_resp, dict) else None
-    usage_source = "events_slice" if usage_events > 0 else "acp_response_usage"
-    if isinstance(acp_usage, dict) and usage_events == 0:
-        norm = telemetry.normalize_usage_payload(acp_usage)
-        input_tokens = norm["input_tokens"]
-        output_tokens = norm["output_tokens"]
-        cache_read_tokens = norm["cached_read_tokens"]
-        cache_write_tokens = norm["cached_write_tokens"]
-        thought_tokens = norm["thought_tokens"]
-
-    raw_usage = {
-        "input_tokens": input_tokens,
-        "cached_read_tokens": cache_read_tokens,
-        "cached_write_tokens": cache_write_tokens,
-        "output_tokens": output_tokens,
-        "thought_tokens": thought_tokens,
-        "total_tokens": input_tokens + output_tokens,
-    }
-    if input_tokens > 0 and cache_read_tokens <= input_tokens:
-        total_prompt_input = input_tokens
-    else:
-        total_prompt_input = input_tokens + cache_read_tokens
-    cache_read_ratio = (
-        round(cache_read_tokens / total_prompt_input, 4)
-        if total_prompt_input > 0
-        else None
-    )
+    result = (acp_resp or {}).get("result")
+    response_usage = result.get("usage") if isinstance(result, dict) else None
+    event_usage = summed if complete and closed and not active and per_call_usage else None
 
     return {
-        "served_models": sorted(models),
-        "usage_source": usage_source,
-        "usage_event_count": usage_events,
+        "served_models": sorted(models) if route_complete and closed and not active else [],
+        "usage_event_count": len(per_call_usage),
         "per_call_usage": per_call_usage,
-        "raw_usage": raw_usage,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cache_read_tokens": cache_read_tokens,
-        "cache_write_tokens": cache_write_tokens,
-        "thought_tokens": thought_tokens,
-        "total_prompt_input_tokens": total_prompt_input,
-        "cache_read_ratio": cache_read_ratio,
-        "acp_response_usage": acp_usage,
-        "tool_call_count": len(tool_calls),
-        "tool_names": [tc["toolName"] for tc in tool_calls],
+        "event_usage": event_usage,
+        "acp_response_usage": telemetry.normalize_usage_payload(
+            response_usage if isinstance(response_usage, dict) else None
+        ),
+        "tool_call_count": tool_call_count,
         "python_executed": python_executed,
-        "last_assistant_text": assistant_texts[-1] if assistant_texts else "",
     }
 
 
@@ -755,16 +727,11 @@ def _apply_turn_delta_to_summary(summary: dict[str, Any], turn_rec: dict[str, An
     summary["cache_write_tokens"] = turn_rec["delta_cached_write_tokens"]
     summary["output_tokens"] = turn_rec["delta_output_tokens"]
     summary["thought_tokens"] = turn_rec["delta_thought_tokens"]
+    summary["total_tokens"] = turn_rec["delta_total_tokens"]
     summary["total_prompt_input_tokens"] = turn_rec["delta_total_prompt_input_tokens"]
     summary["cache_read_ratio"] = turn_rec["delta_cache_read_ratio"]
-    summary["delta_input_tokens"] = turn_rec["delta_input_tokens"]
-    summary["delta_cached_read_tokens"] = turn_rec["delta_cached_read_tokens"]
-    summary["delta_cached_write_tokens"] = turn_rec["delta_cached_write_tokens"]
-    summary["delta_uncached_input_tokens"] = turn_rec["delta_uncached_input_tokens"]
-    summary["delta_output_tokens"] = turn_rec["delta_output_tokens"]
-    summary["delta_thought_tokens"] = turn_rec["delta_thought_tokens"]
-    summary["delta_cache_read_ratio"] = turn_rec["delta_cache_read_ratio"]
-    summary["delta_stage2_usd"] = turn_rec["delta_stage2_usd"]
+    summary["raw_usage"] = turn_rec["raw_usage"]
+    summary.update((key, value) for key, value in turn_rec.items() if key.startswith("delta_"))
 
 
 def build_episode_telemetry(
@@ -782,54 +749,25 @@ def build_episode_telemetry(
     ``"per_turn"`` accounting. Otherwise reconciles via ``reconcile_session_usage`` so
     session-cumulative ACP ``session/prompt`` payloads never double-count.
     """
-    t1_raw = turn1_summary.get("raw_usage") or turn1_summary.get("acp_response_usage") or turn1_summary
-    t2_raw = (
-        (turn2_summary.get("raw_usage") or turn2_summary.get("acp_response_usage") or turn2_summary)
-        if (turn2_executed and isinstance(turn2_summary, dict))
-        else None
+    summaries = [turn1_summary, turn2_summary or {}]
+    executed_flags = [True, turn2_executed]
+    use_events = accounting_mode in ("auto", "per_turn") and all(
+        not executed or summary.get("event_usage") is not None
+        for summary, executed in zip(summaries, executed_flags)
     )
-
-    effective_mode = accounting_mode
-    if accounting_mode == "auto":
-        t1_from_events = int(turn1_summary.get("usage_event_count") or 0) > 0
-        t2_from_events = (
-            not turn2_executed
-            or (isinstance(turn2_summary, dict) and int(turn2_summary.get("usage_event_count") or 0) > 0)
-        )
-        if t1_from_events and t2_from_events:
-            effective_mode = "per_turn"
-
-    if turn2_executed:
-        payloads = [t1_raw, t2_raw]
-        executed_flags = [True, True]
-    else:
-        payloads = [t1_raw, None]
-        executed_flags = [True, False]
-
-    return telemetry.reconcile_session_usage(
+    key = "event_usage" if use_events else "acp_response_usage"
+    payloads = [summary.get(key) if executed else None
+                for summary, executed in zip(summaries, executed_flags)]
+    receipt = telemetry.reconcile_session_usage(
         payloads,
-        accounting_mode=effective_mode,
+        accounting_mode="per_turn" if use_events else accounting_mode,
         pricing=pricing,
         executed_flags=executed_flags,
     )
-
-
-def _collect_turn_text_from_notifications(
-    notifications: list[tuple[int, dict[str, Any]]],
-    turn_index: int,
-) -> str:
-    chunks: list[str] = []
-    for t_idx, msg in notifications:
-        if t_idx != turn_index:
-            continue
-        if msg.get("method") != "session/update":
-            continue
-        upd = (msg.get("params") or {}).get("update") or {}
-        if upd.get("sessionUpdate") == "agent_message_chunk":
-            c = upd.get("content") or {}
-            if c.get("type") == "text" and isinstance(c.get("text"), str):
-                chunks.append(c["text"])
-    return "".join(chunks)
+    receipt["usage_source"] = (
+        "events_slice" if use_events else "acp_response_usage"
+    ) if receipt["reconciliation_verified"] else "incomplete"
+    return receipt
 
 
 def run_acp_episode(
@@ -844,13 +782,8 @@ def run_acp_episode(
     wall_clock_cap_s: float = DEFAULT_WALL_CLOCK_CAP_S,
     sub_deadline_cap_s: float = DEFAULT_SUB_DEADLINE_CAP_S,
     cancel_margin_s: float = DEFAULT_CANCEL_MARGIN_S,
-    manifest_budget_ms: float = DEFAULT_MANIFEST_BUDGET_MS,
-    mcp_attach_mode: str = "additional_mcp_config",
     usage_accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
     gh_config_dir: str | None = None,
-    turn2_prompt_override: Callable[[dict[str, Any], float], str] | None = None,
-    post_turn2_hook: Callable[[], None] | None = None,
-    force_time_left_s: float | None = None,
     out_receipt_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run one complete single-session ACP episode (default-OFF Turn-2 control baseline)."""
@@ -864,8 +797,9 @@ def run_acp_episode(
     verify_opt_in = mode in OPT_IN_VERIFY_MODES
 
     copilot_exe = find_copilot_exe()
+    mcp_script = _resolve_helper_file("task_container_mcp_v5.py").resolve()
+    readiness_path = _resolve_helper_file("readiness_check_v15a.py")
     token = get_personal_token(gh_config_dir)
-    mcp_script = _resolve_helper_file("task_container_mcp_v5.py")
 
     episode_t0 = time.monotonic()
     episode_started_epoch = time.time()
@@ -875,6 +809,7 @@ def run_acp_episode(
         toolbox,
         task_container,
         workdir,
+        readiness_path=readiness_path,
         started_epoch=episode_started_epoch,
         budget_sec=float(wall_clock_cap_s),
     )
@@ -882,7 +817,6 @@ def run_acp_episode(
     with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
         blind_cwd = os.path.join(tmp_root, "blind_cwd")
         cop_home = os.path.join(tmp_root, "copilot_home")
-        usage_file = os.path.join(tmp_root, "usage.json")
         mcp_cfg_path = os.path.join(tmp_root, "mcp.json")
         os.makedirs(blind_cwd, exist_ok=True)
         os.makedirs(cop_home, exist_ok=True)
@@ -926,9 +860,9 @@ def run_acp_episode(
             "--no-auto-update",
             "--disallow-temp-dir",
             "--sync-session=off",
+            "--additional-mcp-config",
+            f"@{mcp_cfg_path}",
         ]
-        if mcp_attach_mode == "additional_mcp_config":
-            cmd.extend(["--additional-mcp-config", f"@{mcp_cfg_path}"])
 
         client = ACPClient(
             cmd,
@@ -944,7 +878,6 @@ def run_acp_episode(
         turn1_cancel_lat: float | None = None
         turn1_elapsed_s = 0.0
         turn1_summary: dict[str, Any] = {}
-        turn1_text = ""
 
         interlude_readiness: dict[str, Any] = {}
         interlude_manifest: dict[str, Any] = {}
@@ -963,13 +896,13 @@ def run_acp_episode(
         turn2_sub_deadline_s: float | None = None
         turn2_margin_at_cancel_s: float | None = None
         turn2_summary: dict[str, Any] = {}
-        turn2_text = ""
 
         after_manifest: dict[str, Any] | None = None
         after_readiness: dict[str, Any] | None = None
         post_valid = True
         post_valid_reason = "not_applicable"
         rollback_applied = False
+        rollback_attempted = False
         rollback_receipt: dict[str, Any] | None = None
 
         try:
@@ -1000,17 +933,9 @@ def run_acp_episode(
                 stderr_hint = " | ".join(client.stderr_lines[-5:])
                 raise RuntimeError(f"ACP initialize error: {init_resp['error']} stderr={stderr_hint!r}")
 
-            session_mcp_servers: list[dict[str, Any]] = []
-            if mcp_attach_mode == "session_new":
-                session_mcp_servers = [{
-                    "name": "taskbox",
-                    "command": sys.executable,
-                    "args": [str(mcp_script)],
-                    "env": [{"name": k, "value": v} for k, v in mcp_env.items()],
-                }]
             new_resp = client.request(
                 "session/new",
-                {"cwd": blind_cwd, "mcpServers": session_mcp_servers},
+                {"cwd": blind_cwd, "mcpServers": []},
                 timeout_s=45.0,
             )
             if "error" in new_resp:
@@ -1025,21 +950,15 @@ def run_acp_episode(
             turn1_resp, turn1_status, turn1_cancel_lat = client.send_prompt(
                 session_id,
                 turn1_prompt,
-                turn_index=1,
                 timeout_s=t1_timeout,
             )
             turn1_elapsed_s = round(time.monotonic() - t1_start, 3)
 
             events_after_t1 = _read_session_events(cop_home, session_id)
-            t1_event_count = len(events_after_t1)
             turn1_summary = _summarize_events_slice(events_after_t1, turn1_resp)
-            turn1_text = (
-                turn1_summary.get("last_assistant_text")
-                or _collect_turn_text_from_notifications(client.notifications, 1)
-            )
 
             # Read-only host interlude (runs on both control and verify for matched telemetry)
-            if turn1_status == "ok":
+            if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
                 interlude_readiness = run_container_readiness(
                     toolbox,
@@ -1047,89 +966,110 @@ def run_acp_episode(
                     workdir,
                     tool_calls=int(turn1_summary.get("tool_call_count") or 0),
                 )
-                interlude_manifest = run_container_manifest(
-                    toolbox,
-                    task_container,
-                    workdir,
-                    budget_ms=manifest_budget_ms,
-                )
+                interlude_manifest = run_container_manifest(toolbox, task_container, workdir)
                 interlude_elapsed_ms = round((time.monotonic() - inter_t0) * 1000.0, 2)
 
-                actual_time_left_s = t_end - time.monotonic()
-                eff_time_left_s = (
-                    float(force_time_left_s)
-                    if force_time_left_s is not None
-                    else actual_time_left_s
-                )
                 if verify_opt_in:
                     trigger_bool, trigger_reason = wm.should_trigger_verification(
                         interlude_manifest,
-                        eff_time_left_s,
+                        t_end - time.monotonic(),
                         gate_turns_used,
                     )
-                else:
-                    trigger_bool, trigger_reason = False, "control_mode"
 
-                # Opt-in Turn 2 on EXACT SAME sessionId (never runs in default control mode)
-                if verify_opt_in and trigger_bool:
+                if trigger_bool:
                     snapshot_meta = run_container_snapshot(toolbox, task_container, workdir)
-                    raw_sub = min(float(sub_deadline_cap_s), eff_time_left_s - float(cancel_margin_s))
-                    turn2_sub_deadline_s = max(1.0, round(raw_sub, 3))
-                    if turn2_prompt_override is not None:
-                        t2_prompt = turn2_prompt_override(interlude_manifest, turn2_sub_deadline_s)
-                    else:
-                        t2_prompt = wm.build_verification_prompt(
-                            interlude_manifest, turn2_sub_deadline_s
-                        )
-
+                    if {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]} != {
+                        item["relpath"] for item in interlude_manifest["outputs"]
+                    }:
+                        raise RuntimeError("Pre-verification snapshot does not cover the interlude deliverables")
+                    turn1_events = _read_session_events(cop_home, session_id)
+                    turn1_summary = _summarize_events_slice(turn1_events, turn1_resp)
+                    time_left = t_end - time.monotonic()
+                    trigger_bool, trigger_reason = wm.should_trigger_verification(
+                        interlude_manifest, time_left, gate_turns_used
+                    )
+                    if turn1_summary["served_models"] != [model]:
+                        trigger_bool, trigger_reason = False, "turn1_model_unverified"
+                    remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
+                    if trigger_bool and remaining < 1:
+                        trigger_bool, trigger_reason = False, "insufficient_verification_budget"
+                if trigger_bool:
+                    t2_prompt = wm.build_verification_prompt(interlude_manifest, remaining)
+                    t2_start = time.monotonic()
+                    time_left = t_end - t2_start
+                    trigger_bool, trigger_reason = wm.should_trigger_verification(
+                        interlude_manifest, time_left, gate_turns_used
+                    )
+                    remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
+                    if trigger_bool and remaining < 1:
+                        trigger_bool, trigger_reason = False, "insufficient_verification_budget"
+                if trigger_bool:
+                    turn2_sub_deadline_s = remaining
                     turn2_executed = True
                     gate_turns_used += 1
                     turn2_session_id = session_id
-                    t2_start = time.monotonic()
-                    turn2_resp, turn2_status, turn2_cancel_lat = client.send_prompt(
-                        session_id,
-                        t2_prompt,
-                        turn_index=2,
-                        timeout_s=turn2_sub_deadline_s,
-                    )
-                    turn2_elapsed_s = round(time.monotonic() - t2_start, 3)
-                    if turn2_status == "cancelled":
-                        turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
-
-                    events_after_t2 = _read_session_events(cop_home, session_id)
-                    turn2_events = events_after_t2[t1_event_count:]
-                    turn2_summary = _summarize_events_slice(turn2_events, turn2_resp)
-                    turn2_text = (
-                        turn2_summary.get("last_assistant_text")
-                        or _collect_turn_text_from_notifications(client.notifications, 2)
-                    )
-
-                    if post_turn2_hook is not None:
-                        post_turn2_hook()
-
-                    total_tc = int(turn1_summary.get("tool_call_count") or 0) + int(
-                        turn2_summary.get("tool_call_count") or 0
-                    )
-                    after_readiness = run_container_readiness(
-                        toolbox, task_container, workdir, tool_calls=total_tc
-                    )
-                    after_manifest = run_container_manifest(
-                        toolbox, task_container, workdir, budget_ms=manifest_budget_ms
-                    )
-                    post_valid, post_valid_reason = wm.validate_post_turn2(
-                        interlude_manifest,
-                        after_manifest,
-                        after_readiness,
-                        turn2_status=turn2_status,
-                    )
-                    if not post_valid:
-                        rollback_receipt = run_container_rollback(
-                            toolbox, task_container, workdir
+                    post_valid, post_valid_reason = False, "post_validation_error"
+                    turn2_status = "error"
+                    try:
+                        turn2_resp, turn2_status, turn2_cancel_lat = client.send_prompt(
+                            session_id, t2_prompt, timeout_s=turn2_sub_deadline_s
                         )
-                        rollback_applied = True
+                        turn2_elapsed_s = round(time.monotonic() - t2_start, 3)
+                        if turn2_status == "cancelled":
+                            turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
+                        if client.close() is None:
+                            post_valid_reason = "acp_shutdown_unconfirmed"
+                        else:
+                            events = _read_session_events(cop_home, session_id)
+                            boundary = len(turn1_events)
+                            if events[:boundary] != turn1_events:
+                                turn1_summary = _summarize_events_slice([], turn1_resp)
+                                events = []
+                            turn2_summary = _summarize_events_slice(
+                                events[boundary:], turn2_resp, followup=True
+                            )
+                            if turn2_status != "ok":
+                                post_valid_reason = f"turn2_status_{turn2_status}"
+                            elif turn2_summary["served_models"] != [model]:
+                                post_valid_reason = "turn2_model_unverified"
+                            else:
+                                total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
+                                after_readiness = run_container_readiness(
+                                    toolbox, task_container, workdir, tool_calls=total_tc
+                                )
+                                after_manifest = run_container_manifest(toolbox, task_container, workdir)
+                                post_valid, reason = wm.validate_post_turn2(
+                                    interlude_manifest, after_manifest, after_readiness,
+                                    turn2_status=turn2_status,
+                                )
+                                post_valid_reason = reason.partition(":")[0]
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        post_valid_reason = "post_validation_error"
+            elif verify_opt_in:
+                trigger_reason = (
+                    "turn1_model_unverified" if turn1_status == "ok" else f"turn1_status_{turn1_status}"
+                )
         finally:
             acp_exit_code = client.close()
+            if turn2_executed and not post_valid and acp_exit_code is not None:
+                rollback_attempted = True
+                try:
+                    assert snapshot_meta is not None
+                    rollback = run_container_rollback(
+                        toolbox, task_container, workdir, expected_snapshot=snapshot_meta
+                    )
+                    rollback_applied = rollback.get("rollback_complete") is True
+                    rollback_receipt = {
+                        "restored_files_count": len(rollback["restored_files"]),
+                        "deleted_new_files_count": len(rollback["deleted_new_files"]),
+                        "failure_count": len(rollback["failures"]),
+                    }
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    rollback_applied = False
+                    rollback_receipt = {"error": "rollback_command_failed"}
 
+        if not turn2_executed:
+            turn1_summary = _summarize_events_slice(_read_session_events(cop_home, session_id), turn1_resp)
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
@@ -1142,13 +1082,6 @@ def run_acp_episode(
             _apply_turn_delta_to_summary(turn1_summary, turn1_tel)
         if turn2_executed and turn2_summary:
             _apply_turn_delta_to_summary(turn2_summary, turn2_tel)
-
-        usage_json_data = None
-        if os.path.isfile(usage_file) and os.path.getsize(usage_file) > 0:
-            try:
-                usage_json_data = json.loads(Path(usage_file).read_text(encoding="utf-8"))
-            except ValueError:
-                usage_json_data = None
 
         all_served_models = sorted(
             set(turn1_summary.get("served_models") or [])
@@ -1165,7 +1098,6 @@ def run_acp_episode(
             "timestamp_utc": utc_now(),
             "mode": mode,
             "turn2_opt_in": verify_opt_in,
-            "mcp_attach_mode": mcp_attach_mode,
             "requested_model": model,
             "requested_effort": effort,
             "agent_info": (init_resp.get("result") or {}).get("agentInfo"),
@@ -1188,14 +1120,9 @@ def run_acp_episode(
                 "status": turn1_status,
                 "elapsed_s": turn1_elapsed_s,
                 "cancel_latency_s": turn1_cancel_lat,
-                "stop_reason": (
-                    (turn1_resp or {}).get("result", {}).get("stopReason")
-                    if isinstance(turn1_resp, dict)
-                    else None
-                ),
+                "stop_reason": _stop_reason(turn1_resp),
                 "summary": turn1_summary,
                 "telemetry": turn1_tel,
-                "response_text": turn1_text,
             },
             "interlude": {
                 "host_roundtrip_ms": interlude_elapsed_ms,
@@ -1216,24 +1143,18 @@ def run_acp_episode(
                 "elapsed_s": turn2_elapsed_s,
                 "cancel_latency_s": turn2_cancel_lat,
                 "margin_before_wall_cap_s": turn2_margin_at_cancel_s,
-                "stop_reason": (
-                    (turn2_resp or {}).get("result", {}).get("stopReason")
-                    if isinstance(turn2_resp, dict)
-                    else None
-                ),
+                "stop_reason": _stop_reason(turn2_resp),
                 "summary": turn2_summary,
                 "telemetry": turn2_tel,
-                "response_text": turn2_text,
             },
             "post_turn2": {
                 "validated": post_valid,
                 "reason": post_valid_reason,
+                "rollback_attempted": rollback_attempted,
                 "rollback_applied": rollback_applied,
                 "rollback_receipt": rollback_receipt,
                 "after_readiness_passed": (after_readiness or {}).get("passed") if after_readiness else None,
             },
-            "usage_output_file_written": usage_json_data is not None,
-            "stderr_tail": client.stderr_lines[-20:],
         }
 
         if out_receipt_path is not None:
@@ -1257,12 +1178,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--wall-clock-cap-s", type=float, default=DEFAULT_WALL_CLOCK_CAP_S)
     ap.add_argument("--sub-deadline-cap-s", type=float, default=DEFAULT_SUB_DEADLINE_CAP_S)
     ap.add_argument("--cancel-margin-s", type=float, default=DEFAULT_CANCEL_MARGIN_S)
-    ap.add_argument("--manifest-budget-ms", type=float, default=DEFAULT_MANIFEST_BUDGET_MS)
-    ap.add_argument(
-        "--mcp-attach-mode",
-        choices=("additional_mcp_config", "session_new"),
-        default="additional_mcp_config",
-    )
     ap.add_argument(
         "--usage-accounting-mode",
         choices=telemetry.VALID_ACCOUNTING_MODES,
@@ -1287,8 +1202,6 @@ def main(argv: list[str] | None = None) -> int:
         wall_clock_cap_s=args.wall_clock_cap_s,
         sub_deadline_cap_s=args.sub_deadline_cap_s,
         cancel_margin_s=args.cancel_margin_s,
-        manifest_budget_ms=args.manifest_budget_ms,
-        mcp_attach_mode=args.mcp_attach_mode,
         usage_accounting_mode=args.usage_accounting_mode,
         gh_config_dir=args.gh_config_dir,
         out_receipt_path=Path(args.out_receipt) if args.out_receipt else None,
@@ -1303,9 +1216,12 @@ def main(argv: list[str] | None = None) -> int:
         "turn2_executed": receipt["turn2"]["executed"],
         "turn2_status": receipt["turn2"]["status"],
         "added_token_cost_pct": receipt["telemetry"]["added_token_cost_pct"],
+        "rollback_attempted": receipt["post_turn2"]["rollback_attempted"],
         "rollback_applied": receipt["post_turn2"]["rollback_applied"],
     }, indent=2))
-    return 0 if receipt["served_model_verified_chk2"] else 1
+    post = receipt["post_turn2"]
+    ok = receipt["served_model_verified_chk2"] and receipt["turn1"]["status"] == "ok"
+    return 0 if ok and (post["validated"] or post["rollback_applied"]) else 1
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-16 (offline CI follow-up).**
+**Last updated: 2026-12-16 (offline ACP telemetry review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -24,6 +24,9 @@ Issues; each work item below becomes one Issue when it starts.
   pilot design below.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
+- **ACP practice tooling:** [isolated driver and telemetry](../tools/acp/README.md)
+  reconcile usage on one basis and keep workspace verification opt-in. The
+  external helper bundle and all live-use gates still apply.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -365,3 +368,5 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   scripted-model exhaustion with regression coverage. Updated
   [offline test usage](../README.md#how-to-run-things). No readiness gate changed
   or evaluation run executed.
+- 2026-12-16: isolated ACP review tightened usage attribution, Turn-2 admission,
+  rollback, and receipt content. No readiness gate changed or evaluation run executed.
