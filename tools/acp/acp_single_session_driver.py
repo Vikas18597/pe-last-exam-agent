@@ -14,6 +14,7 @@ import argparse
 import base64
 import datetime
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -184,6 +185,31 @@ def _docker_exec_in_task(
     )
 
 
+_INSTALL_HELPERS = """\
+import base64, json, os, pathlib, stat, sys, tempfile
+
+def matches(path, content):
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return False
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        with os.fdopen(fd, 'rb') as handle:
+            current = os.fstat(handle.fileno())
+            return (stat.S_ISREG(current.st_mode) and os.path.samestat(before, current)
+                    and handle.read(len(content) + 1) == content
+                    and os.path.samestat(current, path.lstat()))
+    except OSError:
+        return False
+
+def install(stage, path, content):
+    pending = stage / 'pending'
+    pending.write_bytes(content)
+    os.replace(pending, path)
+"""
+
+
 def inject_container_helpers(
     toolbox: str,
     task_container: str,
@@ -206,46 +232,51 @@ def inject_container_helpers(
     rc_bytes = readiness_path.read_bytes()
     wm_bytes = wm_path.read_bytes()
 
-    boot_script = (
-        "import base64, hashlib, json, pathlib, sys\n"
-        "d = json.loads(sys.stdin.read())\n"
-        "for key, dest in [('peg_b64', '/tmp/pre_exit_gate.py'), "
-        "('rc_b64', '/tmp/readiness_check_v15a.py'), "
-        "('wm_b64', '/tmp/workspace_manifest.py')]:\n"
-        "    pathlib.Path(dest).write_bytes(base64.b64decode(d[key]))\n"
-        "pathlib.Path('/tmp/.fm_tool_calls').write_text('0\\n', encoding='utf-8')\n"
-        "sys.path.insert(0, '/tmp')\n"
-        "import readiness_check_v15a as rc_mod\n"
-        "import workspace_manifest as wm_mod\n"
-        "rc_mod.build_boot_manifest(\n"
-        "    d['workdir'],\n"
-        "    out_path='/tmp/.fm_boot_manifest.json',\n"
-        "    started_epoch=float(d['started_epoch']),\n"
-        "    budget_sec=float(d['budget_sec']),\n"
-        "    pre_exit_gate_path='/tmp/pre_exit_gate.py',\n"
-        ")\n"
-        "init_snap = wm_mod.capture_initial_snapshot(d['workdir'])\n"
-        "pathlib.Path('/tmp/.fm_w16_initial_snapshot.json').write_text(\n"
-        "    json.dumps(init_snap, sort_keys=True) + '\\n', encoding='utf-8'\n"
-        ")\n"
-        "print(json.dumps({\n"
-        "    'ok': True,\n"
-        "    'pre_exit_gate_sha256': hashlib.sha256(pathlib.Path('/tmp/pre_exit_gate.py').read_bytes()).hexdigest(),\n"
-        "    'readiness_sha256': hashlib.sha256(pathlib.Path('/tmp/readiness_check_v15a.py').read_bytes()).hexdigest(),\n"
-        "    'workspace_manifest_sha256': hashlib.sha256(pathlib.Path('/tmp/workspace_manifest.py').read_bytes()).hexdigest(),\n"
-        "    'initial_inventory_complete': init_snap['inventory_complete'],\n"
-        "    'initial_files_count': len(init_snap['files']) if init_snap['inventory_complete'] else None,\n"
-        "    'boot_manifest_b64': base64.b64encode(pathlib.Path('/tmp/.fm_boot_manifest.json').read_bytes()).decode('ascii'),\n"
-        "    'initial_snapshot_b64': base64.b64encode(pathlib.Path('/tmp/.fm_w16_initial_snapshot.json').read_bytes()).decode('ascii'),\n"
-        "}))\n"
+    boot_script = _INSTALL_HELPERS + r"""
+import hashlib
+
+d = json.load(sys.stdin)
+target = pathlib.Path('/tmp')
+with tempfile.TemporaryDirectory(dir=target) as tmp:
+    stage = pathlib.Path(tmp)
+    helpers = {name: base64.b64decode(encoded) for name, encoded in d['helpers'].items()}
+    for name, content in helpers.items():
+        (stage / name).write_bytes(content)
+        install(stage, target / name, content)
+    install(stage, target / '.fm_tool_calls', b'0\n')
+    sys.path.insert(0, tmp)
+    import readiness_check_v15a as rc_mod
+    import workspace_manifest as wm_mod
+
+    boot_path = stage / '.fm_boot_manifest.json'
+    rc_mod.build_boot_manifest(
+        d['workdir'], out_path=str(boot_path),
+        started_epoch=float(d['started_epoch']), budget_sec=float(d['budget_sec']),
+        pre_exit_gate_path=str(target / 'pre_exit_gate.py'),
     )
-    peg_b64 = base64.b64encode(peg_bytes).decode("ascii")
-    rc_b64 = base64.b64encode(rc_bytes).decode("ascii")
-    wm_b64 = base64.b64encode(wm_bytes).decode("ascii")
+    initial = wm_mod.capture_initial_snapshot(d['workdir'])
+    boot = boot_path.read_bytes()
+    initial_bytes = (json.dumps(initial, sort_keys=True) + '\n').encode('utf-8')
+    install(stage, target / boot_path.name, boot)
+    install(stage, target / '.fm_w16_initial_snapshot.json', initial_bytes)
+    print(json.dumps({
+        'ok': True,
+        'pre_exit_gate_sha256': hashlib.sha256(helpers['pre_exit_gate.py']).hexdigest(),
+        'readiness_sha256': hashlib.sha256(helpers['readiness_check_v15a.py']).hexdigest(),
+        'workspace_manifest_sha256': hashlib.sha256(helpers['workspace_manifest.py']).hexdigest(),
+        'initial_inventory_complete': initial['inventory_complete'],
+        'initial_files_count': len(initial['files']) if initial['inventory_complete'] else None,
+        'boot_manifest_b64': base64.b64encode(boot).decode('ascii'),
+        'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
+    }))
+"""
+    helpers = {
+        "pre_exit_gate.py": base64.b64encode(peg_bytes).decode("ascii"),
+        "readiness_check_v15a.py": base64.b64encode(rc_bytes).decode("ascii"),
+        "workspace_manifest.py": base64.b64encode(wm_bytes).decode("ascii"),
+    }
     envelope = json.dumps({
-        "peg_b64": peg_b64,
-        "rc_b64": rc_b64,
-        "wm_b64": wm_b64,
+        "helpers": helpers,
         "workdir": workdir,
         "started_epoch": started_epoch,
         "budget_sec": budget_sec,
@@ -254,25 +285,18 @@ def inject_container_helpers(
         toolbox,
         task_container,
         workdir,
-        ["python3", "-c", boot_script],
+        ["python3", "-I", "-c", boot_script],
         stdin_text=envelope,
         timeout_s=45,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container boot injection failed rc={proc.returncode}: {proc.stderr[:400]}")
     boot_info = json.loads(proc.stdout.strip().splitlines()[-1])
-    host_backup: dict[str, str] = {
-        "/tmp/pre_exit_gate.py": peg_b64,
-        "/tmp/readiness_check_v15a.py": rc_b64,
-        "/tmp/workspace_manifest.py": wm_b64,
+    boot_info["_host_backup"] = {
+        **{f"/tmp/{name}": encoded for name, encoded in helpers.items()},
+        "/tmp/.fm_boot_manifest.json": boot_info.pop("boot_manifest_b64"),
+        "/tmp/.fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
     }
-    boot_manifest_b64 = boot_info.pop("boot_manifest_b64", None)
-    if isinstance(boot_manifest_b64, str):
-        host_backup["/tmp/.fm_boot_manifest.json"] = boot_manifest_b64
-    initial_snapshot_b64 = boot_info.pop("initial_snapshot_b64", None)
-    if isinstance(initial_snapshot_b64, str):
-        host_backup["/tmp/.fm_w16_initial_snapshot.json"] = initial_snapshot_b64
-    boot_info["_host_backup"] = host_backup
     return boot_info
 
 
@@ -285,37 +309,26 @@ def ensure_container_helpers(
     """Idempotently restore any deleted or altered /tmp helper scripts and boot state."""
     if not host_backup:
         return {"restored": [], "present": []}
-    restore_script = (
-        "import base64, json, os, pathlib, shutil, stat, sys\n"
-        "files = json.loads(sys.stdin.read())\n"
-        "restored, present = [], []\n"
-        "for dest, b64 in files.items():\n"
-        "    p = pathlib.Path(dest)\n"
-        "    expected = base64.b64decode(b64)\n"
-        "    try:\n"
-        "        st = p.lstat()\n"
-        "        ok = stat.S_ISREG(st.st_mode) and p.read_bytes() == expected\n"
-        "    except OSError:\n"
-        "        ok = False\n"
-        "    if ok:\n"
-        "        present.append(dest)\n"
-        "    else:\n"
-        "        if os.path.lexists(p):\n"
-        "            st = p.lstat()\n"
-        "            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):\n"
-        "                shutil.rmtree(p)\n"
-        "            else:\n"
-        "                p.unlink()\n"
-        "        p.parent.mkdir(parents=True, exist_ok=True)\n"
-        "        p.write_bytes(expected)\n"
-        "        restored.append(dest)\n"
-        "print(json.dumps({'restored': restored, 'present': present}))\n"
-    )
+    restore_script = _INSTALL_HELPERS + """
+files = json.load(sys.stdin)
+restored, present = [], []
+with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+    stage = pathlib.Path(tmp)
+    for dest, b64 in files.items():
+        path = pathlib.Path(dest)
+        expected = base64.b64decode(b64)
+        if matches(path, expected):
+            present.append(dest)
+        else:
+            install(stage, path, expected)
+            restored.append(dest)
+print(json.dumps({'restored': restored, 'present': present}))
+"""
     proc = _docker_exec_in_task(
         toolbox,
         task_container,
         workdir,
-        ["python3", "-c", restore_script],
+        ["python3", "-I", "-c", restore_script],
         stdin_text=json.dumps(host_backup),
         timeout_s=30,
     )
@@ -389,8 +402,6 @@ def run_container_snapshot(
     task_container: str,
     workdir: str,
     snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
-    *,
-    read_only: bool = True,
 ) -> dict[str, Any]:
     cmd = [
         "python3",
@@ -404,8 +415,6 @@ def run_container_snapshot(
         "--snapshot-dir",
         snapshot_dir,
     ]
-    if read_only:
-        cmd.append("--read-only")
     proc = _docker_exec_in_task(
         toolbox,
         task_container,
@@ -415,7 +424,13 @@ def run_container_snapshot(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Container snapshot failed rc={proc.returncode}: {proc.stderr[:300]}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+    identity = receipt.get("snapshot_identity") if isinstance(receipt, dict) else None
+    if not isinstance(identity, list) or len(identity) != 2 or any(
+        type(part) is not int or part < 0 for part in identity
+    ):
+        raise ValueError("Container snapshot did not return its directory identity")
+    return receipt
 
 
 def run_container_rollback(
@@ -456,55 +471,31 @@ def cleanup_container_snapshot(
     toolbox: str,
     task_container: str,
     workdir: str,
+    *,
+    identity: list[int],
     snapshot_dir: str = DEFAULT_SNAPSHOT_DIR,
 ) -> bool:
-    """Best-effort removal of the container Turn-1 snapshot directory (including read-only files)."""
     cleanup_script = (
-        "import json, os, pathlib, shutil, stat, sys\n"
-        "p = pathlib.Path(sys.argv[1])\n"
-        "if not os.path.lexists(p):\n"
-        "    print(json.dumps({'removed': False}))\n"
-        "    raise SystemExit(0)\n"
-        "st_root = p.lstat()\n"
-        "if stat.S_ISLNK(st_root.st_mode):\n"
-        "    print(json.dumps({'removed': False}))\n"
-        "    raise SystemExit(1)\n"
-        "try:\n"
-        "    os.chmod(p, stat.S_IMODE(st_root.st_mode) | 0o700)\n"
-        "except OSError:\n"
-        "    pass\n"
-        "for dp, dirs, files in os.walk(p, topdown=True, followlinks=False):\n"
-        "    root = pathlib.Path(dp)\n"
-        "    for d in dirs:\n"
-        "        try:\n"
-        "            st = (root / d).lstat()\n"
-        "            if not stat.S_ISLNK(st.st_mode):\n"
-        "                os.chmod(root / d, stat.S_IMODE(st.st_mode) | 0o700)\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "    for f in files:\n"
-        "        try:\n"
-        "            st = (root / f).lstat()\n"
-        "            if not stat.S_ISLNK(st.st_mode):\n"
-        "                os.chmod(root / f, stat.S_IMODE(st.st_mode) | 0o200)\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "shutil.rmtree(p)\n"
-        "print(json.dumps({'removed': True}))\n"
+        "import json, os, shutil, stat, sys\n"
+        "from contextlib import ExitStack\n"
+        "from pathlib import Path\n"
+        + inspect.getsource(wm._remove_owned_snapshot)
+        + "\nprint(json.dumps({'removed': _remove_owned_snapshot(Path(sys.argv[1]), json.load(sys.stdin))}))\n"
     )
     proc = _docker_exec_in_task(
         toolbox,
         task_container,
         workdir,
-        ["python3", "-c", cleanup_script, snapshot_dir],
+        ["python3", "-I", "-c", cleanup_script, snapshot_dir],
+        stdin_text=json.dumps(identity),
         timeout_s=30,
     )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return False
-    try:
-        return bool(json.loads(proc.stdout.strip().splitlines()[-1]).get("removed"))
-    except (ValueError, AttributeError):
-        return False
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container snapshot cleanup failed rc={proc.returncode}: {proc.stderr[-300:].strip()}")
+    receipt = json.loads(proc.stdout.strip())
+    if not isinstance(receipt, dict) or type(receipt.get("removed")) is not bool:
+        raise ValueError("Invalid container snapshot cleanup receipt")
+    return receipt["removed"]
 
 
 class ACPClient:
@@ -982,7 +973,7 @@ def build_episode_telemetry(
 
     calls_by_turn = [s["per_call_usage"] for s in executed_summaries]
     calls = [call for turn in calls_by_turn for call in turn]
-    derived_calls = iter(telemetry._with_derived_counters(calls))
+    derived_calls = iter(telemetry._with_derived_counters(calls, complete_missing_totals=True))
     reported_events: list[dict[str, int | None] | None] = []
     event_usage: list[dict[str, int | None] | None] = []
     for turn in calls_by_turn:
@@ -995,7 +986,7 @@ def build_episode_telemetry(
             totals[field] = sum(values)
         event_usage.append(totals)
         reported_events.append({
-            field: totals[field] if turn[0][field] is not None else None
+            field: totals[field] if all(call[field] is not None for call in turn) else None
             for field in turn[0] if field != "call_index"
         })
 
@@ -1150,8 +1141,8 @@ def run_acp_episode(
         trigger_bool = False
         trigger_reason = "control_mode"
         gate_turns_used = 0
-        snapshot_attempted = False
         snapshot_meta: dict[str, Any] | None = None
+        snapshot_cleanup = "not_needed"
 
         turn2_executed = False
         turn2_session_id = ""
@@ -1247,7 +1238,6 @@ def run_acp_episode(
                 if trigger_bool:
                     if host_backup:
                         ensure_container_helpers(toolbox, task_container, workdir, host_backup)
-                    snapshot_attempted = True
                     snapshot_meta = run_container_snapshot(toolbox, task_container, workdir)
                     if {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]} != {
                         item["relpath"] for item in interlude_manifest["outputs"]
@@ -1342,11 +1332,14 @@ def run_acp_episode(
                         rollback_applied = False
                         rollback_receipt = {"error": "rollback_command_failed"}
             finally:
-                if (snapshot_meta is not None or snapshot_attempted) and host_backup:
+                if snapshot_meta is not None:
                     try:
-                        cleanup_container_snapshot(toolbox, task_container, workdir)
-                    except (OSError, RuntimeError, subprocess.SubprocessError):
-                        pass
+                        removed = cleanup_container_snapshot(
+                            toolbox, task_container, workdir, identity=snapshot_meta["snapshot_identity"]
+                        )
+                        snapshot_cleanup = "removed" if removed else "already_absent"
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        snapshot_cleanup = "failed"
 
         if not turn2_executed:
             turn1_summary = _summarize_events_slice(_read_session_events(cop_home, session_id), turn1_resp)
@@ -1418,6 +1411,7 @@ def run_acp_episode(
                 "trigger_reason": trigger_reason,
                 "gate_turns_used": gate_turns_used,
                 "snapshot_outputs_count": len((snapshot_meta or {}).get("snapshotted_outputs") or []),
+                "snapshot_cleanup": snapshot_cleanup,
             },
             "turn2": {
                 "executed": turn2_executed,

@@ -807,7 +807,10 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             nonlocal offset
             snapshot_calls.append(1)
             offset += snapshot_delay
-            return wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap)
+            return wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap, read_only=True)
+
+        def _local_cleanup(_tb, _tc, _wd, *, identity):
+            return wm._remove_owned_snapshot(snap_dir, identity)
 
         def _local_rollback(_tb, _tc, _wd, *, expected_snapshot):
             return wm.rollback_outputs(ws, snap_dir, expected_snapshot=expected_snapshot)
@@ -838,6 +841,7 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             mock.patch.object(driver, "run_container_manifest", side_effect=_local_manifest),
             mock.patch.object(driver, "run_container_snapshot", side_effect=_local_snapshot),
             mock.patch.object(driver, "run_container_rollback", side_effect=_local_rollback),
+            mock.patch.object(driver, "cleanup_container_snapshot", side_effect=_local_cleanup),
             mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
             mock.patch.object(orig_acp_client, "send_prompt", autospec=True,
                               side_effect=orig_acp_client.send_prompt) as send_prompt,
@@ -1560,6 +1564,31 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
 class TestAcpReliabilityFixes(unittest.TestCase):
     """Regression tests for Copilot CLI >=1.0.127 usage_record parsing and /tmp helper/snapshot hardening."""
 
+    def test_mixed_usage_event_totals_match_total_only_checkpoint(self) -> None:
+        model = "gemini-4-hydrogen"
+        common = {"model": model, "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0}
+        legacy = {"type": "assistant.usage", "data": {**common, "inputTokens": 100, "outputTokens": 10}}
+        current = {"type": "session.usage_record", "data": {"usage": {
+            **common, "inputTokens": 200, "outputTokens": 20,
+            "copilotUsage": {"tokenDetails": [
+                {"tokenType": "input", "tokenCount": 200},
+                {"tokenType": "cache_read", "tokenCount": 0},
+                {"tokenType": "output", "tokenCount": 20},
+            ]},
+        }}}
+        for calls in ((legacy, current), (current, legacy)):
+            with self.subTest(first=calls[0]["type"]):
+                summary = driver._summarize_events_slice([
+                    {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                    *calls,
+                    {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+                ], {"result": {"usage": {"totalTokens": 330}}})
+                episode = driver.build_episode_telemetry(summary, None, turn2_executed=False)
+                self.assertEqual(summary["served_models"], [model])
+                self.assertEqual(episode["usage_source"], "events_slice")
+                self.assertEqual(episode["session_total_tokens"], 330)
+                self.assertIsNone(episode["turns"][0]["raw_usage"]["total_tokens"])
+
     def test_usage_record_1_0_127_multi_turn_per_turn_reconciliation(self) -> None:
         model = "gemini-4-hydrogen"
         t1_events = [
@@ -1758,6 +1787,49 @@ class TestAcpReliabilityFixes(unittest.TestCase):
         legacy = [{"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}]
         self.assertEqual(driver._summarize_events_slice(legacy, None)["served_models"], [model])
 
+    def _link_or_hardlink(self, link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror not in (5, 1314):
+                raise
+            os.link(target, link)
+
+    def _run_local_command(self, cmd, fake_tmp, snap_dir, *, stdin_text=None, timeout_s=30):
+        mapped = list(cmd[1:])
+        for i, arg in enumerate(mapped):
+            if arg == "/var/tmp/.fm_w16_snapshot":
+                mapped[i] = str(snap_dir)
+            elif arg.startswith("/tmp/") and arg.count("/") == 2:
+                mapped[i] = str(fake_tmp / arg.rsplit("/", 1)[1])
+        if "-c" in mapped:
+            i = mapped.index("-c") + 1
+            mapped[i] = mapped[i].replace("/tmp", fake_tmp.as_posix())
+            payload = json.loads(stdin_text)
+            if isinstance(payload, dict):
+                stdin_text = json.dumps({
+                    fake_tmp.as_posix() + key[4:] if key.startswith("/tmp/") else key: value
+                    for key, value in payload.items()
+                })
+        return subprocess.run(
+            [sys.executable, *mapped],
+            input=stdin_text,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=timeout_s,
+        )
+
+    def _write_readiness_stub(self, path: Path) -> None:
+        path.write_text(
+            "import json, pathlib\n"
+            "def build_boot_manifest(workdir, *, out_path, started_epoch, budget_sec, pre_exit_gate_path):\n"
+            "    pathlib.Path(out_path).write_text(json.dumps({'workdir': workdir, 'budget_sec': budget_sec}) + '\\n', encoding='utf-8')\n"
+            "if __name__ == '__main__':\n"
+            "    print(json.dumps({'passed': True, 'telemetry': {'check_wall_ms': 1.0}}))\n",
+            encoding="utf-8",
+        )
+
     def test_inject_and_ensure_container_helpers_restores_after_tmp_wipe(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -1766,28 +1838,22 @@ class TestAcpReliabilityFixes(unittest.TestCase):
             fake_tmp.mkdir()
             fake_ws.mkdir()
             (fake_ws / "input.csv").write_text("k,v\na,1\n", encoding="utf-8")
+            victim = root / "caller.txt"
+            victim.write_bytes(b"caller data")
+            names = (
+                "pre_exit_gate.py", "readiness_check_v15a.py", "workspace_manifest.py",
+                ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+            )
+            for name in (*names, ".fm_tool_calls"):
+                self._link_or_hardlink(fake_tmp / name, victim)
 
             def _run_remapped(toolbox, container, workdir, cmd, *, stdin_text=None, timeout_s=30):
-                self.assertEqual(cmd[:2], ["python3", "-c"])
-                script = cmd[2].replace("/tmp", fake_tmp.as_posix())
-                mapped_stdin = stdin_text
-                if mapped_stdin is not None:
-                    mapped_stdin = mapped_stdin.replace("/tmp/", fake_tmp.as_posix() + "/")
-                return subprocess.run(
-                    [sys.executable, "-c", script],
-                    input=mapped_stdin,
-                    text=True,
-                    capture_output=True,
-                    timeout=timeout_s,
+                return self._run_local_command(
+                    cmd, fake_tmp, root / "snap", stdin_text=stdin_text, timeout_s=timeout_s
                 )
 
             readiness_path = root / "readiness_check_v15a.py"
-            readiness_path.write_text(
-                "import json, pathlib\n"
-                "def build_boot_manifest(workdir, *, out_path, started_epoch, budget_sec, pre_exit_gate_path):\n"
-                "    pathlib.Path(out_path).write_text(json.dumps({'workdir': workdir, 'budget_sec': budget_sec}) + '\\n', encoding='utf-8')\n",
-                encoding="utf-8",
-            )
+            self._write_readiness_stub(readiness_path)
             with mock.patch.object(driver, "_docker_exec_in_task", side_effect=_run_remapped):
                 boot_info = driver.inject_container_helpers(
                     "ple-practice",
@@ -1801,14 +1867,10 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                 self.assertNotIn("boot_manifest_b64", boot_info)
                 self.assertNotIn("initial_snapshot_b64", boot_info)
                 host_backup = boot_info.pop("_host_backup")
-                expected_keys = {
-                    "/tmp/pre_exit_gate.py",
-                    "/tmp/readiness_check_v15a.py",
-                    "/tmp/workspace_manifest.py",
-                    "/tmp/.fm_boot_manifest.json",
-                    "/tmp/.fm_w16_initial_snapshot.json",
-                }
+                expected_keys = {f"/tmp/{name}" for name in names}
                 self.assertEqual(set(host_backup.keys()), expected_keys)
+                self.assertEqual(victim.read_bytes(), b"caller data")
+                self.assertEqual((fake_tmp / ".fm_tool_calls").read_bytes(), b"0\n")
                 originals = {
                     k: (fake_tmp / Path(k).name).read_bytes() for k in expected_keys
                 }
@@ -1820,14 +1882,17 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                     else:
                         p.unlink()
                 (fake_tmp / "workspace_manifest.py").write_bytes(b"corrupted")
+                self._link_or_hardlink(fake_tmp / ".fm_boot_manifest.json", victim)
 
                 restored = driver.ensure_container_helpers(
                     "ple-practice", "task-c", str(fake_ws), host_backup
                 )
                 self.assertEqual(len(restored["restored"]), 5)
                 self.assertEqual(restored["present"], [])
+                self.assertEqual(victim.read_bytes(), b"caller data")
                 for k, orig_bytes in originals.items():
                     self.assertEqual((fake_tmp / Path(k).name).read_bytes(), orig_bytes)
+                    self.assertFalse((fake_tmp / Path(k).name).is_symlink())
 
                 # Idempotent second call restores nothing.
                 second = driver.ensure_container_helpers(
@@ -1837,89 +1902,133 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                 self.assertEqual(len(second["present"]), 5)
 
     def test_episode_restores_helpers_and_cleans_snapshot_in_control_and_verify(self) -> None:
-        fake_backup = {"/tmp/workspace_manifest.py": "cGFzcwo="}
-
-        for mode, expect_rollback in (("control", False), ("verify", True)):
-            with self.subTest(mode=mode):
+        for mode, scenario in (
+            ("control", "normal"), ("verify", "normal"), ("verify", "cleanup_timeout"),
+            ("verify", "foreign"), ("verify", "foreign_snapshot"),
+        ):
+            cleanup_timeout = scenario == "cleanup_timeout"
+            with self.subTest(mode=mode, scenario=scenario):
                 with tempfile.TemporaryDirectory() as td:
-                    root = Path(td)
+                    root = Path(td).resolve()
                     ws = root / "ws"
-                    snap_dir = root / "snap"
+                    fake_tmp = root / "tmp"
+                    fake_tmp.mkdir()
+                    snap_dir = root / "var" / "tmp" / ".fm_w16_snapshot"
                     (ws / "output").mkdir(parents=True)
                     (ws / "input.csv").write_text("k,v\na,1\n", encoding="utf-8")
-                    init_snap = wm.capture_initial_snapshot(ws)
-                    (ws / "output" / "deliverable.csv").write_text("id,v\nA,1\n", encoding="utf-8")
-
-                    def _boot(*_a, **_kw):
-                        return {"ok": True, "_host_backup": dict(fake_backup)}
-
-                    ensure_calls: list[dict[str, str]] = []
-                    cleanup_calls: list[str] = []
-
-                    def _ensure(_tb, _tc, _wd, backup):
-                        ensure_calls.append(dict(backup))
-                        return {"restored": list(backup.keys()), "present": []}
-
-                    def _cleanup(_tb, _tc, _wd, snapshot_dir=driver.DEFAULT_SNAPSHOT_DIR):
-                        cleanup_calls.append(snapshot_dir)
-                        return wm.cleanup_snapshot(snap_dir)
-
-                    def _local_manifest(_tb, _tc, _wd):
-                        return wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
-
-                    def _local_snapshot(_tb, _tc, _wd, snapshot_dir=driver.DEFAULT_SNAPSHOT_DIR):
-                        return wm.snapshot_outputs(
-                            ws, snap_dir, initial_snapshot=init_snap, read_only=True
-                        )
-
-                    def _local_rollback(_tb, _tc, _wd, *, expected_snapshot):
-                        return wm.rollback_outputs(
-                            ws, snap_dir, expected_snapshot=expected_snapshot
-                        )
-
+                    delivered = ws / "output" / "deliverable.csv"
                     helper_dir = root / "helpers"
                     helper_dir.mkdir()
                     (helper_dir / "task_container_mcp_v5.py").write_text("# stub\n", encoding="utf-8")
-                    (helper_dir / "readiness_check_v15a.py").write_text("# stub\n", encoding="utf-8")
+                    self._write_readiness_stub(helper_dir / "readiness_check_v15a.py")
+                    phases = []
+                    boot_files = {}
+                    caller = snap_dir.parent / "caller.txt"
+                    caller.parent.mkdir(parents=True)
+                    caller.write_bytes(b"keep")
+                    if scenario.startswith("foreign"):
+                        if scenario == "foreign_snapshot":
+                            delivered.write_bytes(b"prior run")
+                            wm.snapshot_outputs(ws, snap_dir)
+                            delivered.unlink()
+                        inside = snap_dir / "caller" / "keep.txt"
+                        inside.parent.mkdir(parents=True)
+                        inside.write_bytes(b"keep inside")
 
-                    with mock.patch.dict(os.environ, {"PLE_ACP_HELPER_DIR": str(helper_dir)}), \
-                        mock.patch.object(driver, "inject_container_helpers", side_effect=_boot), \
-                        mock.patch.object(driver, "ensure_container_helpers", side_effect=_ensure), \
-                        mock.patch.object(driver, "cleanup_container_snapshot", side_effect=_cleanup), \
-                        mock.patch.object(driver, "run_container_readiness", return_value={"passed": True, "telemetry": {"check_wall_ms": 1.0}}), \
-                        mock.patch.object(driver, "run_container_manifest", side_effect=_local_manifest), \
-                        mock.patch.object(driver, "run_container_snapshot", side_effect=_local_snapshot), \
-                        mock.patch.object(driver, "run_container_rollback", side_effect=_local_rollback), \
-                        mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable), \
-                        mock.patch.object(driver, "get_personal_token", return_value="fake-token"):
+                    def corrupt():
+                        for path in boot_files:
+                            path.write_bytes(b"corrupted")
+
+                    def on_turn(turn):
+                        if turn == 1:
+                            delivered.write_bytes(b"id,v\nA,1\n")
+                        corrupt()
+
+                    def run_local(_tb, _tc, _wd, cmd, *, stdin_text=None, timeout_s=30):
+                        if "--action" in cmd:
+                            phase = cmd[cmd.index("--action") + 1]
+                        elif cmd[1] == "/tmp/readiness_check_v15a.py":
+                            phase = "readiness"
+                        elif cmd[-1] == "/var/tmp/.fm_w16_snapshot":
+                            phase = "cleanup"
+                        else:
+                            phase = "restore" if boot_files else "boot"
+                        phases.append(phase)
+                        if phase == "cleanup" and cleanup_timeout:
+                            raise subprocess.TimeoutExpired(cmd, timeout_s)
+                        if phase in ("readiness", "manifest", "snapshot", "rollback"):
+                            for path, content in boot_files.items():
+                                self.assertEqual(path.read_bytes(), content, str(path))
+                        proc = self._run_local_command(
+                            cmd, fake_tmp, snap_dir, stdin_text=stdin_text, timeout_s=timeout_s
+                        )
+                        if proc.returncode == 0:
+                            if phase == "boot":
+                                boot_files.update(
+                                    (p, p.read_bytes()) for p in fake_tmp.iterdir()
+                                    if p.is_file() and p.name != ".fm_tool_calls"
+                                )
+                            elif phase == "manifest":
+                                corrupt()
+                            elif phase == "snapshot":
+                                snap_file = snap_dir / "files" / "output" / delivered.name
+                                self.assertEqual(snap_file.read_bytes(), b"id,v\nA,1\n")
+                                self.assertEqual(snap_file.stat().st_mode & 0o222, 0)
+                                if os.name != "nt":
+                                    self.assertEqual(snap_dir.stat().st_mode & 0o222, 0)
+                        return proc
+
+                    with (
+                        mock.patch.dict(os.environ, {"PLE_ACP_HELPER_DIR": str(helper_dir)}),
+                        mock.patch.object(driver, "_docker_exec_in_task", side_effect=run_local),
+                        mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+                        mock.patch.object(driver, "get_personal_token", return_value="fake-token"),
+                    ):
+                        if scenario.startswith("foreign"):
+                            with self.assertRaisesRegex(RuntimeError, "Container snapshot failed"):
+                                self._run_episode_with_fake_client(
+                                    ws, mode=mode, on_turn=on_turn, drop_on_turn2=False
+                                )
+                            self.assertEqual(inside.read_bytes(), b"keep inside")
+                            self.assertEqual(phases, [
+                                "boot", "restore", "readiness", "manifest", "restore", "snapshot"
+                            ])
+                            continue
                         receipt = self._run_episode_with_fake_client(
-                            root,
                             ws,
                             mode=mode,
-                            drop_on_turn2=expect_rollback,
+                            on_turn=on_turn,
+                            drop_on_turn2=mode == "verify",
                         )
 
                     self.assertNotIn("_host_backup", receipt["boot_info"])
+                    expected = ["boot", "restore", "readiness", "manifest"]
                     if mode == "control":
-                        self.assertEqual(len(ensure_calls), 1)
-                        self.assertEqual(cleanup_calls, [])
+                        self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "not_needed")
                     else:
-                        # Interlude + pre-snapshot + post-Turn-2 + pre-rollback.
-                        self.assertGreaterEqual(len(ensure_calls), 4)
+                        expected += [
+                            "restore", "snapshot", "restore", "readiness", "manifest",
+                            "restore", "rollback", "cleanup",
+                        ]
                         self.assertTrue(receipt["post_turn2"]["rollback_applied"])
-                        self.assertEqual(cleanup_calls, [driver.DEFAULT_SNAPSHOT_DIR])
-                        self.assertFalse(snap_dir.exists())
-                        # Restored deliverable must be writable (no inherited a-w mode bits).
-                        restored = ws / "output" / "deliverable.csv"
-                        self.assertEqual(restored.read_text(encoding="utf-8"), "id,v\nA,1\n")
-                        restored.write_text("id,v\nA,2\n", encoding="utf-8")
+                        self.assertEqual(receipt["post_turn2"]["reason"], "all_outputs_missing")
+                        self.assertEqual(receipt["interlude"]["snapshot_cleanup"],
+                                         "failed" if cleanup_timeout else "removed")
+                        self.assertEqual(delivered.read_bytes(), b"id,v\nA,1\n")
+                        delivered.write_bytes(b"id,v\nA,2\n")
+                    self.assertEqual(phases, expected)
+                    self.assertEqual(snap_dir.exists(), cleanup_timeout)
+                    self.assertEqual(caller.read_bytes(), b"keep")
+                    if cleanup_timeout:
+                        st = snap_dir.stat()
+                        wm._remove_owned_snapshot(snap_dir, [st.st_dev, st.st_ino])
 
     def _run_episode_with_fake_client(
         self,
-        root: Path,
         ws: Path,
         *,
         mode: str,
+        on_turn,
         drop_on_turn2: bool,
     ) -> dict:
         model = "gemini-4-hydrogen"
@@ -1944,6 +2053,7 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 ev_file = ev_dir / "events.jsonl"
                 self._turn += 1
+                on_turn(self._turn)
                 if self._turn == 1:
                     lines = [
                         {"type": "assistant.turn_start", "data": {"turnId": "0"}},
@@ -2034,56 +2144,71 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                 wall_clock_cap_s=600.0,
             )
 
-    def test_default_snapshot_outside_tmp_and_readonly_rollback_restores_writable_files(self) -> None:
-        self.assertEqual(driver.DEFAULT_SNAPSHOT_DIR, "/var/tmp/.fm_w16_snapshot")
-        self.assertEqual(wm.DEFAULT_SNAPSHOT_DIR, "/var/tmp/.fm_w16_snapshot")
-        self.assertFalse(driver.DEFAULT_SNAPSHOT_DIR.startswith("/tmp/"))
-
-        # Verify run_container_snapshot defaults to /var/tmp/.fm_w16_snapshot and --read-only.
-        captured_cmds: list[list[str]] = []
-
-        def _fake_exec(_tb, _tc, _wd, cmd, *, stdin_text=None, timeout_s=30):
-            captured_cmds.append(list(cmd))
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout='{"snapshotted_outputs": []}\n', stderr=""
-            )
-
-        with mock.patch.object(driver, "_docker_exec_in_task", side_effect=_fake_exec):
-            driver.run_container_snapshot("ple-practice", "task-c", "/app")
-        self.assertIn("/var/tmp/.fm_w16_snapshot", captured_cmds[0])
-        self.assertIn("--read-only", captured_cmds[0])
-
-        # Verify read-only snapshot -> rollback restores writable deliverables -> cleanup removes tree.
+    def test_snapshot_protection_failure_does_not_leave_a_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             ws = root / "ws"
-            snap_dir = root / "var_tmp_snap"
+            snap_dir = root / "snap"
             (ws / "output").mkdir(parents=True)
             report = ws / "output" / "report.md"
             report.write_bytes(b"# Turn 1 Deliverable\n")
+            chmod = Path.chmod
 
-            meta = wm.snapshot_outputs(ws, snap_dir, read_only=True)
+            def refuse_protection(path, mode):
+                if path.name == "snapshot_meta.json" and not mode & 0o222:
+                    raise PermissionError("test chmod failure")
+                return chmod(path, mode)
+
+            with mock.patch.object(Path, "chmod", refuse_protection):
+                with self.assertRaisesRegex(PermissionError, "test chmod failure"):
+                    wm.snapshot_outputs(ws, snap_dir, read_only=True)
+            self.assertFalse(snap_dir.exists())
+            self.assertEqual(report.read_bytes(), b"# Turn 1 Deliverable\n")
+
+    def test_rollback_uses_content_not_snapshot_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / "report.md"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"# Turn 1 Deliverable\n")
+
+            meta = wm.snapshot_outputs(ws, snap_dir)
             snap_file = snap_dir / "files" / "output" / "report.md"
-            self.assertTrue(snap_file.is_file())
-            if os.name == "nt":
-                self.assertEqual(snap_file.stat().st_mode & 0o200, 0)
-            else:
-                self.assertEqual(snap_file.stat().st_mode & 0o222, 0)
-
-            # Corrupt deliverable, roll back, and confirm restored file is byte-identical & writable.
+            if os.name != "nt":
+                snap_file.chmod(0o777)
             report.write_bytes(b"corrupted by turn 2")
             rb = wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)
             self.assertTrue(rb["rollback_complete"])
             self.assertEqual(report.read_bytes(), b"# Turn 1 Deliverable\n")
             if os.name != "nt":
-                self.assertNotEqual(report.stat().st_mode & 0o200, 0)
+                self.assertEqual(report.stat().st_mode & 0o777, 0o600)
             report.write_bytes(b"# Writable After Rollback\n")
-            self.assertEqual(report.read_bytes(), b"# Writable After Rollback\n")
 
-            # Cleanup removes read-only snapshot directory cleanly.
-            self.assertTrue(wm.cleanup_snapshot(snap_dir))
-            self.assertFalse(snap_dir.exists())
-            self.assertFalse(wm.cleanup_snapshot(snap_dir))
+    def test_cleanup_distinguishes_replaced_snapshot_from_absence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws, snap_dir, moved = root / "ws", root / "snap", root / "moved"
+            ws.mkdir()
+            snapshot = wm.snapshot_outputs(ws, snap_dir, read_only=True)
+            snap_dir.rename(moved)
+            snap_dir.mkdir()
+            victim = snap_dir / "caller.txt"
+            victim.write_bytes(b"keep")
+
+            def run_local(_tb, _tc, _wd, cmd, **kwargs):
+                return self._run_local_command(cmd, root / "tmp", snap_dir, **kwargs)
+
+            with mock.patch.object(driver, "_docker_exec_in_task", side_effect=run_local):
+                with self.assertRaisesRegex(RuntimeError, "no longer owned"):
+                    driver.cleanup_container_snapshot("tb", "tc", str(ws), identity=snapshot["snapshot_identity"])
+                self.assertEqual(victim.read_bytes(), b"keep")
+                victim.unlink()
+                snap_dir.rmdir()
+                self.assertFalse(driver.cleanup_container_snapshot(
+                    "tb", "tc", str(ws), identity=snapshot["snapshot_identity"]
+                ))
+            wm._remove_owned_snapshot(moved, snapshot["snapshot_identity"])
 
 
 if __name__ == "__main__":

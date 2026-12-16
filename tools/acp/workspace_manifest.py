@@ -442,79 +442,49 @@ def _regular_path(root: Path, relative: Path) -> Path:
     return dest
 
 
-def _make_tree_readonly(root: Path) -> None:
-    """Strip write bits (a-w) from regular files and directories (bottom-up, never following symlinks)."""
-    if not os.path.lexists(root) or stat.S_ISLNK(root.lstat().st_mode):
-        return
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
-        dp = Path(dirpath)
-        for name in filenames:
-            p = dp / name
-            try:
-                st = p.lstat()
-                if stat.S_ISLNK(st.st_mode):
-                    continue
-                if os.name == "nt":
-                    os.chmod(p, stat.S_IREAD)
-                else:
-                    os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o222)
-            except OSError:
-                pass
-        if os.name != "nt":
-            try:
-                st = dp.lstat()
-                if not stat.S_ISLNK(st.st_mode):
-                    os.chmod(dp, stat.S_IMODE(st.st_mode) & ~0o222)
-            except OSError:
-                pass
+def _make_tree_readonly(path: Path) -> None:
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        for child in path.iterdir():
+            _make_tree_readonly(child)
+        if os.name == "nt":
+            return
+    elif not stat.S_ISREG(mode):
+        raise ValueError(f"Unexpected snapshot entry: {path.name}")
+    path.chmod(stat.S_IMODE(mode) & ~0o222)
 
 
-def _make_tree_writable(root: Path) -> None:
-    """Restore owner write bits across a snapshot tree (top-down, never following symlinks)."""
-    if not os.path.lexists(root):
-        return
-    st_root = root.lstat()
-    if stat.S_ISLNK(st_root.st_mode):
-        return
-    if os.name != "nt":
-        try:
-            os.chmod(root, stat.S_IMODE(st_root.st_mode) | 0o700)
-        except OSError:
-            pass
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        dp = Path(dirpath)
-        if os.name != "nt":
-            for name in dirnames:
-                p = dp / name
-                try:
-                    st = p.lstat()
-                    if not stat.S_ISLNK(st.st_mode):
-                        os.chmod(p, stat.S_IMODE(st.st_mode) | 0o700)
-                except OSError:
-                    pass
-        for name in filenames:
-            p = dp / name
-            try:
-                st = p.lstat()
-                if stat.S_ISLNK(st.st_mode):
-                    continue
-                if os.name == "nt":
-                    os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
-                else:
-                    os.chmod(p, stat.S_IMODE(st.st_mode) | 0o200)
-            except OSError:
-                pass
-
-
-def cleanup_snapshot(snapshot_dir: str | Path) -> bool:
-    """Remove a snapshot directory cleanly, restoring write bits on read-only entries first."""
-    snap_root = Path(snapshot_dir)
-    if not os.path.lexists(snap_root):
+def _remove_owned_snapshot(root: Path, identity: list[int]) -> bool:
+    try:
+        st = root.lstat()
+    except FileNotFoundError:
         return False
-    if stat.S_ISLNK(snap_root.lstat().st_mode):
-        raise ValueError("Snapshot root must not be a symlink")
-    _make_tree_writable(snap_root)
-    shutil.rmtree(snap_root, ignore_errors=False)
+    if not stat.S_ISDIR(st.st_mode) or [st.st_dev, st.st_ino] != identity:
+        raise ValueError("Snapshot root is no longer owned by this episode")
+
+    if os.name == "nt":
+        def unlock_file(remove, path, _exc):
+            entry = Path(path)
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                raise _exc[1]
+            entry.chmod(stat.S_IWRITE)
+            remove(path)
+
+        shutil.rmtree(root, onerror=unlock_file)
+    else:
+        def fail(exc):
+            raise exc
+
+        with ExitStack() as stack:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            if not os.path.samestat(st, os.fstat(fd)):
+                raise ValueError("Snapshot root is no longer owned by this episode")
+            for _, _, _, child_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False, onerror=fail):
+                os.fchmod(child_fd, stat.S_IMODE(os.fstat(child_fd).st_mode) | 0o700)
+            if not os.path.samestat(st, root.lstat()):
+                raise ValueError("Snapshot root is no longer owned by this episode")
+        shutil.rmtree(root)
     return True
 
 
@@ -528,12 +498,26 @@ def snapshot_outputs(
     """Create a byte-identical pre-Turn-2 snapshot of deliverables outside the workspace."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
+    snap_root.parent.mkdir(parents=True, exist_ok=True)
+    if read_only:
+        snap_root.mkdir(mode=0o700)
+        st = snap_root.lstat()
+        identity = [st.st_dev, st.st_ino]
+        complete = False
+        try:
+            meta = _write_snapshot(root, snap_root, initial_snapshot, identity=identity)
+            _make_tree_readonly(snap_root)
+            complete = True
+            return meta
+        finally:
+            if not complete:
+                _remove_owned_snapshot(snap_root, identity)
     if os.path.lexists(snap_root):
-        previous_outputs = _load_snapshot(root, snap_root)[1]
-        _make_tree_writable(snap_root)
+        previous_meta, previous_outputs = _load_snapshot(root, snap_root)
+        if "snapshot_identity" in previous_meta:
+            raise FileExistsError("Cannot refresh an episode-owned snapshot")
     else:
         previous_outputs = None
-    snap_root.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=snap_root.parent, prefix=f"{snap_root.name}.partial-"))
     undo = ExitStack()
     try:
@@ -574,15 +558,13 @@ def snapshot_outputs(
         undo.pop_all()
     finally:
         undo.close()
-        _make_tree_writable(staging)
         shutil.rmtree(staging, ignore_errors=True)
-    if read_only:
-        _make_tree_readonly(snap_root)
     return meta
 
 
 def _write_snapshot(
     root: Path, snap_root: Path, initial_snapshot: dict[str, Any] | None,
+    *, identity: list[int] | None = None,
 ) -> dict[str, Any]:
     files_dir = snap_root / "files"
     files_dir.mkdir()
@@ -618,6 +600,8 @@ def _write_snapshot(
         "pre_turn2_entries": pre_turn2_entries,
         "snapshotted_outputs": snapshotted,
     }
+    if identity is not None:
+        meta["snapshot_identity"] = identity
     (snap_root / "snapshot_meta.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -633,6 +617,10 @@ def _load_snapshot(
             or meta.get("schema_version") != SCHEMA_VERSION
             or (expected_snapshot is not None and meta != expected_snapshot)):
         raise ValueError("Snapshot does not match the selected workspace or episode")
+    if "snapshot_identity" in meta:
+        st = snap_root.lstat()
+        if meta["snapshot_identity"] != [st.st_dev, st.st_ino]:
+            raise ValueError("Snapshot directory no longer matches the episode")
     files_dir = snap_root / "files"
     if _entry_kind(files_dir) != "directory":
         raise ValueError("Snapshot files must be a regular directory")
@@ -721,10 +709,7 @@ def rollback_outputs(
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
                 pending = Path(handle.name)
-            # Copy content only so read-only snapshot bits (a-w) are never inherited.
             shutil.copyfile(src, pending)
-            if os.name != "nt":
-                os.chmod(pending, stat.S_IMODE(src.stat().st_mode) | 0o200)
             if relative in existing_directories:
                 dst.rmdir()
             os.replace(pending, dst)
@@ -904,20 +889,17 @@ def _cli(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Workspace manifest & snapshot/rollback CLI")
     ap.add_argument(
         "--action",
-        choices=("manifest", "snapshot", "rollback", "cleanup-snapshot"),
+        choices=("manifest", "snapshot", "rollback"),
         required=True,
     )
     ap.add_argument("--workspace", default=None)
     ap.add_argument("--initial-snapshot-file", default=None)
     ap.add_argument("--snapshot-dir", default=DEFAULT_SNAPSHOT_DIR)
-    ap.add_argument("--read-only", action="store_true")
     ap.add_argument("--expect-snapshot-stdin", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
 
-    if args.action == "cleanup-snapshot":
-        res: dict[str, Any] = {"removed": cleanup_snapshot(args.snapshot_dir)}
-    elif args.action == "rollback":
+    if args.action == "rollback":
         if not args.workspace:
             raise ValueError("--workspace is required for rollback")
         expected = json.load(sys.stdin) if args.expect_snapshot_stdin else None
@@ -939,7 +921,7 @@ def _cli(argv: list[str] | None = None) -> int:
                 args.workspace,
                 args.snapshot_dir,
                 initial_snapshot=init_snap,
-                read_only=bool(args.read_only),
+                read_only=True,
             )
 
     out_text = json.dumps(res, sort_keys=True)

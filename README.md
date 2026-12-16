@@ -103,7 +103,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 - Live ACP toolbox bridge and readiness helper: external prerequisites for the
   [practice driver](tools/acp/README.md#live-prerequisites), even in control mode;
-  not part of the submission harness.
+  not part of the submission harness. The repository's ACP helper recovery and
+  snapshot handling are practice-only.
 - Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Hydrogen/Claude: deliberately excluded from this package. See
