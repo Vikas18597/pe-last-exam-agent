@@ -30,6 +30,14 @@ def _framed_events(*events: dict, turn_id: str = "first-frame") -> list[dict]:
     ]
 
 
+def _usage(**fields) -> dict:
+    """Usage payload that explicitly reports every component counter (zero unless given)."""
+    return {
+        "inputTokens": 0, "cachedReadTokens": 0, "cachedWriteTokens": 0,
+        "outputTokens": 0, "thoughtTokens": 0, **fields,
+    }
+
+
 def _make_minimal_xlsx(path: Path, sheet_specs: list[tuple[str, list[list[str]]]]) -> None:
     """Create a valid minimal .xlsx workbook using pure Python stdlib zipfile + XML."""
     wb_sheets = []
@@ -275,8 +283,8 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(rec["session_total_thought_tokens"], 9_500)
 
     def test_per_turn_mode_non_cumulative_payloads(self) -> None:
-        t1 = {"inputTokens": 2_000_000, "cachedReadTokens": 1_500_000, "outputTokens": 40_000, "thoughtTokens": 10_000}
-        t2 = {"inputTokens": 600_000, "cachedReadTokens": 580_000, "outputTokens": 6_000, "thoughtTokens": 1_500}
+        t1 = _usage(inputTokens=2_000_000, cachedReadTokens=1_500_000, outputTokens=40_000, thoughtTokens=10_000)
+        t2 = _usage(inputTokens=600_000, cachedReadTokens=580_000, outputTokens=6_000, thoughtTokens=1_500)
         rec = reconcile_session_usage([t1, t2], accounting_mode="per_turn")
         self._assert_zero_double_count_invariant(rec)
         self.assertEqual(rec["usage_accounting_mode"], "per_turn")
@@ -290,14 +298,15 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertGreater(rec["added_token_cost_pct"], 0.0)
 
     def test_edge_case_zero_turn1_tokens(self) -> None:
-        t1 = {"inputTokens": 0, "cachedReadTokens": 0, "outputTokens": 0, "thoughtTokens": 0}
-        t2 = {"inputTokens": 100_000, "cachedReadTokens": 90_000, "outputTokens": 1_000, "thoughtTokens": 200}
+        t1 = _usage()
+        t2 = _usage(inputTokens=100_000, cachedReadTokens=90_000, outputTokens=1_000, thoughtTokens=200)
         rec = reconcile_session_usage([t1, t2], accounting_mode="auto")
         self._assert_zero_double_count_invariant(rec)
         self.assertEqual(rec["turn_1_delta_stage2_usd"], 0.0)
         self.assertIsNone(rec["turn_1_delta_cache_read_ratio"])
         self.assertEqual(rec["turn_2_delta_input_tokens"], 100_000)
-        self.assertEqual(rec["added_token_cost_pct"], 0.0)
+        self.assertGreater(rec["turn_2_delta_stage2_usd"], 0.0)
+        self.assertIsNone(rec["added_token_cost_pct"])
 
     def test_edge_case_turn2_skipped(self) -> None:
         rec = reconcile_session_usage(
@@ -329,8 +338,8 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(rec["added_token_cost_pct"], 0.0)
 
     def test_edge_case_unexpected_non_monotonic_fallback(self) -> None:
-        t1 = {"inputTokens": 4_000_000, "cachedReadTokens": 3_500_000, "outputTokens": 100_000, "thoughtTokens": 20_000}
-        t2_drop = {"inputTokens": 900_000, "cachedReadTokens": 850_000, "outputTokens": 8_000, "thoughtTokens": 1_200}
+        t1 = _usage(inputTokens=4_000_000, cachedReadTokens=3_500_000, outputTokens=100_000, thoughtTokens=20_000)
+        t2_drop = _usage(inputTokens=900_000, cachedReadTokens=850_000, outputTokens=8_000, thoughtTokens=1_200)
         for mode in ("auto", "cumulative"):
             with self.subTest(requested_mode=mode):
                 rec = reconcile_session_usage([t1, t2_drop], accounting_mode=mode)
@@ -353,8 +362,8 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             cached_read_per_m=0.20,
             output_per_m=10.0,
         )
-        t1 = {"inputTokens": 1_000_000, "cachedReadTokens": 500_000, "outputTokens": 10_000}
-        t2 = {"inputTokens": 1_500_000, "cachedReadTokens": 900_000, "outputTokens": 15_000}
+        t1 = _usage(inputTokens=1_000_000, cachedReadTokens=500_000, outputTokens=10_000)
+        t2 = _usage(inputTokens=1_500_000, cachedReadTokens=900_000, outputTokens=15_000)
         rec = reconcile_session_usage([t1, t2], accounting_mode="cumulative", pricing=custom)
         self._assert_zero_double_count_invariant(rec)
         # Turn 1: 0.5M*2.0 + 0.5M*0.2 + 0.01M*10.0 = 1.0 + 0.1 + 0.1 = 1.2
@@ -375,8 +384,8 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(tel_acp["added_token_cost_pct"], 7.34)
 
         # Case 2: Sliced events.jsonl assistant.usage events (already per-turn)
-        t1_ev = [{"type": "assistant.usage", "data": {"model": "gemini-4-hydrogen", "inputTokens": 100_000, "cacheReadTokens": 80_000, "outputTokens": 2_000}}]
-        t2_ev = [{"type": "assistant.usage", "data": {"model": "gemini-4-hydrogen", "inputTokens": 120_000, "cacheReadTokens": 115_000, "outputTokens": 3_000}}]
+        t1_ev = [{"type": "assistant.usage", "data": _usage(model="gemini-4-hydrogen", inputTokens=100_000, cachedReadTokens=80_000, outputTokens=2_000)}]
+        t2_ev = [{"type": "assistant.usage", "data": _usage(model="gemini-4-hydrogen", inputTokens=120_000, cachedReadTokens=115_000, outputTokens=3_000)}]
         t1_ev_sum = driver._summarize_events_slice(_framed_events(*t1_ev), None)
         t2_ev_sum = driver._summarize_events_slice(
             _framed_events(*t2_ev, turn_id="second-frame"), None, followup=True
@@ -384,13 +393,15 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         tel_ev = build_episode_telemetry(t1_ev_sum, t2_ev_sum, turn2_executed=True, accounting_mode="auto")
         self._assert_zero_double_count_invariant(tel_ev)
         self.assertEqual(tel_ev["usage_accounting_mode"], "per_turn")
+        self.assertEqual(tel_ev["requested_usage_accounting_mode"], "auto")
+        self.assertEqual(tel_ev["usage_source"], "events_slice")
         self.assertEqual(tel_ev["session_total_input_tokens"], 220_000)
         self.assertEqual(tel_ev["session_total_output_tokens"], 5_000)
 
     def test_partial_event_coverage_uses_both_checkpoints_or_marks_usage_incomplete(self) -> None:
-        event = {"type": "assistant.usage", "data": {"inputTokens": 120}}
-        checkpoint1 = {"result": {"usage": {"inputTokens": 100}}}
-        checkpoint2 = {"result": {"usage": {"inputTokens": 220}}}
+        event = {"type": "assistant.usage", "data": _usage(inputTokens=120)}
+        checkpoint1 = {"result": {"usage": _usage(inputTokens=100)}}
+        checkpoint2 = {"result": {"usage": _usage(inputTokens=220)}}
         second_frame = _framed_events(event, turn_id="second-frame")
         for first, second in (
             ([], second_frame),
@@ -420,12 +431,32 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
                 self.assertFalse(rec["reconciliation_verified"])
         zero = reconcile_session_usage([{"totalTokens": 0}])
         self.assertEqual(zero["session_total_tokens"], 0)
-        self.assertTrue(zero["reconciliation_verified"])
+        self.assertIsNone(zero["session_total_input_tokens"])
+        self.assertFalse(zero["reconciliation_verified"])
+
+    def test_counters_absent_from_a_checkpoint_are_unknown_not_zero(self) -> None:
+        # Cumulative checkpoints: the second reports only the running total (250).
+        rec = reconcile_session_usage([
+            {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110},
+            {"totalTokens": 250},
+        ])
+        self.assertEqual(rec["usage_accounting_mode"], "cumulative")
+        self.assertFalse(rec["non_monotonic_fallback"])
+        self.assertEqual(rec["turn_2_delta_total_tokens"], 140)
+        self.assertEqual(rec["session_total_tokens"], 250)
+        self.assertIsNone(rec["turn_2_delta_input_tokens"])
+        self.assertIsNone(rec["session_total_output_tokens"])
+        self.assertIsNone(rec["added_token_cost_pct"])
+        self.assertFalse(rec["reconciliation_verified"])
+        partial_event = {"type": "assistant.usage", "data": {"totalTokens": 5}}
+        self.assertIsNone(
+            driver._summarize_events_slice(_framed_events(partial_event), None)["event_usage"]
+        )
 
     def test_event_aggregation_preserves_per_call_cache_and_explicit_totals(self) -> None:
         events = _framed_events(
-            {"type": "assistant.usage", "data": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 115}},
-            {"type": "assistant.usage", "data": {"inputTokens": 10, "cacheReadTokens": 90, "totalTokens": 100}},
+            {"type": "assistant.usage", "data": _usage(inputTokens=100, outputTokens=10, totalTokens=115)},
+            {"type": "assistant.usage", "data": _usage(inputTokens=10, cachedReadTokens=90, totalTokens=100)},
         )
         turn = driver._summarize_events_slice(events, None)
         rec = build_episode_telemetry(turn, None, turn2_executed=False)
@@ -442,6 +473,24 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
         self.assertEqual(rec["usage_accounting_mode"], "per_turn_fallback")
         self.assertEqual(rec["turn_2_delta_total_tokens"], 114)
         self.assertEqual(rec["session_total_tokens"], 229)
+
+    def test_served_models_need_attributed_frames_and_fail_closed_on_conflict(self) -> None:
+        model = "gemini-4-hydrogen"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t"}}
+        named_end = {"type": "assistant.turn_end", "data": {"turnId": "t", "model": model}}
+        stray_usage = {"type": "assistant.usage", "data": _usage(model="other-model", inputTokens=1)}
+        record = {"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}
+        for followup, events, expected in (
+            (True, [start, stray_usage, named_end], ["gemini-4-hydrogen", "other-model"]),
+            (True, [start, named_end, start, end], []),
+            (False, [start, named_end, start, end], []),
+            (False, [start, end, record], [model]),
+            (True, [start, end, record], []),
+        ):
+            with self.subTest(followup=followup, events=events):
+                summary = driver._summarize_events_slice(events, None, followup=followup)
+                self.assertEqual(summary["served_models"], expected)
 
 
 class TestDefaultOffBaselineParity(unittest.TestCase):
@@ -468,8 +517,13 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
     def _write_fake_acp_server(
         self, path: Path, prompt_log_path: Path, *, corrupt: Path | None = None,
         models: tuple[str, str] = ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+        turn2_stop: str = "end_turn", turn2_edit: bytes = b"id,value\nBAD\n",
     ) -> None:
-        """Write a minimal JSON-RPC 2.0 ACP server script that records prompts & returns cumulative usage."""
+        """Write a minimal JSON-RPC 2.0 ACP server script that records prompts & returns cumulative usage.
+
+        Turn 1 reports its model only through a session-wide ``session.usage_record``;
+        Turn 2 names its model on its own ``assistant.turn_end`` frame.
+        """
         script = textwrap.dedent(f"""\
             import json
             import os
@@ -481,6 +535,8 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             EVENTS = pathlib.Path(os.environ["COPILOT_HOME"]) / "session-state" / SESSION_ID / "events.jsonl"
             TARGET = {str(corrupt) if corrupt is not None else None!r}
             MODELS = {models!r}
+            STOPS = ("end_turn", {turn2_stop!r})
+            EDIT = {turn2_edit!r}
             CUMULATIVE_USAGES = [
                 {json.dumps(SDS_TURN1_USAGE)},
                 {json.dumps(SDS_TURN2_CUMULATIVE_USAGE)},
@@ -518,10 +574,14 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                         fh.write(json.dumps({{"turn": prompt_count, "params": msg.get("params")}}) + "\\n")
                     EVENTS.parent.mkdir(parents=True, exist_ok=True)
                     with EVENTS.open("a", encoding="utf-8") as fh:
-                        for kind in ("assistant.turn_start", "assistant.turn_end"):
-                            fh.write(json.dumps({{"type": kind, "data": {{"model": MODELS[prompt_count - 1]}}}}) + "\\n")
+                        fh.write(json.dumps({{"type": "assistant.turn_start", "data": {{}}}}) + "\\n")
+                        if prompt_count == 1:
+                            fh.write(json.dumps({{"type": "assistant.turn_end", "data": {{}}}}) + "\\n")
+                            fh.write(json.dumps({{"type": "session.usage_record", "data": {{"modelMetrics": {{MODELS[0]: {{}}}}}}}}) + "\\n")
+                        else:
+                            fh.write(json.dumps({{"type": "assistant.turn_end", "data": {{"model": MODELS[1]}}}}) + "\\n")
                     if TARGET and prompt_count == 2:
-                        pathlib.Path(TARGET).write_bytes(b"id,value\\nBAD\\n")
+                        pathlib.Path(TARGET).write_bytes(EDIT)
                         pathlib.Path(TARGET).with_name("stray.csv").write_bytes(b"x\\n1\\n")
                     sys.stderr.write("PRIVATE_PROCESS_OUTPUT\\n")
                     usage = CUMULATIVE_USAGES[min(prompt_count - 1, len(CUMULATIVE_USAGES) - 1)]
@@ -539,7 +599,7 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                     resp = {{
                         "jsonrpc": "2.0",
                         "id": mid,
-                        "result": {{"stopReason": "end_turn", "usage": usage}},
+                        "result": {{"stopReason": STOPS[min(prompt_count, 2) - 1], "usage": usage}},
                     }}
                     sys.stdout.write(json.dumps(resp) + "\\n")
                     sys.stdout.flush()
@@ -649,6 +709,12 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                 [p["params"]["sessionId"] for p in logged_prompts[1:]],
                 [logged_prompts[0]["created_session"]],
             )
+            self.assertEqual(
+                [p["params"]["prompt"] for p in logged_prompts[1:]],
+                [[{"type": "text", "text": "Solve synthetic task"}]],
+            )
+            self.assertEqual(receipt["served_models"], ["gemini-4-hydrogen"])
+            self.assertTrue(receipt["served_model_verified_chk2"])
             self.assertEqual(receipt["mode"], "control")
             self.assertFalse(receipt["turn2_opt_in"])
             self.assertFalse(receipt["turn2"]["executed"])
@@ -706,17 +772,22 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
             self.assertTrue(rec_ok["telemetry"]["reconciliation_verified"])
             self.assertFalse(rec_ok["post_turn2"]["rollback_applied"])
 
-            for mode, reason, kwargs, models, count in (
-                ("verify", "triggered", {}, ("gemini-4-hydrogen", "gemini-4-hydrogen"), 2),
-                ("ic_w16_v", "triggered", {"fail_post_manifest": True}, ("gemini-4-hydrogen", "gemini-4-hydrogen"), 2),
-                ("verify", "triggered", {}, ("gemini-4-hydrogen", "wrong-model"), 2),
-                ("verify", "turn1_model_unverified", {}, ("wrong-model", "gemini-4-hydrogen"), 1),
-                ("verify", "insufficient_time_left", {"snapshot_delay": 425}, ("gemini-4-hydrogen", "gemini-4-hydrogen"), 1),
+            hydrogen = ("gemini-4-hydrogen", "gemini-4-hydrogen")
+            additive = orig_bytes + b"ITEM-C,30.0\n"
+            for mode, reason, kwargs, models, count, server in (
+                ("verify", "triggered", {}, hydrogen, 2, {}),
+                ("ic_w16_v", "triggered", {"fail_post_manifest": True}, hydrogen, 2, {}),
+                ("verify", "triggered", {}, ("gemini-4-hydrogen", "wrong-model"), 2, {}),
+                ("verify", "turn1_model_unverified", {}, ("wrong-model", "gemini-4-hydrogen"), 1, {}),
+                ("verify", "insufficient_time_left", {"snapshot_delay": 425}, hydrogen, 1, {}),
+                ("verify", "triggered", {}, hydrogen, 2, {"turn2_stop": "max_tokens", "turn2_edit": additive}),
             ):
-                with self.subTest(mode=mode, reason=reason, models=models, kwargs=kwargs):
+                with self.subTest(mode=mode, reason=reason, models=models, kwargs=kwargs, server=server):
                     prompt_log.unlink()
                     receipt_path = root / "receipt.json"
-                    self._write_fake_acp_server(fake_server, prompt_log, corrupt=deliverable, models=models)
+                    self._write_fake_acp_server(
+                        fake_server, prompt_log, corrupt=deliverable, models=models, **server
+                    )
                     receipt = self._run_offline_episode(
                         ws=ws, snap_dir=snap_dir, init_snap=init_snap, fake_server=fake_server,
                         mode=mode, out_receipt=receipt_path, **kwargs,
@@ -726,6 +797,11 @@ class TestDefaultOffBaselineParity(unittest.TestCase):
                         [row["params"]["sessionId"] for row in logged[1:]],
                         [logged[0]["created_session"]] * count,
                     )
+                    self.assertEqual(
+                        logged[1]["params"]["prompt"], [{"type": "text", "text": "Solve synthetic task"}]
+                    )
+                    if count == 2:
+                        self.assertNotEqual(logged[2]["params"]["prompt"], logged[1]["params"]["prompt"])
                     self.assertEqual(receipt["interlude"]["trigger_reason"], reason)
                     self.assertEqual(receipt["served_model_verified_chk2"], "wrong-model" not in models)
                     self.assertEqual(receipt["post_turn2"]["rollback_applied"], count == 2)
@@ -1020,10 +1096,13 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
             output = ws / "output" / "report.csv"
             output.parent.mkdir(parents=True)
             output.write_bytes(b"original")
+            (ws / ".git").mkdir()
             wm.snapshot_outputs(ws, snap_dir)
             backup = snap_dir / "files" / "output" / "report.csv"
-            stray = ws / ".stray"
+            stray = ws / "stray.txt"
             stray.write_bytes(b"new")
+            hidden_new = ws / ".git" / "HEAD.new"
+            hidden_new.write_bytes(b"metadata")
             output.write_bytes(b"changed")
             backup.write_bytes(b"tampered")
             with self.assertRaises(ValueError):
@@ -1043,7 +1122,43 @@ class TestWorkspaceManifestAndRollback(unittest.TestCase):
                 rb = wm.rollback_outputs(ws, snap_dir)
             self.assertFalse(rb["rollback_complete"])
             self.assertTrue(rb["all_hashes_verified"])
-            self.assertEqual(rb["failures"], [".stray"])
+            self.assertEqual(rb["failures"], ["stray.txt"])
+            self.assertEqual(hidden_new.read_bytes(), b"metadata")
+
+    def test_existing_deliverable_is_snapshotted_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            report = ws / "output" / "report.csv"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"id,value\nA,1\n")
+            init_snap = wm.capture_initial_snapshot(ws)
+            (ws / "output" / "second.csv").write_bytes(b"id,value\nB,2\n")
+
+            manifest = wm.build_workspace_manifest(ws, initial_snapshot=init_snap)
+            expected = ["output/report.csv", "output/second.csv"]
+            self.assertEqual(sorted(r["relpath"] for r in manifest["outputs"]), expected)
+            meta = wm.snapshot_outputs(ws, snap_dir, initial_snapshot=init_snap)
+            self.assertEqual(sorted(r["relpath"] for r in meta["snapshotted_outputs"]), expected)
+
+            report.write_bytes(b"id,value\nA,changed\n")
+            rb = wm.rollback_outputs(ws, snap_dir, expected_snapshot=meta)
+            self.assertTrue(rb["rollback_complete"])
+            self.assertEqual(report.read_bytes(), b"id,value\nA,1\n")
+
+    def test_snapshot_retry_succeeds_after_failed_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws, snap_dir = root / "ws", root / "snap"
+            (ws / "output").mkdir(parents=True)
+            (ws / "output" / "a.csv").write_bytes(b"x\n1\n")
+            with mock.patch.object(wm.shutil, "copy2", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["ws"])
+            meta = wm.snapshot_outputs(ws, snap_dir)
+            self.assertEqual([r["relpath"] for r in meta["snapshotted_outputs"]], ["output/a.csv"])
+            self.assertEqual((snap_dir / "files" / "output" / "a.csv").read_bytes(), b"x\n1\n")
 
 
 if __name__ == "__main__":

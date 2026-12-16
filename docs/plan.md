@@ -369,4 +369,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   [offline test usage](../README.md#how-to-run-things). No readiness gate changed
   or evaluation run executed.
 - 2026-12-16: isolated ACP review tightened usage attribution, Turn-2 admission,
-  rollback, and receipt content. No readiness gate changed or evaluation run executed.
+  rollback, and receipt content. A second pass treats missing usage counters as
+  unknown, accepts only `end_turn` as success, fails closed on conflicting model
+  evidence, snapshots pre-existing deliverables, and keeps rollback out of hidden
+  directories. No readiness gate changed or evaluation run executed.

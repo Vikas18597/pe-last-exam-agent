@@ -34,7 +34,6 @@ SCHEMA_VERSION = "w16v-manifest-1.0.0"
 
 DEFAULT_BUDGET_MS = 50.0
 MIN_TIME_LEFT_FOR_TURN2_S = 180.0
-MAX_GATE_TURNS = 1
 
 PRUNE_DIRS = frozenset({
     ".git",
@@ -316,6 +315,7 @@ def build_workspace_manifest(
             "mtime_ns": mtime_ns,
             "metadata": "unknown",
         }
+        unchanged = False
         if has_initial:
             prev = prev_files.get(rel_p)
             unchanged = (
@@ -324,15 +324,10 @@ def build_workspace_manifest(
                 and int(prev[0]) == size_bytes
                 and int(prev[1]) == mtime_ns
             )
-            if unchanged:
-                inputs.append(base_rec)
-            elif not _is_scratch(rel_p):
-                outputs.append(base_rec)
-        else:
-            if _in_deliverable_dir(rel_p) and not _is_scratch(rel_p):
-                outputs.append(base_rec)
-            elif not _is_scratch(rel_p):
-                inputs.append(base_rec)
+        if not _is_scratch(rel_p) and (_in_deliverable_dir(rel_p) or (has_initial and not unchanged)):
+            outputs.append(base_rec)
+        elif unchanged or (not has_initial and not _is_scratch(rel_p)):
+            inputs.append(base_rec)
 
     for records, extract in ((outputs, _extract_output_meta), (inputs, _extract_input_meta)):
         for rec in records:
@@ -400,11 +395,16 @@ def _entry_kind(path: Path) -> str:
 
 
 def _inventory(root: Path) -> dict[str, str]:
+    """Inventory the visible workspace scope, skipping hidden entries and pruned directories."""
     records: dict[str, str] = {}
     pending = [root]
     while pending:
         for path in pending.pop().iterdir():
+            if path.name.startswith("."):
+                continue
             kind = _entry_kind(path)
+            if kind == "directory" and path.name in PRUNE_DIRS:
+                continue
             relpath = path.relative_to(root).as_posix()
             records[relpath] = kind
             if kind == "directory":
@@ -456,16 +456,29 @@ def snapshot_outputs(
     """Create a byte-identical pre-Turn-2 snapshot of deliverables outside the workspace."""
     root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
-    files_dir = snap_root / "files"
-    if snap_root.exists():
+    if os.path.lexists(snap_root):
         previous = json.loads(_regular_path(snap_root, Path("snapshot_meta.json")).read_text(encoding="utf-8"))
         if (not isinstance(previous, dict) or previous.get("workspace_real") != str(root)
-                or previous.get("schema_version") != SCHEMA_VERSION
-                or _entry_kind(files_dir) != "directory"):
+                or previous.get("schema_version") != SCHEMA_VERSION):
             raise ValueError("Snapshot directory belongs to another workspace")
-        shutil.rmtree(files_dir)
-        (snap_root / "snapshot_meta.json").unlink()
-    files_dir.mkdir(parents=True)
+    snap_root.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=snap_root.parent, prefix=f"{snap_root.name}.partial-"))
+    try:
+        meta = _write_snapshot(root, staging, initial_snapshot)
+        if os.path.lexists(snap_root):
+            shutil.rmtree(snap_root)
+        os.rename(staging, snap_root)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return meta
+
+
+def _write_snapshot(
+    root: Path, snap_root: Path, initial_snapshot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    files_dir = snap_root / "files"
+    files_dir.mkdir()
 
     pre_turn2_entries = _inventory(root)
     for relpath in pre_turn2_entries:

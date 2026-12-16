@@ -42,6 +42,13 @@ DEFAULT_MODE = "control"
 VALID_MODES = ("control", "verify", "ic_w16_v")
 OPT_IN_VERIFY_MODES = frozenset({"verify", "ic_w16_v"})
 DEFAULT_USAGE_ACCOUNTING_MODE = "auto"
+STOP_REASON_STATUS = {
+    "end_turn": "ok",
+    "cancelled": "cancelled",
+    "max_tokens": "max_tokens",
+    "max_turn_requests": "max_turn_requests",
+    "refusal": "refusal",
+}
 
 DEFAULT_GH_CONFIG_DIR = str(Path.home() / ".config" / "gh-personal")
 DEFAULT_TOOLBOX = "ple-practice"
@@ -562,9 +569,8 @@ class ACPClient:
             if "error" in resp or not isinstance(resp.get("result"), dict):
                 return resp, "error", None
             stop_reason = str((resp.get("result") or {}).get("stopReason") or "")
-            if stop_reason == "cancelled":
-                return resp, "cancelled", 0.0
-            return resp, "ok", None
+            status = STOP_REASON_STATUS.get(stop_reason, "error")
+            return resp, status, 0.0 if status == "cancelled" else None
         except queue.Empty:
             resp, cancel_lat = self.cancel_and_await_prompt(session_id, q)
             return resp, "cancelled", cancel_lat
@@ -632,7 +638,14 @@ def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, A
 def _stop_reason(resp: dict[str, Any] | None) -> str | None:
     result = (resp or {}).get("result")
     reason = result.get("stopReason") if isinstance(result, dict) else None
-    return reason if reason in ("end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled") else None
+    return reason if reason in STOP_REASON_STATUS else None
+
+
+def _event_models(data: dict[str, Any]) -> set[str]:
+    return {
+        model for key in ("model", "modelId")
+        if isinstance(model := data.get(key), str) and model
+    }
 
 
 def _summarize_events_slice(
@@ -640,12 +653,16 @@ def _summarize_events_slice(
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     models: set[str] = set()
+    record_models: set[str] = set()
     active = False
     complete = True
     route_complete = True
     closed = False
+    unattributed_frames = 0
+    usage_events_seen = False
     turn_id = None
     frame_has_usage = False
+    frame_has_model = False
     summed = dict.fromkeys(telemetry.COUNTERS, 0)
     per_call_usage: list[dict[str, Any]] = []
     tool_call_count = 0
@@ -655,47 +672,50 @@ def _summarize_events_slice(
         etype = str(ev.get("type") or "")
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
 
+        if etype in ("assistant.turn_start", "assistant.usage", "assistant.turn_end"):
+            ev_models = _event_models(data)
+            models |= ev_models
         if etype == "assistant.turn_start":
             complete = complete and not active
             route_complete = route_complete and not active
             active = True
             turn_id = data.get("turnId")
             frame_has_usage = False
+            frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
+            usage_events_seen = usage_events_seen or etype == "assistant.usage"
             event_turn_id = data.get("turnId")
             if not active or (turn_id is not None and event_turn_id not in (None, turn_id)):
                 complete = False
                 if etype == "assistant.turn_end":
                     route_complete = False
                 continue
-            if etype == "assistant.usage" and followup and (
-                turn_id is None or event_turn_id != turn_id
-            ):
-                complete = False
-                continue
-            for key in ("model", "modelId"):
-                model = data.get(key)
-                if isinstance(model, str) and model:
-                    models.add(model)
+            frame_has_model = frame_has_model or bool(ev_models)
             if etype == "assistant.turn_end":
                 complete = complete and frame_has_usage
+                unattributed_frames += not frame_has_model
                 active = False
                 closed = True
                 continue
+            if followup and (turn_id is None or event_turn_id != turn_id):
+                complete = False
+                continue
             usage = telemetry.normalize_usage_payload(data)
-            if usage is None:
+            if usage is None or None in usage.values():
                 complete = False
                 continue
             frame_has_usage = True
             for field in summed:
                 summed[field] += usage[field]
-            prompt = usage["total_prompt_input_tokens"]
             per_call_usage.append({
                 "call_index": len(per_call_usage) + 1,
                 **usage,
-                "cache_read_ratio": round(usage["cached_read_tokens"] / prompt, 4)
-                if prompt > 0 else None,
+                "cache_read_ratio": telemetry._cache_read_ratio(usage),
             })
+        elif etype == "session.usage_record" and not followup:
+            metrics = data.get("modelMetrics")
+            if isinstance(metrics, dict):
+                record_models |= {key for key in metrics if isinstance(key, str) and key}
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -703,12 +723,16 @@ def _summarize_events_slice(
             if "python" in cmd_s.lower():
                 python_executed = True
 
+    if not usage_events_seen and record_models:
+        models |= record_models
+        unattributed_frames = 0
+    route_verified = route_complete and closed and not active and unattributed_frames == 0
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
     event_usage = summed if complete and closed and not active and per_call_usage else None
 
     return {
-        "served_models": sorted(models) if route_complete and closed and not active else [],
+        "served_models": sorted(models) if route_verified else [],
         "usage_event_count": len(per_call_usage),
         "per_call_usage": per_call_usage,
         "event_usage": event_usage,
@@ -764,6 +788,7 @@ def build_episode_telemetry(
         pricing=pricing,
         executed_flags=executed_flags,
     )
+    receipt["requested_usage_accounting_mode"] = accounting_mode
     receipt["usage_source"] = (
         "events_slice" if use_events else "acp_response_usage"
     ) if receipt["reconciliation_verified"] else "incomplete"

@@ -35,17 +35,21 @@ class Stage2Pricing:
 DEFAULT_STAGE2_PRICING = Stage2Pricing()
 
 
-def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int:
+def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    """Return the first present counter, or None when it is absent or not a non-negative int."""
     for key in keys:
-        if key in mapping and mapping[key] is not None:
-            val = int(mapping[key])
-            return max(0, val)
-    return 0
+        if mapping.get(key) is not None:
+            val = mapping[key]
+            return val if type(val) is int and val >= 0 else None
+    return None
 
 
-def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int] | None:
-    """Normalize camelCase or snake_case ACP usage dict into canonical integer counters."""
-    if not payload:
+def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int | None] | None:
+    """Normalize camelCase or snake_case ACP usage dict into canonical counters.
+
+    Counters absent from the payload stay ``None``; they are never synthesized as zero.
+    """
+    if not payload or not any(payload.get(key) is not None for key in USAGE_KEYS):
         return None
 
     in_tok = _first_int(payload, ("inputTokens", "input_tokens"))
@@ -64,14 +68,15 @@ def normalize_usage_payload(payload: dict[str, Any] | None) -> dict[str, int] | 
     )
     total_keys = ("totalTokens", "total_tokens")
     total_tok = _first_int(payload, total_keys)
-    if not any(payload.get(key) is not None for key in total_keys):
+    if not any(payload.get(key) is not None for key in total_keys) and None not in (in_tok, out_tok):
         total_tok = in_tok + out_tok
-    if not any(payload.get(key) is not None for key in USAGE_KEYS):
-        return None
-    prompt, uncached = _prompt_input_breakdown(in_tok, cr_tok)
-    if "total_prompt_input_tokens" in payload and "uncached_input_tokens" in payload:
-        prompt = payload["total_prompt_input_tokens"]
-        uncached = payload["uncached_input_tokens"]
+    if any(payload.get(key) is not None for key in ("total_prompt_input_tokens", "uncached_input_tokens")):
+        prompt = _first_int(payload, ("total_prompt_input_tokens",))
+        uncached = _first_int(payload, ("uncached_input_tokens",))
+    elif None not in (in_tok, cr_tok):
+        prompt, uncached = _prompt_input_breakdown(in_tok, cr_tok)
+    else:
+        prompt = uncached = None
 
     return {
         "input_tokens": in_tok,
@@ -109,48 +114,41 @@ def _prompt_input_breakdown(input_tokens: int, cached_read_tokens: int) -> tuple
     return total_prompt, uncached
 
 
-def _stage2_usd(counters: dict[str, int], pricing: Stage2Pricing) -> float:
+def _stage2_usd(counters: dict[str, int | None] | None, pricing: Stage2Pricing) -> float | None:
+    if counters is None:
+        return None
+    priced = (counters["uncached_input_tokens"], counters["cached_read_tokens"], counters["output_tokens"])
+    if None in priced:
+        return None
     return (
-        counters["uncached_input_tokens"] * pricing.uncached_input_per_m
-        + counters["cached_read_tokens"] * pricing.cached_read_per_m
-        + counters["output_tokens"] * pricing.output_per_m
+        priced[0] * pricing.uncached_input_per_m
+        + priced[1] * pricing.cached_read_per_m
+        + priced[2] * pricing.output_per_m
     ) / 1_000_000.0
 
 
-def compute_stage2_usd(
-    input_tokens: int,
-    cached_read_tokens: int,
-    output_tokens: int,
-    *,
-    pricing: Stage2Pricing = DEFAULT_STAGE2_PRICING,
-) -> tuple[float, int, int, int, int]:
-    """Price a single raw usage record and return its input/output breakdown."""
-    prompt, uncached = _prompt_input_breakdown(input_tokens, cached_read_tokens)
-    usd = _stage2_usd({
-        "uncached_input_tokens": uncached,
-        "cached_read_tokens": cached_read_tokens,
-        "output_tokens": output_tokens,
-    }, pricing)
-    return usd, prompt, uncached, cached_read_tokens, output_tokens
+def _cache_read_ratio(counters: dict[str, int | None] | None) -> float | None:
+    if counters is None:
+        return None
+    cached, prompt = counters["cached_read_tokens"], counters["total_prompt_input_tokens"]
+    return round(cached / prompt, 4) if cached is not None and prompt else None
 
 
 def _build_turn_record(
     *,
     turn_index: int,
     executed: bool,
-    raw_usage: dict[str, int] | None,
-    delta: dict[str, int] | None,
+    raw_usage: dict[str, int | None] | None,
+    delta: dict[str, int | None] | None,
     pricing: Stage2Pricing,
 ) -> dict[str, Any]:
-    prompt = delta["total_prompt_input_tokens"] if delta is not None else 0
     return {
         "turn_index": turn_index,
         "executed": executed,
         "raw_usage": raw_usage,
         **{f"delta_{field}": delta[field] if delta is not None else None for field in COUNTERS},
-        "delta_cache_read_ratio": round(delta["cached_read_tokens"] / prompt, 4)
-        if delta is not None and prompt > 0 else None,
-        "delta_stage2_usd": _stage2_usd(delta, pricing) if delta is not None else None,
+        "delta_cache_read_ratio": _cache_read_ratio(delta),
+        "delta_stage2_usd": _stage2_usd(delta, pricing),
     }
 
 
@@ -205,13 +203,16 @@ def reconcile_session_usage(
     else:
         resolved_mode = "cumulative"
         for (_, prev), (i, curr) in zip(observed, observed[1:]):
-            if any(curr[field] < prev[field] for field in COUNTERS):
+            if any(
+                prev[field] is not None and curr[field] is not None and curr[field] < prev[field]
+                for field in COUNTERS
+            ):
                 resolved_mode = "per_turn_fallback"
                 notes.append(f"non_monotonic_turn_{i + 1}_fallback_to_per_turn")
                 break
 
     turns: list[dict[str, Any]] = []
-    zero = dict.fromkeys(COUNTERS, 0)
+    zero: dict[str, int | None] = dict.fromkeys(COUNTERS, 0)
     prev_cum = zero
     for idx, (raw, executed) in enumerate(zip(normalized, flags)):
         if not executed:
@@ -219,7 +220,11 @@ def reconcile_session_usage(
         elif missing or raw is None:
             delta = None
         elif resolved_mode == "cumulative":
-            delta = {field: raw[field] - prev_cum[field] for field in COUNTERS}
+            delta = {
+                field: raw[field] - prev_cum[field]
+                if raw[field] is not None and prev_cum[field] is not None else None
+                for field in COUNTERS
+            }
             prev_cum = raw
         else:
             delta = raw
@@ -234,26 +239,31 @@ def reconcile_session_usage(
             )
         )
 
-    totals = {
-        field: sum(t[f"delta_{field}"] for t in turns) for field in COUNTERS
-    } if not missing else None
-    tot_prompt = totals["total_prompt_input_tokens"] if totals is not None else 0
-    tot_usd = _stage2_usd(totals, pricing) if totals is not None else None
+    totals: dict[str, int | None] | None = None
+    if not missing:
+        totals = {}
+        for field in COUNTERS:
+            values = [t[f"delta_{field}"] for t in turns]
+            totals[field] = None if None in values else sum(values)
+        notes.extend(f"unknown_counter_{field}" for field in COUNTERS if totals[field] is None)
+    tot_usd = _stage2_usd(totals, pricing)
 
     # Strict incremental added cost: post-Turn-1 incremental USD / Turn-1 incremental USD.
     executed_turns = [t for t in turns if t["executed"]]
-    if missing:
+    executed_usd = [t["delta_stage2_usd"] for t in executed_turns]
+    if None in executed_usd:
         added_token_cost_pct = None
-    elif len(executed_turns) >= 2 and executed_turns[0]["delta_stage2_usd"] > 0.0:
-        followup_usd = sum(t["delta_stage2_usd"] for t in executed_turns[1:])
-        added_token_cost_pct = round(
-            100.0 * followup_usd / executed_turns[0]["delta_stage2_usd"], 2
-        )
-    else:
+    elif len(executed_usd) < 2:
         added_token_cost_pct = 0.0
+    elif executed_usd[0] > 0.0:
+        added_token_cost_pct = round(100.0 * sum(executed_usd[1:]) / executed_usd[0], 2)
+    else:
+        added_token_cost_pct = None
 
     reconciliation_verified = (
-        tot_usd is not None
+        totals is not None
+        and None not in totals.values()
+        and tot_usd is not None
         and all(
             t["delta_stage2_usd"] >= 0.0 and all(t[f"delta_{field}"] >= 0 for field in COUNTERS)
             for t in turns
@@ -277,8 +287,7 @@ def reconcile_session_usage(
             if field != "total_tokens"
         },
         "session_total_tokens": totals["total_tokens"] if totals is not None else None,
-        "session_total_cache_read_ratio": round(totals["cached_read_tokens"] / tot_prompt, 4)
-        if totals is not None and tot_prompt > 0 else None,
+        "session_total_cache_read_ratio": _cache_read_ratio(totals),
         "session_total_stage2_usd": tot_usd,
         "added_token_cost_pct": added_token_cost_pct,
         "reconciliation_verified": reconciliation_verified,
