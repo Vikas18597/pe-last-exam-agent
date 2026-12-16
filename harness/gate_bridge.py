@@ -112,11 +112,40 @@ print(json.dumps({
 """
 
 _WORKER = """
-import base64, io, json, posixpath, sys, zipfile, zlib
+import base64, io, json, mmap, posixpath, sys, zipfile, zlib
 from types import SimpleNamespace
 
 class _GateResourceLimitError(BaseException):
     pass
+
+class _GateGuardLostError(BaseException):
+    pass
+
+_MEM_EXC = _GateResourceLimitError("worker memory exhausted")
+_GUARD_LOST_EXC = _GateGuardLostError("worker memory guard detached")
+_BALLAST_BYTES = 4 * 1024 * 1024
+_BALLAST = []
+
+def _allocate_ballast():
+    if _BALLAST:
+        return
+    try:
+        _BALLAST.append(mmap.mmap(-1, _BALLAST_BYTES))
+    except OSError:
+        try:
+            _BALLAST.append(bytearray(_BALLAST_BYTES))
+        except MemoryError:
+            pass
+
+def _release_ballast():
+    while _BALLAST:
+        item = _BALLAST.pop()
+        close = getattr(item, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
 
 def _apply_memory_limit(limit_bytes):
     if not limit_bytes or limit_bytes <= 0:
@@ -191,6 +220,7 @@ class _BoundedZipFile:
 
 def main():
     req = json.loads(sys.stdin.read())
+    _allocate_ballast()
     _apply_memory_limit(req.get("worker_memory_bytes"))
     files = req["files"]
     walked = req["walked"]
@@ -221,15 +251,40 @@ def main():
         }
     )
 
+    _mem_hit = [False]
+    mon = getattr(sys, "monitoring", None)
+    mon_tool_id = None
+
+    def _on_monitoring_raise(code, offset, exc):
+        if isinstance(exc, MemoryError):
+            _mem_hit[0] = True
+            _release_ballast()
+            raise _MEM_EXC
+
     def _resource_guard(frame, event, arg):
-        if frame.f_globals is not gate:
-            return None
         frame.f_trace_lines = False
         if event == "exception" and isinstance(arg[1], MemoryError):
-            raise _GateResourceLimitError("worker memory exhausted")
+            _mem_hit[0] = True
+            _release_ballast()
+            raise _MEM_EXC
         return _resource_guard
 
-    sys.settrace(_resource_guard)
+    if mon is not None:
+        for cand in (3, 4, 5, 2, 1, 0):
+            try:
+                mon.use_tool_id(cand, "pre_exit_gate_guard")
+                mon_tool_id = cand
+                break
+            except ValueError:
+                continue
+
+    if mon_tool_id is not None:
+        raise_event = mon.events.RAISE
+        mon.register_callback(mon_tool_id, raise_event, _on_monitoring_raise)
+        mon.set_events(mon_tool_id, raise_event)
+    else:
+        sys.settrace(_resource_guard)
+
     try:
         if req["action"] == "snapshot":
             result = gate["snapshot_workspace"](req["roots"])
@@ -237,15 +292,42 @@ def main():
             result = gate["inspect_workspace"](
                 req["roots"], req["input_snapshot"], req["final_reply"]
             )
+        if _mem_hit[0]:
+            _release_ballast()
+            raise _MEM_EXC
+        if mon_tool_id is not None:
+            events = mon.get_events(mon_tool_id)
+            prev_cb = mon.register_callback(mon_tool_id, raise_event, None)
+            guard_active = (
+                mon.get_tool(mon_tool_id) == "pre_exit_gate_guard"
+                and bool(events & raise_event)
+                and prev_cb is _on_monitoring_raise
+            )
+        else:
+            guard_active = sys.gettrace() is _resource_guard
+        if not guard_active:
+            raise _GUARD_LOST_EXC
     finally:
-        sys.settrace(None)
+        if mon_tool_id is not None:
+            mon.set_events(mon_tool_id, 0)
+            mon.register_callback(mon_tool_id, raise_event, None)
+            mon.free_tool_id(mon_tool_id)
+        else:
+            sys.settrace(None)
     sys.stdout.write(json.dumps(result))
 
 try:
     main()
 except (MemoryError, _GateResourceLimitError) as exc:
-    sys.stderr.write(f"RESOURCE_LIMIT: {exc}\\n")
+    _release_ballast()
+    msg = str(exc) or "worker memory exhausted"
+    sys.stderr.write("\\nRESOURCE_LIMIT: " + msg + "\\n")
     sys.exit(2)
+except _GateGuardLostError as exc:
+    _release_ballast()
+    msg = str(exc) or "worker memory guard detached"
+    sys.stderr.write("\\nGUARD_LOST: " + msg + "\\n")
+    sys.exit(3)
 """
 
 
@@ -555,7 +637,17 @@ class PreExitGateBridge:
                     pass
 
         if proc.returncode != 0:
-            detail = stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
+            raw_detail = stderr.decode("utf-8", "replace").strip()
+            lines = [line.strip() for line in raw_detail.splitlines() if line.strip()]
+            tagged = next(
+                (
+                    line
+                    for line in reversed(lines)
+                    if line.startswith(("RESOURCE_LIMIT:", "GUARD_LOST:"))
+                ),
+                None,
+            )
+            detail = tagged or raw_detail or f"exit {proc.returncode}"
             raise RuntimeError(f"pre_exit_gate worker failed: {detail[:300]}")
         return _extract_json(stdout.decode("utf-8", "replace"))
 
