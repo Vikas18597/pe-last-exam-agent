@@ -2731,21 +2731,27 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             fh.write(',"data":{}}\\n')
                         elif repaired_tail and turn == 2:
                             tail_model = "other-model" if MODE.startswith("followup_repaired_foreign_") else MODEL
+                            tail_usage = {"model": tail_model, **USAGE}
+                            if MODE == "followup_repaired_conflicting_closed":
+                                tail_usage["turnId"] = "2"
                             fh.write(',"data":' + json.dumps({
                                 "turnId": "1",
-                                "usage": {"model": tail_model, **USAGE},
+                                "usage": tail_usage,
                             }) + '}\\n')
                         elif MODE.startswith("followup_late_") and turn == 2:
                             late_model = "other-model" if MODE == "followup_late_foreign_closed" else MODEL
                             nested_id = "2" if MODE == "followup_late_conflicting_closed" else "1"
-                            for event_type, data in (
+                            late_rows = [
                                 ("assistant.usage", {"turnId": "1", "model": MODEL, **USAGE}),
                                 ("session.usage_record", {"turnId": "1", "usage": {"model": MODEL, **USAGE}}),
                                 ("session.usage_record", {"usage": {"turnId": "1", "model": late_model, **USAGE}}),
                                 ("session.usage_record", {
                                     "turnId": "1", "usage": {"turnId": nested_id, "model": MODEL, **USAGE},
                                 }),
-                            ):
+                            ]
+                            if MODE == "followup_late_null_usage_closed":
+                                late_rows.append(("session.usage_record", {"turnId": "1", "usage": None}))
+                            for event_type, data in late_rows:
                                 fh.write(json.dumps({"type": event_type, "data": data}) + "\\n")
                         fh.write(json.dumps({"type": "assistant.turn_start", "data": start_data}) + "\\n")
                         if MODE in ("cancel_unicode", "followup_unicode"):
@@ -2846,6 +2852,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_late_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_late_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_late_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_late_null_usage_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_repaired_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
             ):
                 with self.subTest(scenario=scenario):
                     def _fake_client_factory(_cmd, *, cwd, env, _scenario=scenario):

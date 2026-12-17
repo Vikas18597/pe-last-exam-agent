@@ -748,32 +748,60 @@ def _split_followup_events(
     turn1_events: list[dict[str, Any] | None],
     events: list[dict[str, Any] | None],
 ) -> tuple[
-    list[dict[str, Any] | None] | None,
+    list[dict[str, Any] | None],
     list[dict[str, Any] | None],
     list[dict[str, Any] | None] | None,
 ]:
     boundary = len(turn1_events)
     if events[:boundary] == turn1_events:
         turn2_events = events[boundary:]
-        return turn1_events, turn2_events, turn2_events
+        return turn2_events, turn2_events, turn2_events
     parsed_prefix = [ev for ev in turn1_events if ev is not None]
     parsed_events = [ev for ev in events if ev is not None]
     parsed_boundary = len(parsed_prefix)
     if parsed_events[:parsed_boundary] != parsed_prefix:
-        return None, [], None
+        return [], [], None
     legacy_turn2_events = parsed_events[parsed_boundary:]
     if (
         len(events) >= boundary
         and turn1_events[-1] is None
         and events[:boundary - 1] == turn1_events[:-1]
     ):
-        return events[:boundary], events[boundary:], legacy_turn2_events
-    return None, [], legacy_turn2_events
+        return events[boundary:], events[boundary - 1:], legacy_turn2_events
+    return [], [], legacy_turn2_events
+
+
+def _is_late_turn1_usage(ev: dict[str, Any] | None, turn1_ids: list[Any]) -> bool:
+    if ev is None or ev.get("type") not in ("assistant.usage", "session.usage_record"):
+        return False
+    data = ev.get("data")
+    if not isinstance(data, dict):
+        return False
+    if ev["type"] == "assistant.usage":
+        model_data = data
+        ids = [data.get("turnId")]
+    else:
+        model_data = data.get("usage")
+        if not isinstance(model_data, dict):
+            return False
+        metrics = data.get("modelMetrics", {})
+        if not isinstance(metrics, dict) or any(not _is_valid_model_name(key) for key in metrics):
+            return False
+        ids = [data.get("turnId"), model_data.get("turnId")]
+    explicit_ids = [turn_id for turn_id in ids if turn_id is not None]
+    models, malformed = _inspect_event_models(model_data, strict=True)
+    return (
+        bool(explicit_ids)
+        and explicit_ids[0] in turn1_ids
+        and all(turn_id == explicit_ids[0] for turn_id in explicit_ids)
+        and bool(models)
+        and not malformed
+    )
 
 
 def _attribute_late_turn1_usage(
     turn1_events: list[dict[str, Any] | None],
-    turn2_events: list[dict[str, Any] | None],
+    route_events: list[dict[str, Any] | None],
 ) -> tuple[list[dict[str, Any] | None], list[dict[str, Any] | None]]:
     turn1_ids = [
         ev["data"]["turnId"]
@@ -783,25 +811,15 @@ def _attribute_late_turn1_usage(
     ]
     late_usage = []
     followup_events = []
-    for index, ev in enumerate(turn2_events):
+    for index, ev in enumerate(route_events):
         if ev is not None and ev.get("type") == "assistant.turn_start":
-            followup_events.extend(turn2_events[index:])
+            followup_events.extend(route_events[index:])
             break
-        if ev is not None and ev.get("type") in ("assistant.usage", "session.usage_record"):
-            data = ev.get("data")
-            if isinstance(data, dict):
-                usage = data.get("usage") if ev["type"] == "session.usage_record" else None
-                ids = [data.get("turnId"), usage.get("turnId") if isinstance(usage, dict) else None]
-                explicit_ids = [turn_id for turn_id in ids if turn_id is not None]
-                if (
-                    explicit_ids
-                    and explicit_ids[0] in turn1_ids
-                    and all(turn_id == explicit_ids[0] for turn_id in explicit_ids)
-                ):
-                    late_usage.append(ev)
-                    continue
-        followup_events.append(ev)
-    return turn1_events + late_usage, followup_events
+        if _is_late_turn1_usage(ev, turn1_ids):
+            late_usage.append(ev)
+        else:
+            followup_events.append(ev)
+    return late_usage, followup_events
 
 
 def _is_valid_model_name(value: Any) -> bool:
@@ -1310,6 +1328,7 @@ def _run_acp_episode(
         turn2_sub_deadline_s: int | None = None
         turn2_margin_at_cancel_s: float | None = None
         turn2_summary: dict[str, Any] = {}
+        followup_events: list[dict[str, Any] | None] | None = None
         legacy_route_verified = False
 
         after_manifest: dict[str, Any] | None = None
@@ -1451,9 +1470,8 @@ def _run_acp_episode(
                             turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
                         shutdown_confirmed = client.close() is not None
                         if shutdown_confirmed:
-                            _, _, legacy_events = _split_followup_events(
-                                turn1_events, _read_session_events(cop_home, session_id),
-                            )
+                            followup_events = _read_session_events(cop_home, session_id)
+                            _, _, legacy_events = _split_followup_events(turn1_events, followup_events)
                             legacy_summary = _summarize_events_slice(
                                 legacy_events or [], turn2_resp, followup=True, requested_model=model,
                             )
@@ -1536,30 +1554,35 @@ def _run_acp_episode(
             )
             legacy_route_verified = turn1_summary["route_verified"]
         elif turn2_status == "cancelled":
-            final_turn1_events, turn2_events, legacy_events = _split_followup_events(
-                turn1_events, _read_session_events(cop_home, session_id),
-            )
-            if final_turn1_events is not None:
-                final_turn1_events, turn2_events = _attribute_late_turn1_usage(
-                    final_turn1_events, turn2_events,
-                )
+            if followup_events is None:
+                try:
+                    followup_events = _read_session_events(cop_home, session_id)
+                except OSError:
+                    followup_events = []
+            turn2_events, route_events, legacy_events = _split_followup_events(turn1_events, followup_events)
+            late_usage, route_events = _attribute_late_turn1_usage(turn1_events, route_events)
             if acp_exit_code is not None:
                 if legacy_events is None:
                     turn1_summary = _summarize_events_slice([], turn1_resp, requested_model=model)
-                elif final_turn1_events is not None and final_turn1_events != turn1_events:
+                elif late_usage:
                     finalized_turn1 = _summarize_events_slice(
-                        final_turn1_events, turn1_resp, requested_model=model,
+                        turn1_events + late_usage, turn1_resp, requested_model=model,
                     )
                     turn1_summary["served_models"] = finalized_turn1["served_models"]
                     turn1_summary["route_verified"] = finalized_turn1["route_verified"]
-            turn2_summary = _summarize_events_slice(
-                turn2_events,
-                turn2_resp,
-                followup=True,
-                turn_status=turn2_status,
-                requested_model=model,
-                shutdown_confirmed=acp_exit_code is not None,
+            turn2_summary, route_summary = (
+                _summarize_events_slice(
+                    slice_events,
+                    turn2_resp,
+                    followup=True,
+                    turn_status=turn2_status,
+                    requested_model=model,
+                    shutdown_confirmed=acp_exit_code is not None,
+                )
+                for slice_events in (turn2_events, route_events)
             )
+            turn2_summary["served_models"] = route_summary["served_models"]
+            turn2_summary["route_verified"] = route_summary["route_verified"]
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
