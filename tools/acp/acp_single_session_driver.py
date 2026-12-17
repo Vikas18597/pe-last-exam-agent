@@ -810,14 +810,16 @@ def _attribute_late_turn1_usage(
             and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
         ]
 
+    turn1_ids = start_ids(turn1_events)
     followup_ids = start_ids(route_events)
-    turn1_ids = [turn_id for turn_id in start_ids(turn1_events) if turn_id not in followup_ids]
+    distinct_turn1_ids = [turn_id for turn_id in turn1_ids if turn_id not in followup_ids]
+    reused_id = len(distinct_turn1_ids) != len(turn1_ids)
     late_usage = []
     followup_events = []
     for ev in route_events:
-        if _is_late_turn1_usage(ev, turn1_ids):
+        if _is_late_turn1_usage(ev, distinct_turn1_ids):
             late_usage.append(ev)
-        else:
+        elif not reused_id:
             followup_events.append(ev)
     return late_usage, followup_events
 
@@ -943,7 +945,7 @@ def _summarize_events_slice(
             conflicting_id = event_turn_id not in (None, turn_id)
             if (
                 not active
-                or (conflicting_id and (is_cancelled or turn_id is not None))
+                or (conflicting_id and turn_id is not None)
                 or (followup and event_turn_id != turn_id)
             ):
                 complete = False
@@ -956,15 +958,17 @@ def _summarize_events_slice(
                 complete = False
                 unverified_usage_observed = True
                 continue
+            route_conflict = is_cancelled and conflicting_id
             frame_has_model = frame_has_model or bool(ev_models)
             if etype == "assistant.turn_end":
+                route_complete = route_complete and not route_conflict
                 complete = complete and frame_has_usage
                 unattributed_frames += not frame_has_model
                 active = False
                 closed = True
                 continue
-            last_frame_has_usage = True
-            unverified_usage_observed |= not ev_models
+            last_frame_has_usage |= not route_conflict
+            unverified_usage_observed |= route_conflict or not ev_models
             usage = telemetry.normalize_usage_payload(data)
             if usage is None or any(value is None for key, value in usage.items() if key != "total_tokens"):
                 complete = False

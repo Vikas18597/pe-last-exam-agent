@@ -2754,10 +2754,12 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     }), flush=True)
                 elif method == "session/prompt":
                     turn += 1
-                    turn_id = "1" if MODE == "followup_reused_turn_id_closed" else str(turn)
+                    reused_id = MODE.startswith("followup_reused_")
+                    idless_start = MODE == "cancel_idless_tagged_closed"
+                    turn_id = "1" if reused_id else str(turn)
                     completed = MODE in ("complete_ok", "followup_ok") or (MODE.startswith("followup_") and turn == 1)
                     legacy_only = MODE == "followup_legacy_only" and turn == 2
-                    start_data = {"turnId": turn_id}
+                    start_data = {} if idless_start else {"turnId": turn_id}
                     if legacy_only:
                         start_data["model"] = MODEL
                     repaired_tail = MODE.startswith("followup_repaired_")
@@ -2775,7 +2777,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                                 "turnId": "1",
                                 "usage": tail_usage,
                             }) + '}\\n')
-                        elif MODE.startswith("followup_late_") and turn == 2:
+                        elif MODE.startswith(("followup_late_", "followup_reused_")) and turn == 2:
                             late_model = "other-model" if MODE.endswith("_foreign_closed") else MODEL
                             nested_id = "2" if MODE == "followup_late_conflicting_closed" else "1"
                             opening_rows = [
@@ -2788,8 +2790,12 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             ]
                             if MODE == "followup_late_null_usage_closed":
                                 opening_rows.append(("session.usage_record", {"turnId": "1", "usage": None}))
+                            if reused_id:
+                                variant = MODE.removeprefix("followup_reused_").removesuffix("_closed")
+                                index = ("assistant", "envelope", "nested", "both").index(variant)
+                                opening_rows = [opening_rows[index]]
                         start_row = ("assistant.turn_start", start_data)
-                        if MODE.startswith("followup_late_after_start_"):
+                        if reused_id or MODE.startswith("followup_late_after_start_"):
                             opening_rows.insert(0, start_row)
                         else:
                             opening_rows.append(start_row)
@@ -2799,7 +2805,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             fh.write(json.dumps({
                                 "type": "assistant.message", "data": {"content": "first\\u2028second"},
                             }, ensure_ascii=False) + "\\n")
-                        if MODE != "cancel_zero_usage" and not legacy_only:
+                        if MODE != "cancel_zero_usage" and not legacy_only and not (reused_id and turn == 2):
                             fh.write(json.dumps({
                                 "type": "assistant.usage",
                                 "data": {"turnId": turn_id, "model": MODEL, **USAGE},
@@ -2844,8 +2850,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": pending_prompt_id,
                         "result": {
-                            "stopReason": "end_turn" if MODE.startswith("followup_") else "cancelled",
-                            "usage": USAGE,
+                            "stopReason": "end_turn" if MODE.startswith("followup_") or idless_start else "cancelled",
+                            "usage": {"totalTokens": 1050} if idless_start else USAGE,
                         },
                     }), flush=True)
                     pending_prompt_id = None
@@ -2872,6 +2878,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
 
             for scenario, turn1_status, turn2_status, expected_reason, expected_chk2, expected_exit in (
                 ("cancel_with_usage", "cancelled", "skipped", "solver_timeout", True, 1),
+                ("cancel_idless_tagged_closed", "cancelled", "skipped", "solver_timeout", False, 1),
                 ("cancel_unconfirmed_shutdown", "cancelled", "skipped", "solver_timeout", False, 1),
                 ("cancel_unicode", "cancelled", "skipped", "solver_timeout", True, 1),
                 ("cancel_malformed", "cancelled", "skipped", "solver_timeout", False, 1),
@@ -2898,7 +2905,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_late_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_late_after_start_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_late_after_start_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
-                ("followup_reused_turn_id_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_reused_assistant_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_reused_envelope_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_reused_nested_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_reused_both_closed", "ok", "cancelled", "solver_timeout", False, 0),
                 ("followup_late_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
                 ("followup_late_null_usage_closed", "ok", "cancelled", "solver_timeout", False, 0),
                 ("followup_repaired_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
@@ -2994,6 +3004,15 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     if followup:
                         self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_turn2_models)
                         self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_turn2_models == [model])
+                    if scenario == "cancel_idless_tagged_closed" or scenario.startswith("followup_reused_"):
+                        summary = receipt["turn2" if followup else "turn1"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 1)
+                        self.assertTrue(summary["event_frames_complete"])
+                    if scenario == "cancel_idless_tagged_closed":
+                        telemetry = receipt["telemetry"]
+                        self.assertEqual(telemetry["usage_source"], "events_slice")
+                        self.assertTrue(telemetry["reconciliation_verified"])
+                        self.assertEqual(telemetry["turn_1_delta_total_tokens"], 1050)
                     if scenario.startswith("followup_late_after_start_"):
                         self.assertEqual(receipt["turn1"]["summary"]["usage_event_count"], 1)
                         self.assertEqual(receipt["turn2"]["summary"]["usage_event_count"], 1)
