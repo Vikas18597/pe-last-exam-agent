@@ -108,11 +108,31 @@ counts and costs unknown. Reference costs use the fixed Hydrogen rates in
 Usage reconciliation is verified only when every reconciled counter is known.
 Unconfirmed counts and costs are `null`, not zero.
 
-For `CHK-2`, each executed turn must resolve to the requested model only.
-Turn 1 can use unframed `data.usage` model IDs or session-wide `data.modelMetrics`
-as route evidence. Turn 2 needs model evidence from its own closed assistant
-frames; session-wide metrics do not establish its route or supply per-call
-counters.
+## Served-model verification (`CHK-2`)
+
+Each executed turn must resolve to the requested model only. For completed
+turns, Turn 1 can use unframed `data.usage` model IDs or session-wide
+`data.modelMetrics` as route evidence. Turn 2 needs model evidence from its own
+closed assistant frames; session-wide metrics do not establish its route or
+supply per-call counters.
+
+After ACP shutdown is confirmed, a cancelled turn can still verify its route
+without `assistant.turn_end`. Its last frame must contain attributable
+`assistant.usage` or `session.usage_record` (`data.usage`) for the requested
+model, and all observed model names must be well-formed and match that model.
+If the frame closed during cancellation grace, the ACP response must report
+`end_turn`. For a cancelled Turn 2, the usage that proves the route must carry a
+matching turn ID that was not reused from Turn 1. Untagged usage records may
+still count toward accounting but cannot prove that follow-up's route. Missing,
+ambiguous, malformed, or conflicting route evidence leaves the cancelled
+turn's `summary.served_models` empty.
+
+The receipt keeps `status: "cancelled"` and sets `turn_incomplete: true` and
+`cancel_reason: "solver_timeout"` on the timed-out turn, even if its route
+verifies. Completed turns record `turn_incomplete: false` and
+`cancel_reason: null`. The CLI's stdout JSON also reports whether either turn
+was incomplete and its cancellation reason. Verifying a cancelled turn's
+route does not make it successful or change rollback or the CLI exit decision.
 
 A turn counts as successful only on stop reason `end_turn`. Receipts omit
 assistant prose and subprocess stderr.
