@@ -898,19 +898,20 @@ def _summarize_events_slice(
                 models |= u_models
                 malformed_model_observed = malformed_model_observed or u_malformed
                 event_turn_ids = (data.get("turnId"), u_obj.get("turnId"))
+                unverified_usage_observed |= not u_models
                 if (
                     not active
                     or any(value is not None and value != turn_id for value in event_turn_ids)
                     or (followup and turn_id is None)
                 ):
-                    if not active and not closed and all(value is None for value in event_turn_ids):
+                    unframed = not active and all(value is None for value in event_turn_ids)
+                    if unframed and not closed:
                         unframed_models |= u_models
-                    unverified_usage_observed = True
+                    unverified_usage_observed |= not unframed
                     complete = False
                     continue
                 frame_has_model = frame_has_model or bool(u_models)
                 last_frame_has_usage = True
-                unverified_usage_observed |= not u_models
                 usage = _normalize_session_usage_record(u_obj)
                 if usage is None or any(
                     value is None for key, value in usage.items() if key != "total_tokens"
@@ -1092,6 +1093,40 @@ def run_acp_episode(
     out_receipt_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run one complete single-session ACP episode (default-OFF Turn-2 control baseline)."""
+    receipt, _ = _run_acp_episode(
+        task_container=task_container,
+        workdir=workdir,
+        turn1_prompt=turn1_prompt,
+        mode=mode,
+        model=model,
+        effort=effort,
+        toolbox=toolbox,
+        wall_clock_cap_s=wall_clock_cap_s,
+        sub_deadline_cap_s=sub_deadline_cap_s,
+        cancel_margin_s=cancel_margin_s,
+        usage_accounting_mode=usage_accounting_mode,
+        gh_config_dir=gh_config_dir,
+        out_receipt_path=out_receipt_path,
+    )
+    return receipt
+
+
+def _run_acp_episode(
+    *,
+    task_container: str,
+    workdir: str,
+    turn1_prompt: str,
+    mode: str,
+    model: str,
+    effort: str,
+    toolbox: str,
+    wall_clock_cap_s: float,
+    sub_deadline_cap_s: float,
+    cancel_margin_s: float,
+    usage_accounting_mode: str,
+    gh_config_dir: str | None,
+    out_receipt_path: Path | None,
+) -> tuple[dict[str, Any], bool]:
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {mode!r} (expected one of {VALID_MODES})")
     if usage_accounting_mode not in telemetry.VALID_ACCOUNTING_MODES:
@@ -1208,6 +1243,7 @@ def run_acp_episode(
         turn2_sub_deadline_s: int | None = None
         turn2_margin_at_cancel_s: float | None = None
         turn2_summary: dict[str, Any] = {}
+        turn2_legacy_route_verified = False
 
         after_manifest: dict[str, Any] | None = None
         after_readiness: dict[str, Any] | None = None
@@ -1359,13 +1395,20 @@ def run_acp_episode(
                                     requested_model=model,
                                 )
                                 events = []
+                            turn2_events = events[boundary:]
                             turn2_summary = _summarize_events_slice(
-                                events[boundary:],
+                                turn2_events,
                                 turn2_resp,
                                 followup=True,
                                 turn_status=turn2_status,
                                 requested_model=model,
                             )
+                            legacy_summary = (
+                                _summarize_events_slice(turn2_events, turn2_resp, followup=True)
+                                if turn2_status == "cancelled"
+                                else turn2_summary
+                            )
+                            turn2_legacy_route_verified = legacy_summary["served_models"] == [model]
                             if turn2_status != "ok":
                                 post_valid_reason = f"turn2_status_{turn2_status}"
                             elif turn2_summary["served_models"] != [model]:
@@ -1451,10 +1494,8 @@ def run_acp_episode(
         chk2_ok = (t1_models == [model]) and (
             (not turn2_executed) or (t2_models == [model])
         )
-        turn1_incomplete = turn1_status == "cancelled"
-        turn2_incomplete = turn2_status == "cancelled"
-        receipt_cancel_reason = (
-            turn1_cancel_reason if turn1_cancel_reason is not None else turn2_cancel_reason
+        legacy_route_verified = (t1_models == [model]) and (
+            (not turn2_executed) or turn2_legacy_route_verified
         )
 
         receipt: dict[str, Any] = {
@@ -1474,8 +1515,6 @@ def run_acp_episode(
             "boot_info": boot_info,
             "served_models": all_served_models,
             "served_model_verified_chk2": chk2_ok,
-            "turn_incomplete": turn1_incomplete or turn2_incomplete,
-            "cancel_reason": receipt_cancel_reason,
             "permission_requests_count": len(client.permission_requests),
             "acp_exit_code": acp_exit_code,
             "total_elapsed_s": round(time.monotonic() - episode_t0, 3),
@@ -1484,7 +1523,7 @@ def run_acp_episode(
             "telemetry": episode_telemetry,
             "turn1": {
                 "status": turn1_status,
-                "turn_incomplete": turn1_incomplete,
+                "turn_incomplete": turn1_status == "cancelled",
                 "cancel_reason": turn1_cancel_reason,
                 "elapsed_s": turn1_elapsed_s,
                 "cancel_latency_s": turn1_cancel_lat,
@@ -1511,7 +1550,7 @@ def run_acp_episode(
             "turn2": {
                 "executed": turn2_executed,
                 "status": turn2_status,
-                "turn_incomplete": turn2_incomplete,
+                "turn_incomplete": turn2_status == "cancelled",
                 "cancel_reason": turn2_cancel_reason,
                 "sub_deadline_s": turn2_sub_deadline_s,
                 "elapsed_s": turn2_elapsed_s,
@@ -1535,7 +1574,7 @@ def run_acp_episode(
             out_receipt_path.parent.mkdir(parents=True, exist_ok=True)
             out_receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
-        return receipt
+        return receipt, legacy_route_verified
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1565,7 +1604,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
-    receipt = run_acp_episode(
+    receipt, legacy_route_verified = _run_acp_episode(
         task_container=args.task_container,
         workdir=args.workdir,
         turn1_prompt=prompt_text,
@@ -1580,27 +1619,24 @@ def main(argv: list[str] | None = None) -> int:
         gh_config_dir=args.gh_config_dir,
         out_receipt_path=Path(args.out_receipt) if args.out_receipt else None,
     )
+    turn1, turn2 = receipt["turn1"], receipt["turn2"]
+    post = receipt["post_turn2"]
     print(json.dumps({
         "session_id": receipt["session_id"],
         "mode": receipt["mode"],
         "usage_accounting_mode": receipt["usage_accounting_mode"],
         "served_models": receipt["served_models"],
         "served_model_verified_chk2": receipt["served_model_verified_chk2"],
-        "turn_incomplete": receipt["turn_incomplete"],
-        "cancel_reason": receipt["cancel_reason"],
-        "turn1_status": receipt["turn1"]["status"],
-        "turn2_executed": receipt["turn2"]["executed"],
-        "turn2_status": receipt["turn2"]["status"],
+        "turn_incomplete": turn1["turn_incomplete"] or turn2["turn_incomplete"],
+        "cancel_reason": turn1["cancel_reason"] if turn1["turn_incomplete"] else turn2["cancel_reason"],
+        "turn1_status": turn1["status"],
+        "turn2_executed": turn2["executed"],
+        "turn2_status": turn2["status"],
         "added_token_cost_pct": receipt["telemetry"]["added_token_cost_pct"],
-        "rollback_attempted": receipt["post_turn2"]["rollback_attempted"],
-        "rollback_applied": receipt["post_turn2"]["rollback_applied"],
+        "rollback_attempted": post["rollback_attempted"],
+        "rollback_applied": post["rollback_applied"],
     }, indent=2))
-    post = receipt["post_turn2"]
-    ok = (
-        receipt["served_model_verified_chk2"]
-        and receipt["turn1"]["status"] == "ok"
-        and not receipt["turn_incomplete"]
-    )
+    ok = legacy_route_verified and turn1["status"] == "ok"
     return 0 if ok and (post["validated"] or post["rollback_applied"]) else 1
 
 
