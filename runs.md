@@ -10,5 +10,5 @@ All scores are **local ACP practice/screen scores**, not official dev or leaderb
 | 2026-12-17 | `W18-C2` | `4aa0795` | `google-cloud/gemini-4-neon` | `fc3` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 4 | screen | 0.4934 | 6.82 | ₹0 | 34,858,186 / 90.5% | 2,667.8 | KILL |
 | 2026-12-17 | `W19-A1` | `4aa0795` | `google-cloud/claude-opus-5-5` | `control` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 8 | screen | 0.5600 | 6.14 | ₹0 | 63,472,143 / 92.1% | 1,812.0 | KILL |
 
-- `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks; Turn-2 cost cap breached on `HRLCC`).
-- `W19-A1`: 2-seed × 4-task `claude-opus-5.5` control screen retained as Stage-1 Criterion 3 multi-model evidence (`0.5600` vs `gemini-4-neon` multi-seed `0.5817`, `$6.14` vs `$5.19`/task).
+- `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
+- `W19-A1`: 2-seed × 4-task `claude-opus-5.5` control screen retained as Stage-1 Criterion 3 multi-model evidence.

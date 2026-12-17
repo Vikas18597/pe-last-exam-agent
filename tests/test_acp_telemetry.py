@@ -374,21 +374,33 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             "uncached_input_per_m": 1.50, "cached_read_per_m": 0.075, "output_per_m": 7.50,
         })
 
-    def test_stage2_receipt_reports_opus_reference_rates_and_alias(self) -> None:
-        rec_canonical = reconcile_session_usage([SDS_TURN1_USAGE], model="claude-opus-5.5")
-        rec_alias = reconcile_session_usage([SDS_TURN1_USAGE], model="google-cloud/claude-opus-5-5")
-        self.assertEqual(rec_canonical, rec_alias)
-        self.assertTrue(rec_canonical["reconciliation_verified"])
-        self.assertEqual(rec_canonical["pricing_model"], "claude-opus-5.5")
-        self.assertEqual(rec_canonical["pricing"], {
-            "uncached_input_per_m": 4.00, "cached_read_per_m": 0.20, "output_per_m": 20.00,
-        })
-        expected_usd = (
-            rec_canonical["session_total_uncached_input_tokens"] * 4.00
-            + rec_canonical["session_total_cached_read_tokens"] * 0.20
-            + rec_canonical["session_total_output_tokens"] * 20.00
-        ) / 1_000_000.0
-        self.assertAlmostEqual(rec_canonical["session_total_stage2_usd"], expected_usd, places=12)
+    def test_stage2_receipt_prices_isolated_opus_tokens_and_alias(self) -> None:
+        cases = (
+            ("uncached_input_tokens", _usage(inputTokens=1, totalTokens=1), 0.000004),
+            ("cached_read_tokens", _usage(inputTokens=1, cachedReadTokens=1, totalTokens=1), 0.00000020),
+            ("cached_read_tokens", {
+                "input_tokens": 0, "cached_read_tokens": 1, "cached_write_tokens": 0,
+                "output_tokens": 0, "thought_tokens": 0, "total_tokens": 1,
+            }, 0.00000020),
+            ("output_tokens", _usage(outputTokens=1, totalTokens=1), 0.000020),
+        )
+        for token_field, usage, expected_usd in cases:
+            with self.subTest(usage=usage):
+                rec = reconcile_session_usage([usage], model="claude-opus-5.5", accounting_mode="per_turn")
+                alias = reconcile_session_usage(
+                    [usage], model="google-cloud/claude-opus-5-5", accounting_mode="per_turn",
+                )
+                self.assertEqual(rec, alias)
+                self.assertTrue(rec["reconciliation_verified"])
+                self.assertEqual(rec["pricing_model"], "claude-opus-5.5")
+                self.assertEqual(rec["pricing"], {
+                    "uncached_input_per_m": 4.00, "cached_read_per_m": 0.20, "output_per_m": 20.00,
+                })
+                for field in ("uncached_input_tokens", "cached_read_tokens", "output_tokens"):
+                    self.assertEqual(rec[f"session_total_{field}"], int(field == token_field))
+                self.assertAlmostEqual(rec["turns"][0]["delta_stage2_usd"], expected_usd, places=18)
+                self.assertAlmostEqual(rec["turn_1_delta_stage2_usd"], expected_usd, places=18)
+                self.assertAlmostEqual(rec["session_total_stage2_usd"], expected_usd, places=18)
 
     def test_build_episode_telemetry_auto_detects_events_vs_acp_response(self) -> None:
         # Case 1: ACP response cumulative payloads (usage_event_count == 0)

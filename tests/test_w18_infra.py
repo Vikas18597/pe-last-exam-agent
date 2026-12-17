@@ -56,32 +56,28 @@ class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unsupported Stage-2 pricing model"):
                     telemetry.reconcile_session_usage([], model=model)
 
-    def test_reconciliation_prices_turns_and_totals_without_changing_tokens(self) -> None:
+    def test_reconciliation_prices_single_token_deltas_without_changing_tokens(self) -> None:
         t1 = {
-            "inputTokens": 2_000_000,
-            "cachedReadTokens": 1_500_000,
+            "inputTokens": 1,
+            "cachedReadTokens": 0,
             "cachedWriteTokens": 0,
-            "outputTokens": 100_000,
-            "thoughtTokens": 25_000,
-            "totalTokens": 2_100_000,
+            "outputTokens": 0,
+            "thoughtTokens": 0,
+            "totalTokens": 1,
         }
-        t2 = {
-            "inputTokens": 2_500_000,
-            "cachedReadTokens": 1_950_000,
-            "cachedWriteTokens": 0,
-            "outputTokens": 120_000,
-            "thoughtTokens": 30_000,
-            "totalTokens": 2_620_000,
-        }
-        rec_default = telemetry.reconcile_session_usage([t1, t2])
-        rec_hyd = telemetry.reconcile_session_usage([t1, t2], model="gemini-4-hydrogen")
-        rec_neon = telemetry.reconcile_session_usage([t1, t2], model="google-cloud/gemini-4-neon")
-        rec_opus = telemetry.reconcile_session_usage([t1, t2], model="claude-opus-5.5")
-        rec_opus_alias = telemetry.reconcile_session_usage([t1, t2], model="google-cloud/claude-opus-5-5")
+        t2 = {**t1, "inputTokens": 2, "cachedReadTokens": 1, "totalTokens": 2}
+        t3 = {**t2, "outputTokens": 1, "totalTokens": 3}
+        payloads = [t1, t2, t3]
+        rec_default = telemetry.reconcile_session_usage(payloads)
+        rec_hyd = telemetry.reconcile_session_usage(payloads, model="gemini-4-hydrogen")
+        rec_neon = telemetry.reconcile_session_usage(payloads, model="google-cloud/gemini-4-neon")
+        rec_opus = telemetry.reconcile_session_usage(payloads, model="claude-opus-5.5")
+        rec_opus_alias = telemetry.reconcile_session_usage(payloads, model="google-cloud/claude-opus-5-5")
 
         self.assertTrue(rec_default["reconciliation_verified"])
         self.assertTrue(rec_neon["reconciliation_verified"])
         self.assertTrue(rec_opus["reconciliation_verified"])
+        self.assertEqual(rec_default["usage_accounting_mode"], "cumulative")
         self.assertEqual(rec_default["pricing_model"], "gemini-4-hydrogen")
         self.assertEqual(rec_neon["pricing_model"], "gemini-4-neon")
         self.assertEqual(rec_opus["pricing_model"], "claude-opus-5.5")
@@ -94,13 +90,16 @@ class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
                 for model_turn, hydrogen_turn in zip(rec["turns"], rec_hyd["turns"]):
                     self.assertEqual(model_turn[f"delta_{field}"], hydrogen_turn[f"delta_{field}"])
 
-        self.assertAlmostEqual(rec_neon["turn_1_delta_stage2_usd"], 3.225)
-        self.assertAlmostEqual(rec_neon["turn_2_delta_stage2_usd"], 0.5175)
-        self.assertAlmostEqual(rec_neon["session_total_stage2_usd"], 3.7425)
-        self.assertAlmostEqual(rec_hyd["session_total_stage2_usd"], 1.87125)
-        self.assertAlmostEqual(rec_opus["turn_1_delta_stage2_usd"], 4.30)
-        self.assertAlmostEqual(rec_opus["turn_2_delta_stage2_usd"], 0.69)
-        self.assertAlmostEqual(rec_opus["session_total_stage2_usd"], 4.99)
+        for rec, turn_costs, total in (
+            (rec_hyd, (0.0000015, 0.000000075, 0.00000750), 0.000009075),
+            (rec_neon, (0.000003, 0.00000015, 0.000015), 0.00001815),
+            (rec_opus, (0.000004, 0.00000020, 0.000020), 0.00002420),
+        ):
+            with self.subTest(model=rec["pricing_model"]):
+                for i, usd in enumerate(turn_costs, start=1):
+                    self.assertAlmostEqual(rec["turns"][i - 1]["delta_stage2_usd"], usd, places=18)
+                    self.assertAlmostEqual(rec[f"turn_{i}_delta_stage2_usd"], usd, places=18)
+                self.assertAlmostEqual(rec["session_total_stage2_usd"], total, places=18)
 
 
 class TestInfra3SanitizedDhdtArtifactsExtractor(unittest.TestCase):
