@@ -16,24 +16,39 @@ from tools.acp import telemetry
 
 
 class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
-    def test_neon_and_hydrogen_stage2_rates_exact(self) -> None:
+    def test_neon_hydrogen_and_opus_stage2_rates_exact(self) -> None:
         """Check the published rates in docs/competition-notes.md section 5."""
         hydrogen = "gemini-4-hydrogen"
         neon = "gemini-4-neon"
+        opus = "claude-opus-5.5"
         hydrogen_rates = {"uncached_input_per_m": 1.50, "cached_read_per_m": 0.075, "output_per_m": 7.50}
         neon_rates = {"uncached_input_per_m": 3.00, "cached_read_per_m": 0.15, "output_per_m": 15.00}
+        opus_rates = {"uncached_input_per_m": 4.00, "cached_read_per_m": 0.20, "output_per_m": 20.00}
         self.assertEqual(telemetry.resolve_stage2_pricing(), (hydrogen, hydrogen_rates))
         self.assertEqual(telemetry.resolve_stage2_pricing(None), (hydrogen, hydrogen_rates))
-        for model, rates in ((hydrogen, hydrogen_rates), (neon, neon_rates)):
-            for name in (model, f"google-cloud/{model}"):
+        cases = (
+            (hydrogen, (hydrogen, f"google-cloud/{hydrogen}"), hydrogen_rates),
+            (neon, (neon, f"google-cloud/{neon}"), neon_rates),
+            (
+                opus,
+                (opus, "claude-opus-5-5", f"google-cloud/{opus}", "google-cloud/claude-opus-5-5"),
+                opus_rates,
+            ),
+        )
+        for canonical, names, rates in cases:
+            for name in names:
                 with self.subTest(name=name):
-                    self.assertEqual(telemetry.resolve_stage2_pricing(name), (model, rates))
+                    resolved_id, resolved_rates = telemetry.resolve_stage2_pricing(name)
+                    self.assertEqual((resolved_id, resolved_rates), (canonical, rates))
+                    resolved_rates["output_per_m"] = -1.0
+                    self.assertEqual(telemetry.STAGE2_PRICING_BY_MODEL[canonical], rates)
 
     def test_explicit_unsupported_model_never_gets_a_price(self) -> None:
         for model in (
             "", "   ", " gemini-4-hydrogen ", "GOOGLE-CLOUD/Gemini-4-Neon",
             "google-cloud/", "google-cloud/google-cloud/gemini-4-neon",
-            "gemini-4-carbon", "google-cloud/gemini-4-argon", "claude-opus-5-5", "claude-opus-5.5",
+            "gemini-4-carbon", "google-cloud/gemini-4-argon",
+            "CLAUDE-OPUS-5.5", " claude-opus-5-5 ", "google-cloud/google-cloud/claude-opus-5-5",
         ):
             with self.subTest(model=model):
                 with self.assertRaisesRegex(ValueError, "Unsupported Stage-2 pricing model"):
@@ -61,22 +76,31 @@ class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
         rec_default = telemetry.reconcile_session_usage([t1, t2])
         rec_hyd = telemetry.reconcile_session_usage([t1, t2], model="gemini-4-hydrogen")
         rec_neon = telemetry.reconcile_session_usage([t1, t2], model="google-cloud/gemini-4-neon")
+        rec_opus = telemetry.reconcile_session_usage([t1, t2], model="claude-opus-5.5")
+        rec_opus_alias = telemetry.reconcile_session_usage([t1, t2], model="google-cloud/claude-opus-5-5")
 
         self.assertTrue(rec_default["reconciliation_verified"])
         self.assertTrue(rec_neon["reconciliation_verified"])
+        self.assertTrue(rec_opus["reconciliation_verified"])
         self.assertEqual(rec_default["pricing_model"], "gemini-4-hydrogen")
         self.assertEqual(rec_neon["pricing_model"], "gemini-4-neon")
+        self.assertEqual(rec_opus["pricing_model"], "claude-opus-5.5")
         self.assertEqual(rec_default, rec_hyd)
-        for field in telemetry.COUNTERS:
-            key = "session_total_tokens" if field == "total_tokens" else f"session_total_{field}"
-            self.assertEqual(rec_neon[key], rec_hyd[key])
-            for neon_turn, hydrogen_turn in zip(rec_neon["turns"], rec_hyd["turns"]):
-                self.assertEqual(neon_turn[f"delta_{field}"], hydrogen_turn[f"delta_{field}"])
+        self.assertEqual(rec_opus, rec_opus_alias)
+        for rec in (rec_neon, rec_opus):
+            for field in telemetry.COUNTERS:
+                key = "session_total_tokens" if field == "total_tokens" else f"session_total_{field}"
+                self.assertEqual(rec[key], rec_hyd[key])
+                for model_turn, hydrogen_turn in zip(rec["turns"], rec_hyd["turns"]):
+                    self.assertEqual(model_turn[f"delta_{field}"], hydrogen_turn[f"delta_{field}"])
 
         self.assertAlmostEqual(rec_neon["turn_1_delta_stage2_usd"], 3.225)
         self.assertAlmostEqual(rec_neon["turn_2_delta_stage2_usd"], 0.5175)
         self.assertAlmostEqual(rec_neon["session_total_stage2_usd"], 3.7425)
         self.assertAlmostEqual(rec_hyd["session_total_stage2_usd"], 1.87125)
+        self.assertAlmostEqual(rec_opus["turn_1_delta_stage2_usd"], 4.30)
+        self.assertAlmostEqual(rec_opus["turn_2_delta_stage2_usd"], 0.69)
+        self.assertAlmostEqual(rec_opus["session_total_stage2_usd"], 4.99)
 
 
 class TestInfra3SanitizedDhdtArtifactsExtractor(unittest.TestCase):

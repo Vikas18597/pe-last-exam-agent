@@ -374,6 +374,22 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
             "uncached_input_per_m": 1.50, "cached_read_per_m": 0.075, "output_per_m": 7.50,
         })
 
+    def test_stage2_receipt_reports_opus_reference_rates_and_alias(self) -> None:
+        rec_canonical = reconcile_session_usage([SDS_TURN1_USAGE], model="claude-opus-5.5")
+        rec_alias = reconcile_session_usage([SDS_TURN1_USAGE], model="google-cloud/claude-opus-5-5")
+        self.assertEqual(rec_canonical, rec_alias)
+        self.assertTrue(rec_canonical["reconciliation_verified"])
+        self.assertEqual(rec_canonical["pricing_model"], "claude-opus-5.5")
+        self.assertEqual(rec_canonical["pricing"], {
+            "uncached_input_per_m": 4.00, "cached_read_per_m": 0.20, "output_per_m": 20.00,
+        })
+        expected_usd = (
+            rec_canonical["session_total_uncached_input_tokens"] * 4.00
+            + rec_canonical["session_total_cached_read_tokens"] * 0.20
+            + rec_canonical["session_total_output_tokens"] * 20.00
+        ) / 1_000_000.0
+        self.assertAlmostEqual(rec_canonical["session_total_stage2_usd"], expected_usd, places=12)
+
     def test_build_episode_telemetry_auto_detects_events_vs_acp_response(self) -> None:
         # Case 1: ACP response cumulative payloads (usage_event_count == 0)
         t1_sum = driver._summarize_events_slice([], {"result": {"usage": SDS_TURN1_USAGE}})
