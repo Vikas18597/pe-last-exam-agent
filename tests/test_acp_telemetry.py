@@ -2414,6 +2414,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         for label, events, resp in (
             ("assistant_usage_open_turn", [start, usage_event], cancel_resp),
             ("session_usage_record_open_turn", [start, usage_record], cancel_resp),
+            ("session_usage_model_comes_from_nested_usage", [start, {
+                "type": "session.usage_record",
+                "data": {**usage_record["data"], "model": "other-model", "modelId": ""},
+            }], cancel_resp),
             ("cancelled_without_acp_resp", [start, usage_event], None),
             ("closed_then_cancelled_open_turn", [start, usage_event, end, start_next, usage_next], cancel_resp),
             ("closed_then_cancelled_with_record", [start, usage_event, end, start_next, record_next], cancel_resp),
@@ -2553,6 +2557,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             ("mixed_models", [start, valid_usage, foreign_usage], model),
             ("foreign_session_usage_record", [start, foreign_record_usage], model),
             ("valid_usage_plus_foreign_metrics", [start, valid_usage, foreign_metrics], model),
+            ("missing_record_envelope", [start, valid_usage, {"type": "session.usage_record"}], model),
             ("missing_model_on_second_usage", [start, valid_usage, unattributed_usage], model),
             ("stray_turn_id_usage", [start, valid_usage, stray_turn_usage], model),
             ("valid_model_with_blank_model_id", [start, {
@@ -2605,15 +2610,17 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             cases.append((f"valid_plus_malformed_{bad_label}", [start, valid_usage, bad_usage], model))
 
         for label, events, req_model in cases:
-            with self.subTest(label=label):
-                summary = driver._summarize_events_slice(
-                    events,
-                    cancel_resp,
-                    turn_status="cancelled",
-                    requested_model=req_model,
-                )
-                self.assertFalse(summary["route_verified"])
-                self.assertEqual(summary["served_models"], [])
+            for followup in (False, True):
+                with self.subTest(label=label, followup=followup):
+                    summary = driver._summarize_events_slice(
+                        events,
+                        cancel_resp,
+                        followup=followup,
+                        turn_status="cancelled",
+                        requested_model=req_model,
+                    )
+                    self.assertFalse(summary["route_verified"])
+                    self.assertEqual(summary["served_models"], [])
 
     def test_normal_completed_turn_preserves_route_verification_and_marks_complete(self) -> None:
         model = "gemini-4-neon"
@@ -2728,6 +2735,18 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                                 "turnId": "1",
                                 "usage": {"model": tail_model, **USAGE},
                             }) + '}\\n')
+                        elif MODE.startswith("followup_late_") and turn == 2:
+                            late_model = "other-model" if MODE == "followup_late_foreign_closed" else MODEL
+                            nested_id = "2" if MODE == "followup_late_conflicting_closed" else "1"
+                            for event_type, data in (
+                                ("assistant.usage", {"turnId": "1", "model": MODEL, **USAGE}),
+                                ("session.usage_record", {"turnId": "1", "usage": {"model": MODEL, **USAGE}}),
+                                ("session.usage_record", {"usage": {"turnId": "1", "model": late_model, **USAGE}}),
+                                ("session.usage_record", {
+                                    "turnId": "1", "usage": {"turnId": nested_id, "model": MODEL, **USAGE},
+                                }),
+                            ):
+                                fh.write(json.dumps({"type": event_type, "data": data}) + "\\n")
                         fh.write(json.dumps({"type": "assistant.turn_start", "data": start_data}) + "\\n")
                         if MODE in ("cancel_unicode", "followup_unicode"):
                             fh.write(json.dumps({
@@ -2767,10 +2786,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     else:
                         pending_prompt_id = mid
                 elif method == "session/cancel" and pending_prompt_id is not None:
-                    if MODE in (
-                        "followup_closed", "followup_legacy_only",
-                        "followup_repaired_closed", "followup_repaired_malformed",
-                        "followup_repaired_foreign_closed",
+                    if MODE.endswith(("_closed", "_delayed_close")) or MODE in (
+                        "followup_legacy_only", "followup_repaired_malformed",
                     ):
                         with EVENTS.open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
@@ -2814,6 +2831,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_ok", "ok", "ok", None, True, 0),
                 ("followup_open", "ok", "cancelled", "solver_timeout", True, 1),
                 ("followup_unconfirmed_shutdown", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_delayed_close", "ok", "cancelled", "solver_timeout", True, 1),
                 ("followup_malformed", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_legacy_only", "ok", "cancelled", "solver_timeout", False, 0),
@@ -2823,6 +2841,11 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_repaired_malformed", "ok", "cancelled", "solver_timeout", False, 0),
                 ("followup_repaired_foreign_open", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_repaired_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_repaired_foreign_delayed_close", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_late_open", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_late_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_late_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_late_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
             ):
                 with self.subTest(scenario=scenario):
                     def _fake_client_factory(_cmd, *, cwd, env, _scenario=scenario):
@@ -2838,10 +2861,14 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         return orig_send_prompt(self_client, session_id, text, timeout_s=timeout_s)
 
                     shutdown_unconfirmed = scenario.endswith("_unconfirmed_shutdown")
+                    delayed_close = scenario.endswith("_delayed_close")
+                    close_calls = 0
 
                     def close(self_client):
+                        nonlocal close_calls
+                        close_calls += 1
                         rc = orig_close(self_client)
-                        return None if shutdown_unconfirmed else rc
+                        return None if shutdown_unconfirmed or (delayed_close and close_calls == 1) else rc
 
                     followup = turn2_status != "skipped"
                     with (
@@ -2887,11 +2914,13 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(cli["cancel_reason"], expected_reason)
                     self.assertEqual(cli["served_model_verified_chk2"], expected_chk2)
                     self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
-                    repaired_conflict = scenario.startswith("followup_repaired_foreign_")
+                    turn1_conflict = scenario.startswith("followup_repaired_foreign_") or (
+                        scenario == "followup_late_foreign_closed"
+                    )
                     expected_turn1_models = [model] if followup or expected_chk2 else []
-                    if repaired_conflict:
+                    if turn1_conflict:
                         expected_turn1_models.append("other-model")
-                    expected_turn2_models = [model] if followup and (expected_chk2 or repaired_conflict) else []
+                    expected_turn2_models = [model] if followup and (expected_chk2 or turn1_conflict) else []
                     self.assertEqual(receipt["turn1"]["summary"]["served_models"], expected_turn1_models)
                     self.assertEqual(receipt["turn1"]["summary"]["route_verified"], expected_turn1_models == [model])
                     self.assertEqual(receipt["served_models"], expected_turn1_models)
@@ -2905,8 +2934,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         self.assertEqual(summary["usage_event_count"], 1)
                         self.assertEqual(summary["tool_call_count"], 1)
                         self.assertTrue(summary["python_executed"])
-                        if followup:
-                            self.assertEqual(receipt["post_turn2"]["reason"], "acp_shutdown_unconfirmed")
+                    if followup and (shutdown_unconfirmed or delayed_close):
+                        self.assertEqual(receipt["post_turn2"]["reason"], "acp_shutdown_unconfirmed")
+                    if delayed_close:
+                        self.assertEqual(receipt["acp_exit_code"], 0)
                     self.assertEqual(
                         receipt["post_turn2"]["rollback_applied"],
                         turn2_status == "cancelled" and not shutdown_unconfirmed,
