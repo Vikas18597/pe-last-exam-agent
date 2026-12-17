@@ -17,7 +17,16 @@ def _safe_check_id(raw: str) -> str:
 
 
 def extract_dhdt_artifacts(artifacts: dict[str, Any] | None) -> dict[str, Any]:
-    """Extract per-check statuses from parsed ``verifier/artifacts.json``."""
+    """Extract per-check statuses from parsed ``verifier/artifacts.json``.
+
+    Only the ``satisfied`` and ``cited`` boolean maps are read. Rows join on the
+    original check ID, with absent entries treated as false. IDs that do not
+    match ``SAFE_CHECK_ID_RE`` exactly become ``id_sha256_`` followed by the
+    SHA-256 hex digest of the original UTF-8 bytes.
+
+    Rows are sorted by sanitized ID. Missing or malformed input, a lack of
+    check IDs, or a sanitized ID collision yields no rows and ``available=False``.
+    """
     if not isinstance(artifacts, dict):
         return _empty_result("artifacts_missing")
 

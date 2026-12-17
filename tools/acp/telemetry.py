@@ -30,9 +30,11 @@ STAGE2_PRICING_BY_MODEL: dict[str, dict[str, float]] = {
 
 
 def resolve_stage2_pricing(model: str | None = None) -> tuple[str, dict[str, float]]:
-    """Return (canonical_model_id, pricing_dict) for Stage-2 reference USD accounting.
+    """Return the canonical model ID and a copy of its Stage-2 reference rates.
 
-    Defaults to ``gemini-4-hydrogen`` only when ``model`` is omitted or ``None``.
+    Accepts the exact IDs ``gemini-4-hydrogen`` and ``gemini-4-neon``, with or
+    without one literal ``google-cloud/`` prefix. Omitting ``model`` or passing
+    ``None`` selects Hydrogen; unsupported strings raise ``ValueError``.
     """
     model_id = "gemini-4-hydrogen" if model is None else model.removeprefix("google-cloud/")
     pricing = STAGE2_PRICING_BY_MODEL.get(model_id)
@@ -184,13 +186,15 @@ def reconcile_session_usage(
         executed_flags: Optional sequence of booleans aligned with ``turn_payloads``.
             Skipped turns (``False``) emit zero deltas and do not participate in
             monotonicity checks.
-        model: Optional Stage-2 pricing model identifier (e.g. ``"gemini-4-neon"`` or
-            ``"google-cloud/gemini-4-neon"``). Defaults to ``"gemini-4-hydrogen"`` rates.
+        model: Stage-2 pricing ID, resolved by ``resolve_stage2_pricing``.
+            Model selection does not change token counters.
 
     Returns:
         Canonical reconciliation dictionary with ``usage_accounting_mode``, per-turn
         ``turns`` (including raw usage and ``delta_*`` fields), ``session_total_*``
         fields, ``added_token_cost_pct``, and ``reconciliation_verified``.
+        ``pricing_model`` is the canonical ID, and ``pricing`` gives the rates
+        per million tokens used for both turn and session reference costs.
     """
     if accounting_mode not in VALID_ACCOUNTING_MODES:
         raise ValueError(
