@@ -802,18 +802,19 @@ def _attribute_late_turn1_usage(
     turn1_events: list[dict[str, Any] | None],
     route_events: list[dict[str, Any] | None],
 ) -> tuple[list[dict[str, Any] | None], list[dict[str, Any] | None]]:
-    turn1_ids = [
-        ev["data"]["turnId"]
-        for ev in turn1_events
-        if ev is not None and ev.get("type") == "assistant.turn_start"
-        and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
-    ]
+    def start_ids(events: list[dict[str, Any] | None]) -> list[Any]:
+        return [
+            ev["data"]["turnId"]
+            for ev in events
+            if ev is not None and ev.get("type") == "assistant.turn_start"
+            and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
+        ]
+
+    followup_ids = start_ids(route_events)
+    turn1_ids = [turn_id for turn_id in start_ids(turn1_events) if turn_id not in followup_ids]
     late_usage = []
     followup_events = []
-    for index, ev in enumerate(route_events):
-        if ev is not None and ev.get("type") == "assistant.turn_start":
-            followup_events.extend(route_events[index:])
-            break
+    for ev in route_events:
         if _is_late_turn1_usage(ev, turn1_ids):
             late_usage.append(ev)
         else:
@@ -939,15 +940,17 @@ def _summarize_events_slice(
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
             event_turn_id = data.get("turnId")
-            if (not active or (turn_id is not None and event_turn_id not in (None, turn_id))
-                    or (followup and event_turn_id != turn_id)):
+            conflicting_id = event_turn_id not in (None, turn_id)
+            if (
+                not active
+                or (conflicting_id and (is_cancelled or turn_id is not None))
+                or (followup and event_turn_id != turn_id)
+            ):
                 complete = False
                 if etype == "assistant.turn_end":
                     route_complete = False
                 else:
-                    unverified_usage_observed |= (
-                        active or not closed or event_turn_id not in (None, turn_id) or not ev_models
-                    )
+                    unverified_usage_observed |= active or not closed or conflicting_id or not ev_models
                 continue
             if etype == "assistant.usage" and followup and turn_id is None:
                 complete = False

@@ -2437,6 +2437,39 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(summary["served_models"], [model])
                     self.assertFalse(summary["event_frames_complete"])
 
+    def test_cancelled_idless_frame_requires_idless_evidence(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {}}
+        usage = {"type": "assistant.usage", "data": _usage(model=model)}
+        tagged_usage = {"type": "assistant.usage", "data": _usage(model=model, turnId="other")}
+        tagged_end = {"type": "assistant.turn_end", "data": {"turnId": "other"}}
+        late_end_resp = {"result": {"stopReason": "end_turn"}}
+
+        for label, events, expected in (
+            ("idless_assistant", [start, usage], True),
+            ("idless_record", [start, {"type": "session.usage_record", "data": {"usage": usage["data"]}}], True),
+            ("idless_end", [start, usage, {"type": "assistant.turn_end", "data": {}}], True),
+            ("unbound_assistant", [start, tagged_usage], False),
+            ("unbound_end", [start, usage, tagged_end], False),
+            ("unbound_record_envelope", [start, usage, {
+                "type": "session.usage_record", "data": {"turnId": "other", "usage": usage["data"]},
+            }], False),
+            ("unbound_record_payload", [start, usage, {
+                "type": "session.usage_record", "data": {"usage": tagged_usage["data"]},
+            }], False),
+        ):
+            with self.subTest(label=label):
+                summary = driver._summarize_events_slice(
+                    events, late_end_resp, turn_status="cancelled", requested_model=model,
+                )
+                self.assertEqual(summary["route_verified"], expected)
+                self.assertEqual(summary["served_models"], [model] if expected else [])
+
+        completed = driver._summarize_events_slice(
+            [start, tagged_usage, tagged_end], late_end_resp, turn_status="ok", requested_model=model,
+        )
+        self.assertTrue(completed["route_verified"])
+
     def test_cancelled_turn_completing_during_cancel_grace_uses_only_its_own_frame(self) -> None:
         model = "gemini-4-neon"
         start = {"type": "assistant.turn_start", "data": {"turnId": "t0"}}
@@ -2721,7 +2754,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     }), flush=True)
                 elif method == "session/prompt":
                     turn += 1
-                    turn_id = str(turn)
+                    turn_id = "1" if MODE == "followup_reused_turn_id_closed" else str(turn)
                     completed = MODE in ("complete_ok", "followup_ok") or (MODE.startswith("followup_") and turn == 1)
                     legacy_only = MODE == "followup_legacy_only" and turn == 2
                     start_data = {"turnId": turn_id}
@@ -2730,6 +2763,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     repaired_tail = MODE.startswith("followup_repaired_")
                     EVENTS.parent.mkdir(parents=True, exist_ok=True)
                     with EVENTS.open("a", encoding="utf-8") as fh:
+                        opening_rows = []
                         if MODE == "followup_ok" and turn == 2:
                             fh.write(',"data":{}}\\n')
                         elif repaired_tail and turn == 2:
@@ -2742,9 +2776,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                                 "usage": tail_usage,
                             }) + '}\\n')
                         elif MODE.startswith("followup_late_") and turn == 2:
-                            late_model = "other-model" if MODE == "followup_late_foreign_closed" else MODEL
+                            late_model = "other-model" if MODE.endswith("_foreign_closed") else MODEL
                             nested_id = "2" if MODE == "followup_late_conflicting_closed" else "1"
-                            late_rows = [
+                            opening_rows = [
                                 ("assistant.usage", {"turnId": "1", "model": MODEL, **USAGE}),
                                 ("session.usage_record", {"turnId": "1", "usage": {"model": MODEL, **USAGE}}),
                                 ("session.usage_record", {"usage": {"turnId": "1", "model": late_model, **USAGE}}),
@@ -2753,10 +2787,14 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                                 }),
                             ]
                             if MODE == "followup_late_null_usage_closed":
-                                late_rows.append(("session.usage_record", {"turnId": "1", "usage": None}))
-                            for event_type, data in late_rows:
-                                fh.write(json.dumps({"type": event_type, "data": data}) + "\\n")
-                        fh.write(json.dumps({"type": "assistant.turn_start", "data": start_data}) + "\\n")
+                                opening_rows.append(("session.usage_record", {"turnId": "1", "usage": None}))
+                        start_row = ("assistant.turn_start", start_data)
+                        if MODE.startswith("followup_late_after_start_"):
+                            opening_rows.insert(0, start_row)
+                        else:
+                            opening_rows.append(start_row)
+                        for event_type, data in opening_rows:
+                            fh.write(json.dumps({"type": event_type, "data": data}) + "\\n")
                         if MODE in ("cancel_unicode", "followup_unicode"):
                             fh.write(json.dumps({
                                 "type": "assistant.message", "data": {"content": "first\\u2028second"},
@@ -2858,6 +2896,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_late_open", "ok", "cancelled", "solver_timeout", True, 1),
                 ("followup_late_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_late_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_late_after_start_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_late_after_start_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_reused_turn_id_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_late_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
                 ("followup_late_null_usage_closed", "ok", "cancelled", "solver_timeout", False, 0),
                 ("followup_repaired_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
@@ -2938,8 +2979,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(cli["cancel_reason"], expected_reason)
                     self.assertEqual(cli["served_model_verified_chk2"], expected_chk2)
                     self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
-                    turn1_conflict = scenario.startswith("followup_repaired_foreign_") or (
-                        scenario == "followup_late_foreign_closed"
+                    turn1_conflict = (
+                        scenario.startswith("followup_repaired_foreign_") or scenario.endswith("_foreign_closed")
                     )
                     expected_turn1_models = [model] if followup or expected_chk2 else []
                     if turn1_conflict:
@@ -2953,6 +2994,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     if followup:
                         self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_turn2_models)
                         self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_turn2_models == [model])
+                    if scenario.startswith("followup_late_after_start_"):
+                        self.assertEqual(receipt["turn1"]["summary"]["usage_event_count"], 1)
+                        self.assertEqual(receipt["turn2"]["summary"]["usage_event_count"], 1)
+                        self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
                     if scenario == "followup_repaired_conflicting_closed":
                         self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
                         self.assertEqual(receipt["telemetry"]["usage_source"], "acp_response_usage")
