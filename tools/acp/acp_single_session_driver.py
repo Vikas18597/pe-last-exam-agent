@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Sequence
 import datetime
 import hashlib
 import json
@@ -719,11 +720,11 @@ class ACPClient:
         return rc
 
 
-def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any]]:
+def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any] | None]:
     ev_path = Path(copilot_home) / "session-state" / session_id / "events.jsonl"
     if not ev_path.is_file():
         return []
-    events: list[dict[str, Any]] = []
+    events: list[dict[str, Any] | None] = []
     for raw in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
         raw = raw.strip()
         if not raw:
@@ -731,9 +732,8 @@ def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, A
         try:
             obj = json.loads(raw)
         except ValueError:
-            continue
-        if isinstance(obj, dict):
-            events.append(obj)
+            obj = None
+        events.append(obj if isinstance(obj, dict) else None)
     return events
 
 
@@ -807,7 +807,7 @@ def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | No
 
 
 def _summarize_events_slice(
-    events: list[dict[str, Any]],
+    events: Sequence[dict[str, Any] | None],
     acp_resp: dict[str, Any] | None,
     *,
     followup: bool = False,
@@ -826,7 +826,7 @@ def _summarize_events_slice(
     unattributed_frames = 0
     last_frame_has_usage = False
     unverified_usage_observed = False
-    malformed_model_observed = False
+    malformed_evidence_observed = False
     turn_id = None
     frame_has_usage = False
     frame_has_model = False
@@ -835,13 +835,19 @@ def _summarize_events_slice(
     python_executed = False
 
     for ev in events:
+        if ev is None:
+            malformed_evidence_observed = True
+            continue
         etype = str(ev.get("type") or "")
-        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        raw_data = ev.get("data", {})
+        data = raw_data if isinstance(raw_data, dict) else {}
 
-        if etype in ("assistant.turn_start", "assistant.usage", "assistant.turn_end"):
+        if etype in ("assistant.turn_start", "assistant.usage", "assistant.turn_end") or (
+            is_cancelled and etype == "session.usage_record"
+        ):
             ev_models, ev_malformed = _inspect_event_models(data, strict=is_cancelled)
             models |= ev_models
-            malformed_model_observed = malformed_model_observed or ev_malformed
+            malformed_evidence_observed |= ev_malformed or (is_cancelled and not isinstance(raw_data, dict))
         if etype == "assistant.turn_start":
             complete = complete and not active
             route_complete = route_complete and not active
@@ -858,7 +864,9 @@ def _summarize_events_slice(
                 if etype == "assistant.turn_end":
                     route_complete = False
                 else:
-                    unverified_usage_observed = True
+                    unverified_usage_observed |= (
+                        active or not closed or event_turn_id not in (None, turn_id) or not ev_models
+                    )
                 continue
             if etype == "assistant.usage" and followup and turn_id is None:
                 complete = False
@@ -883,31 +891,25 @@ def _summarize_events_slice(
                 **usage,
             })
         elif etype == "session.usage_record":
-            if is_cancelled:
-                d_models, d_malformed = _inspect_event_models(data, strict=True)
-                models |= d_models
-                malformed_model_observed = malformed_model_observed or d_malformed
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
                 if is_cancelled and any(not _is_valid_model_name(key) for key in metrics):
-                    malformed_model_observed = True
+                    malformed_evidence_observed = True
+            elif is_cancelled and "modelMetrics" in data:
+                malformed_evidence_observed = True
             u_obj = data.get("usage")
             if isinstance(u_obj, dict):
                 u_models, u_malformed = _inspect_event_models(u_obj, strict=is_cancelled)
                 models |= u_models
-                malformed_model_observed = malformed_model_observed or u_malformed
+                malformed_evidence_observed |= u_malformed
                 event_turn_ids = (data.get("turnId"), u_obj.get("turnId"))
+                conflicting_id = any(value not in (None, turn_id) for value in event_turn_ids)
                 unverified_usage_observed |= not u_models
-                if (
-                    not active
-                    or any(value is not None and value != turn_id for value in event_turn_ids)
-                    or (followup and turn_id is None)
-                ):
-                    unframed = not active and all(value is None for value in event_turn_ids)
-                    if unframed and not closed:
+                if not active or conflicting_id or (followup and turn_id is None):
+                    if not active and not closed and not conflicting_id:
                         unframed_models |= u_models
-                    unverified_usage_observed |= not unframed
+                    unverified_usage_observed |= active or conflicting_id
                     complete = False
                     continue
                 frame_has_model = frame_has_model or bool(u_models)
@@ -924,7 +926,7 @@ def _summarize_events_slice(
                     **usage,
                 })
             elif is_cancelled and "usage" in data:
-                unverified_usage_observed = True
+                malformed_evidence_observed = True
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -940,7 +942,7 @@ def _summarize_events_slice(
             and last_frame_has_usage
             and not unverified_usage_observed
             and unattributed_frames == 0
-            and not malformed_model_observed
+            and not malformed_evidence_observed
             and _is_valid_model_name(requested_model)
             and models == {requested_model}
         )
@@ -1387,15 +1389,21 @@ def _run_acp_episode(
                         else:
                             events = _read_session_events(cop_home, session_id)
                             boundary = len(turn1_events)
-                            if events[:boundary] != turn1_events:
-                                turn1_summary = _summarize_events_slice(
-                                    [],
-                                    turn1_resp,
-                                    turn_status=turn1_status,
-                                    requested_model=model,
-                                )
-                                events = []
                             turn2_events = events[boundary:]
+                            if events[:boundary] != turn1_events:
+                                parsed_prefix = [ev for ev in turn1_events if ev is not None]
+                                parsed_events = [ev for ev in events if ev is not None]
+                                parsed_boundary = len(parsed_prefix)
+                                if parsed_events[:parsed_boundary] == parsed_prefix:
+                                    turn2_events = [None, *parsed_events[parsed_boundary:]]
+                                else:
+                                    turn1_summary = _summarize_events_slice(
+                                        [],
+                                        turn1_resp,
+                                        turn_status=turn1_status,
+                                        requested_model=model,
+                                    )
+                                    turn2_events = []
                             turn2_summary = _summarize_events_slice(
                                 turn2_events,
                                 turn2_resp,
