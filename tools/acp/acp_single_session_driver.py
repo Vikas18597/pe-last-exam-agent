@@ -749,26 +749,25 @@ def _split_followup_events(
     events: list[dict[str, Any] | None],
 ) -> tuple[
     list[dict[str, Any] | None],
-    list[dict[str, Any] | None],
     list[dict[str, Any] | None] | None,
 ]:
     boundary = len(turn1_events)
     if events[:boundary] == turn1_events:
         turn2_events = events[boundary:]
-        return turn2_events, turn2_events, turn2_events
+        return turn2_events, turn2_events
     parsed_prefix = [ev for ev in turn1_events if ev is not None]
     parsed_events = [ev for ev in events if ev is not None]
     parsed_boundary = len(parsed_prefix)
     if parsed_events[:parsed_boundary] != parsed_prefix:
-        return [], [], None
+        return [], None
     legacy_turn2_events = parsed_events[parsed_boundary:]
     if (
         len(events) >= boundary
         and turn1_events[-1] is None
         and events[:boundary - 1] == turn1_events[:-1]
     ):
-        return events[boundary:], events[boundary - 1:], legacy_turn2_events
-    return [], [], legacy_turn2_events
+        return events[boundary - 1:], legacy_turn2_events
+    return [], legacy_turn2_events
 
 
 def _is_late_turn1_usage(ev: dict[str, Any] | None, turn1_ids: list[Any]) -> bool:
@@ -922,12 +921,14 @@ def _summarize_events_slice(
         raw_data = ev.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
 
+        if is_cancelled and etype in (
+            "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
+        ) and not isinstance(raw_data, dict):
+            malformed_evidence_observed = True
         if etype in ("assistant.turn_start", "assistant.usage", "assistant.turn_end"):
             ev_models, ev_malformed = _inspect_event_models(data, strict=is_cancelled)
             models |= ev_models
-            malformed_evidence_observed |= ev_malformed or (
-                is_cancelled and "data" in ev and not isinstance(raw_data, dict)
-            )
+            malformed_evidence_observed |= ev_malformed
         if etype == "assistant.turn_start":
             complete = complete and not active
             route_complete = route_complete and not active
@@ -971,8 +972,6 @@ def _summarize_events_slice(
                 **usage,
             })
         elif etype == "session.usage_record":
-            if is_cancelled and not isinstance(raw_data, dict):
-                malformed_evidence_observed = True
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
@@ -1471,7 +1470,7 @@ def _run_acp_episode(
                         shutdown_confirmed = client.close() is not None
                         if shutdown_confirmed:
                             followup_events = _read_session_events(cop_home, session_id)
-                            _, _, legacy_events = _split_followup_events(turn1_events, followup_events)
+                            _, legacy_events = _split_followup_events(turn1_events, followup_events)
                             legacy_summary = _summarize_events_slice(
                                 legacy_events or [], turn2_resp, followup=True, requested_model=model,
                             )
@@ -1558,8 +1557,11 @@ def _run_acp_episode(
                 try:
                     followup_events = _read_session_events(cop_home, session_id)
                 except OSError:
-                    followup_events = []
-            turn2_events, route_events, legacy_events = _split_followup_events(turn1_events, followup_events)
+                    print("Could not read final ACP follow-up events", file=sys.stderr)
+            route_events, legacy_events = (
+                _split_followup_events(turn1_events, followup_events)
+                if followup_events is not None else ([], [])
+            )
             late_usage, route_events = _attribute_late_turn1_usage(turn1_events, route_events)
             if acp_exit_code is not None:
                 if legacy_events is None:
@@ -1570,16 +1572,16 @@ def _run_acp_episode(
                     )
                     turn1_summary["served_models"] = finalized_turn1["served_models"]
                     turn1_summary["route_verified"] = finalized_turn1["route_verified"]
-            turn2_summary, route_summary = (
-                _summarize_events_slice(
-                    slice_events,
-                    turn2_resp,
-                    followup=True,
-                    turn_status=turn2_status,
-                    requested_model=model,
-                    shutdown_confirmed=acp_exit_code is not None,
-                )
-                for slice_events in (turn2_events, route_events)
+            turn2_summary = _summarize_events_slice(
+                legacy_events or [], turn2_resp, followup=True, requested_model=model,
+            )
+            route_summary = _summarize_events_slice(
+                route_events,
+                turn2_resp,
+                followup=True,
+                turn_status=turn2_status,
+                requested_model=model,
+                shutdown_confirmed=acp_exit_code is not None,
             )
             turn2_summary["served_models"] = route_summary["served_models"]
             turn2_summary["route_verified"] = route_summary["route_verified"]

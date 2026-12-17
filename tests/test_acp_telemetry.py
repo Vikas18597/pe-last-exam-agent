@@ -2453,6 +2453,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             ("late_end_turn_without_usage", [start, end], False),
             ("unframed_before_turn_with_no_usage", [unframed_record, start, end], False),
             ("late_end_turn_borrowing_earlier_frame", [start, usage_event, end, start_next, end_next], False),
+            ("missing_start_envelope", [{"type": "assistant.turn_start"}, usage_event, end], False),
+            ("missing_usage_envelope", [start, usage_event, {"type": "assistant.usage"}, end], False),
+            ("missing_end_envelope", [start, usage_event, {"type": "assistant.turn_end"}], False),
         ]
         named_start = {"type": "assistant.turn_start", "data": {"turnId": "t0", "model": model}}
         for label, event in (
@@ -2763,7 +2766,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                                 "type": "assistant.usage",
                                 "data": {"turnId": turn_id, "model": MODEL, **USAGE},
                             }) + "\\n")
-                        if MODE.endswith("_unconfirmed_shutdown") and not completed:
+                        if (MODE.endswith("_unconfirmed_shutdown") and not completed) or (
+                            MODE == "followup_final_read_error" and turn == 1
+                        ):
                             fh.write(json.dumps({
                                 "type": "tool.execution_start",
                                 "data": {"arguments": {"command": "python example.py"}},
@@ -2810,6 +2815,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         orig_acp_client = driver.ACPClient
         orig_send_prompt = orig_acp_client.send_prompt
         orig_close = orig_acp_client.close
+        read_events = driver._read_session_events
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2838,6 +2844,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_open", "ok", "cancelled", "solver_timeout", True, 1),
                 ("followup_unconfirmed_shutdown", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_delayed_close", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_final_read_error", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_malformed", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_legacy_only", "ok", "cancelled", "solver_timeout", False, 0),
@@ -2869,7 +2876,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         return orig_send_prompt(self_client, session_id, text, timeout_s=timeout_s)
 
                     shutdown_unconfirmed = scenario.endswith("_unconfirmed_shutdown")
-                    delayed_close = scenario.endswith("_delayed_close")
+                    final_read_error = scenario == "followup_final_read_error"
+                    delayed_close = scenario.endswith("_delayed_close") or final_read_error
                     close_calls = 0
 
                     def close(self_client):
@@ -2877,6 +2885,11 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         close_calls += 1
                         rc = orig_close(self_client)
                         return None if shutdown_unconfirmed or (delayed_close and close_calls == 1) else rc
+
+                    def read_session_events(copilot_home, session_id):
+                        if final_read_error and close_calls == 2:
+                            raise OSError("synthetic event log read failure after shutdown")
+                        return read_events(copilot_home, session_id)
 
                     followup = turn2_status != "skipped"
                     with (
@@ -2898,6 +2911,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
                         mock.patch.object(orig_acp_client, "send_prompt", new=send_prompt),
                         mock.patch.object(orig_acp_client, "close", new=close),
+                        mock.patch.object(driver, "_read_session_events", side_effect=read_session_events),
                         redirect_stdout(io.StringIO()) as stdout,
                     ):
                         argv = [
@@ -2907,6 +2921,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         ]
                         if turn2_status == "cancelled":
                             argv.extend(["--sub-deadline-cap-s", "1"])
+                        if scenario == "followup_repaired_conflicting_closed":
+                            argv.extend(["--usage-accounting-mode", "per_turn"])
                         exit_code = driver.main(argv)
 
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -2937,6 +2953,15 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     if followup:
                         self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_turn2_models)
                         self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_turn2_models == [model])
+                    if scenario == "followup_repaired_conflicting_closed":
+                        self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
+                        self.assertEqual(receipt["telemetry"]["usage_source"], "acp_response_usage")
+                    if final_read_error:
+                        summary = receipt["turn1"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 1)
+                        self.assertEqual(summary["per_call_usage"][0]["total_tokens"], 1050)
+                        self.assertEqual(summary["tool_call_count"], 1)
+                        self.assertTrue(summary["python_executed"])
                     if shutdown_unconfirmed:
                         summary = receipt["turn2" if followup else "turn1"]["summary"]
                         self.assertEqual(summary["usage_event_count"], 1)
