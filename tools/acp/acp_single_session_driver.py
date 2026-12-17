@@ -1001,7 +1001,9 @@ def _summarize_events_slice(
                     complete = False
                     continue
                 frame_has_model = frame_has_model or bool(u_models)
-                last_frame_has_usage = True
+                last_frame_has_usage |= not (
+                    is_cancelled and followup and turn_id not in event_turn_ids
+                )
                 usage = _normalize_session_usage_record(u_obj)
                 if usage is None or any(
                     value is None for key, value in usage.items() if key != "total_tokens"
@@ -1013,7 +1015,7 @@ def _summarize_events_slice(
                     "call_index": len(per_call_usage) + 1,
                     **usage,
                 })
-            elif is_cancelled and "usage" in data:
+            elif is_cancelled and ("usage" in data or not isinstance(metrics, dict)):
                 malformed_evidence_observed = True
         elif etype == "tool.execution_start":
             tool_call_count += 1

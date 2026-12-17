@@ -2414,6 +2414,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         for label, events, resp in (
             ("assistant_usage_open_turn", [start, usage_event], cancel_resp),
             ("session_usage_record_open_turn", [start, usage_record], cancel_resp),
+            ("valid_usage_with_legacy_metrics", [start, usage_event, {
+                "type": "session.usage_record", "data": {"modelMetrics": {model: {}}},
+            }], cancel_resp),
             ("session_usage_model_comes_from_nested_usage", [start, {
                 "type": "session.usage_record",
                 "data": {**usage_record["data"], "model": "other-model", "modelId": ""},
@@ -2490,6 +2493,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             ("missing_usage_envelope", [start, usage_event, {"type": "assistant.usage"}, end], False),
             ("missing_end_envelope", [start, usage_event, {"type": "assistant.turn_end"}], False),
         ]
+        for label, data in (("empty", {}), ("id_only", {"turnId": "t0"})):
+            record = {"type": "session.usage_record", "data": data}
+            cases.append((f"{label}_record_after_closed_turn", [start, usage_event, end, record], False))
         named_start = {"type": "assistant.turn_start", "data": {"turnId": "t0", "model": model}}
         for label, event in (
             ("assistant", usage_event),
@@ -2523,6 +2529,30 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     )
                     self.assertEqual(summary["route_verified"], expected)
                     self.assertEqual(summary["served_models"], [model] if expected else [])
+
+    def test_untagged_record_counts_for_accounting_but_cannot_prove_cancelled_followup(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t2"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t2"}}
+        record = {"type": "session.usage_record", "data": {"usage": _usage(model=model, inputTokens=500)}}
+        own_usage = {"type": "assistant.usage", "data": _usage(model=model, turnId="t2")}
+        end_resp = {"result": {"stopReason": "end_turn"}}
+
+        for label, events, response, followup, status, expected, usage_count in (
+            ("first_turn", [start, record], None, False, "cancelled", True, 1),
+            ("open_followup", [start, record], None, True, "cancelled", False, 1),
+            ("closed_in_grace", [start, record, end], end_resp, True, "cancelled", False, 1),
+            ("independent_proof", [start, own_usage, record], None, True, "cancelled", True, 2),
+            ("completed_followup", [start, record, end], end_resp, True, "ok", True, 1),
+        ):
+            with self.subTest(label=label):
+                summary = driver._summarize_events_slice(
+                    events, response, followup=followup, turn_status=status, requested_model=model,
+                )
+                self.assertEqual(summary["route_verified"], expected)
+                self.assertEqual(summary["served_models"], [model] if expected else [])
+                self.assertEqual(summary["usage_event_count"], usage_count)
+                self.assertEqual(summary["per_call_usage"][-1]["input_tokens"], 500)
 
     def test_cancelled_turn_with_zero_usage_frames_fails_closed(self) -> None:
         model = "gemini-4-neon"
@@ -2614,6 +2644,12 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 cases.append((
                     f"valid_plus_malformed_record_{field}_{bad_label}", [start, valid_usage, bad_record], model,
                 ))
+        for label, data in (("empty", {}), ("id_only", {"turnId": "t0"})):
+            record = {"type": "session.usage_record", "data": data}
+            cases.extend((
+                (f"{label}_record_before_frame", [record, start, valid_usage], model),
+                (f"{label}_record_in_frame", [start, valid_usage, record], model),
+            ))
         for label, data in (
             ("foreign", {"usage": _usage(model="other-model")}),
             ("missing_model", {"usage": _usage()}),
@@ -2673,6 +2709,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0,
                 },
             }},
+            {"type": "session.usage_record", "data": {"turnId": "t0"}},
             {"type": "assistant.turn_end", "data": {"turnId": "t0", "modelId": None}},
         ]
         ok_resp = {"result": {"stopReason": "end_turn", "usage": _usage(inputTokens=500, outputTokens=40)}}
