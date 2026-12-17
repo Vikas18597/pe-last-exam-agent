@@ -725,15 +725,16 @@ def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, A
     if not ev_path.is_file():
         return []
     events: list[dict[str, Any] | None] = []
-    for raw in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            obj = None
-        events.append(obj if isinstance(obj, dict) else None)
+    with ev_path.open(encoding="utf-8", errors="replace", newline="\n") as event_file:
+        for raw in event_file:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                obj = None
+            events.append(obj if isinstance(obj, dict) else None)
     return events
 
 
@@ -1306,13 +1307,13 @@ def _run_acp_episode(
             if turn1_status == "cancelled":
                 turn1_cancel_reason = client.last_cancel_reason
 
-            events_after_t1 = _read_session_events(cop_home, session_id)
-            turn1_summary = _summarize_events_slice(
-                events_after_t1,
-                turn1_resp,
-                turn_status=turn1_status,
-                requested_model=model,
-            )
+            if turn1_status == "ok":
+                turn1_summary = _summarize_events_slice(
+                    _read_session_events(cop_home, session_id),
+                    turn1_resp,
+                    turn_status=turn1_status,
+                    requested_model=model,
+                )
 
             # Read-only host interlude (runs on both control and verify for matched telemetry)
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
@@ -1389,13 +1390,15 @@ def _run_acp_episode(
                         else:
                             events = _read_session_events(cop_home, session_id)
                             boundary = len(turn1_events)
-                            turn2_events = events[boundary:]
+                            turn2_events = legacy_turn2_events = events[boundary:]
                             if events[:boundary] != turn1_events:
                                 parsed_prefix = [ev for ev in turn1_events if ev is not None]
                                 parsed_events = [ev for ev in events if ev is not None]
                                 parsed_boundary = len(parsed_prefix)
                                 if parsed_events[:parsed_boundary] == parsed_prefix:
-                                    turn2_events = [None, *parsed_events[parsed_boundary:]]
+                                    legacy_turn2_events = parsed_events[parsed_boundary:]
+                                    if turn1_events[-1] is not None or events[:boundary - 1] != turn1_events[:-1]:
+                                        turn2_events = []
                                 else:
                                     turn1_summary = _summarize_events_slice(
                                         [],
@@ -1403,16 +1406,16 @@ def _run_acp_episode(
                                         turn_status=turn1_status,
                                         requested_model=model,
                                     )
-                                    turn2_events = []
+                                    turn2_events = legacy_turn2_events = []
                             turn2_summary = _summarize_events_slice(
-                                turn2_events,
+                                turn2_events if turn2_status == "cancelled" else legacy_turn2_events,
                                 turn2_resp,
                                 followup=True,
                                 turn_status=turn2_status,
                                 requested_model=model,
                             )
                             legacy_summary = (
-                                _summarize_events_slice(turn2_events, turn2_resp, followup=True)
+                                _summarize_events_slice(legacy_turn2_events, turn2_resp, followup=True)
                                 if turn2_status == "cancelled"
                                 else turn2_summary
                             )
@@ -1474,8 +1477,13 @@ def _run_acp_episode(
                             episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
+            events = (
+                _read_session_events(cop_home, session_id)
+                if turn1_status != "cancelled" or acp_exit_code is not None
+                else []
+            )
             turn1_summary = _summarize_events_slice(
-                _read_session_events(cop_home, session_id),
+                events,
                 turn1_resp,
                 turn_status=turn1_status,
                 requested_model=model,

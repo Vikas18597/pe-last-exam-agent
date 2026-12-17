@@ -2717,11 +2717,21 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     start_data = {"turnId": turn_id}
                     if legacy_only:
                         start_data["model"] = MODEL
+                    repaired_tail = MODE.startswith("followup_repaired_")
                     EVENTS.parent.mkdir(parents=True, exist_ok=True)
                     with EVENTS.open("a", encoding="utf-8") as fh:
                         if MODE == "followup_ok" and turn == 2:
                             fh.write(',"data":{}}\\n')
+                        elif repaired_tail and turn == 2:
+                            fh.write(',"data":' + json.dumps({
+                                "turnId": "1",
+                                "usage": {"model": MODEL, **USAGE},
+                            }) + '}\\n')
                         fh.write(json.dumps({"type": "assistant.turn_start", "data": start_data}) + "\\n")
+                        if MODE in ("cancel_unicode", "followup_unicode"):
+                            fh.write(json.dumps({
+                                "type": "assistant.message", "data": {"content": "first\\u2028second"},
+                            }, ensure_ascii=False) + "\\n")
                         if MODE != "cancel_zero_usage" and not legacy_only:
                             fh.write(json.dumps({
                                 "type": "assistant.usage",
@@ -2729,8 +2739,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             }) + "\\n")
                         if completed:
                             fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
-                        if MODE == "followup_ok" and turn == 1:
+                        if (MODE == "followup_ok" or repaired_tail) and turn == 1:
                             fh.write('{"type":"session.usage_record"')
+                        elif MODE == "followup_repaired_malformed":
+                            fh.write("{\\n")
                         elif MODE == "followup_open" and turn == 1:
                             fh.write("null\\n")
                         elif MODE in ("complete_ok", "cancel_malformed", "followup_malformed") and (
@@ -2749,7 +2761,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     else:
                         pending_prompt_id = mid
                 elif method == "session/cancel" and pending_prompt_id is not None:
-                    if MODE in ("followup_closed", "followup_legacy_only"):
+                    if MODE in (
+                        "followup_closed", "followup_legacy_only",
+                        "followup_repaired_closed", "followup_repaired_malformed",
+                    ):
                         with EVENTS.open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
                     print(json.dumps({
@@ -2764,6 +2779,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         """)
         orig_acp_client = driver.ACPClient
         orig_send_prompt = orig_acp_client.send_prompt
+        orig_close = orig_acp_client.close
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2782,6 +2798,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
 
             for scenario, turn1_status, turn2_status, expected_reason, expected_chk2, expected_exit in (
                 ("cancel_with_usage", "cancelled", "skipped", "solver_timeout", True, 1),
+                ("cancel_unconfirmed_shutdown", "cancelled", "skipped", "solver_timeout", False, 1),
+                ("cancel_unicode", "cancelled", "skipped", "solver_timeout", True, 1),
                 ("cancel_malformed", "cancelled", "skipped", "solver_timeout", False, 1),
                 ("cancel_zero_usage", "cancelled", "skipped", "solver_timeout", False, 1),
                 ("cancel_without_timeout", "cancelled", "skipped", None, True, 1),
@@ -2791,6 +2809,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_malformed", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_legacy_only", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_unicode", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_repaired_open", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_repaired_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_repaired_malformed", "ok", "cancelled", "solver_timeout", False, 0),
             ):
                 with self.subTest(scenario=scenario):
                     def _fake_client_factory(_cmd, *, cwd, env, _scenario=scenario):
@@ -2804,6 +2826,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         if turn1_status == "cancelled" and expected_reason == "solver_timeout":
                             timeout_s = min(timeout_s, 0.25)
                         return orig_send_prompt(self_client, session_id, text, timeout_s=timeout_s)
+
+                    def close(self_client):
+                        rc = orig_close(self_client)
+                        return None if scenario == "cancel_unconfirmed_shutdown" else rc
 
                     followup = turn2_status != "skipped"
                     with (
@@ -2824,6 +2850,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         mock.patch.object(driver, "cleanup_container_snapshot", return_value=True),
                         mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
                         mock.patch.object(orig_acp_client, "send_prompt", new=send_prompt),
+                        mock.patch.object(orig_acp_client, "close", new=close),
                         redirect_stdout(io.StringIO()) as stdout,
                     ):
                         argv = [
