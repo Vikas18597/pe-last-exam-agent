@@ -814,6 +814,7 @@ def _summarize_events_slice(
     followup: bool = False,
     turn_status: str | None = None,
     requested_model: str | None = None,
+    shutdown_confirmed: bool = True,
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     is_cancelled = turn_status == "cancelled"
@@ -938,7 +939,8 @@ def _summarize_events_slice(
     models |= record_models
     if is_cancelled:
         route_attributed = (
-            route_complete
+            shutdown_confirmed
+            and route_complete
             and (active or (closed and _stop_reason(acp_resp) == "end_turn"))
             and last_frame_has_usage
             and not unverified_usage_observed
@@ -1246,7 +1248,7 @@ def _run_acp_episode(
         turn2_sub_deadline_s: int | None = None
         turn2_margin_at_cancel_s: float | None = None
         turn2_summary: dict[str, Any] = {}
-        turn2_legacy_route_verified = False
+        legacy_route_verified = False
 
         after_manifest: dict[str, Any] | None = None
         after_readiness: dict[str, Any] | None = None
@@ -1385,11 +1387,11 @@ def _run_acp_episode(
                         if turn2_status == "cancelled":
                             turn2_cancel_reason = client.last_cancel_reason
                             turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
-                        if client.close() is None:
-                            post_valid_reason = "acp_shutdown_unconfirmed"
-                        else:
+                        shutdown_confirmed = client.close() is not None
+                        if shutdown_confirmed or turn2_status == "cancelled":
                             events = _read_session_events(cop_home, session_id)
                             boundary = len(turn1_events)
+                            repaired_turn1_events = None
                             turn2_events = legacy_turn2_events = events[boundary:]
                             if events[:boundary] != turn1_events:
                                 parsed_prefix = [ev for ev in turn1_events if ev is not None]
@@ -1397,15 +1399,22 @@ def _run_acp_episode(
                                 parsed_boundary = len(parsed_prefix)
                                 if parsed_events[:parsed_boundary] == parsed_prefix:
                                     legacy_turn2_events = parsed_events[parsed_boundary:]
-                                    if turn1_events[-1] is not None or events[:boundary - 1] != turn1_events[:-1]:
+                                    if (
+                                        len(events) < boundary
+                                        or turn1_events[-1] is not None
+                                        or events[:boundary - 1] != turn1_events[:-1]
+                                    ):
                                         turn2_events = []
+                                    elif turn2_status == "cancelled":
+                                        repaired_turn1_events = events[:boundary]
                                 else:
-                                    turn1_summary = _summarize_events_slice(
-                                        [],
-                                        turn1_resp,
-                                        turn_status=turn1_status,
-                                        requested_model=model,
-                                    )
+                                    if shutdown_confirmed:
+                                        turn1_summary = _summarize_events_slice(
+                                            [],
+                                            turn1_resp,
+                                            turn_status=turn1_status,
+                                            requested_model=model,
+                                        )
                                     turn2_events = legacy_turn2_events = []
                             turn2_summary = _summarize_events_slice(
                                 turn2_events if turn2_status == "cancelled" else legacy_turn2_events,
@@ -1413,30 +1422,45 @@ def _run_acp_episode(
                                 followup=True,
                                 turn_status=turn2_status,
                                 requested_model=model,
+                                shutdown_confirmed=shutdown_confirmed,
                             )
-                            legacy_summary = (
-                                _summarize_events_slice(legacy_turn2_events, turn2_resp, followup=True)
-                                if turn2_status == "cancelled"
-                                else turn2_summary
+                            if shutdown_confirmed:
+                                legacy_summary = (
+                                    _summarize_events_slice(legacy_turn2_events, turn2_resp, followup=True)
+                                    if turn2_status == "cancelled"
+                                    else turn2_summary
+                                )
+                                legacy_route_verified = (
+                                    turn1_summary["route_verified"] and legacy_summary["served_models"] == [model]
+                                )
+                                if repaired_turn1_events is not None:
+                                    finalized_turn1 = _summarize_events_slice(
+                                        repaired_turn1_events,
+                                        turn1_resp,
+                                        turn_status=turn1_status,
+                                        requested_model=model,
+                                    )
+                                    turn1_summary["served_models"] = finalized_turn1["served_models"]
+                                    turn1_summary["route_verified"] = finalized_turn1["route_verified"]
+                        if not shutdown_confirmed:
+                            post_valid_reason = "acp_shutdown_unconfirmed"
+                        elif turn2_status != "ok":
+                            post_valid_reason = f"turn2_status_{turn2_status}"
+                        elif turn2_summary["served_models"] != [model]:
+                            post_valid_reason = "turn2_model_unverified"
+                        else:
+                            total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
+                            after_readiness = run_container_readiness(
+                                toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
                             )
-                            turn2_legacy_route_verified = legacy_summary["served_models"] == [model]
-                            if turn2_status != "ok":
-                                post_valid_reason = f"turn2_status_{turn2_status}"
-                            elif turn2_summary["served_models"] != [model]:
-                                post_valid_reason = "turn2_model_unverified"
-                            else:
-                                total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
-                                after_readiness = run_container_readiness(
-                                    toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
-                                )
-                                after_manifest = run_container_manifest(
-                                    toolbox, task_container, workdir, host_backup=host_backup,
-                                )
-                                post_valid, reason = wm.validate_post_turn2(
-                                    interlude_manifest, after_manifest, after_readiness,
-                                    turn2_status=turn2_status,
-                                )
-                                post_valid_reason = reason.partition(":")[0]
+                            after_manifest = run_container_manifest(
+                                toolbox, task_container, workdir, host_backup=host_backup,
+                            )
+                            post_valid, reason = wm.validate_post_turn2(
+                                interlude_manifest, after_manifest, after_readiness,
+                                turn2_status=turn2_status,
+                            )
+                            post_valid_reason = reason.partition(":")[0]
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                         post_valid_reason = "post_validation_error"
             elif verify_opt_in:
@@ -1477,17 +1501,14 @@ def _run_acp_episode(
                             episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
-            events = (
-                _read_session_events(cop_home, session_id)
-                if turn1_status != "cancelled" or acp_exit_code is not None
-                else []
-            )
             turn1_summary = _summarize_events_slice(
-                events,
+                _read_session_events(cop_home, session_id),
                 turn1_resp,
                 turn_status=turn1_status,
                 requested_model=model,
+                shutdown_confirmed=acp_exit_code is not None,
             )
+            legacy_route_verified = turn1_summary["route_verified"]
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
@@ -1509,9 +1530,6 @@ def _run_acp_episode(
         t2_models = turn2_summary.get("served_models") or []
         chk2_ok = (t1_models == [model]) and (
             (not turn2_executed) or (t2_models == [model])
-        )
-        legacy_route_verified = (t1_models == [model]) and (
-            (not turn2_executed) or turn2_legacy_route_verified
         )
 
         receipt: dict[str, Any] = {

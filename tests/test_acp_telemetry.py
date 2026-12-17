@@ -2723,9 +2723,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         if MODE == "followup_ok" and turn == 2:
                             fh.write(',"data":{}}\\n')
                         elif repaired_tail and turn == 2:
+                            tail_model = "other-model" if MODE.startswith("followup_repaired_foreign_") else MODEL
                             fh.write(',"data":' + json.dumps({
                                 "turnId": "1",
-                                "usage": {"model": MODEL, **USAGE},
+                                "usage": {"model": tail_model, **USAGE},
                             }) + '}\\n')
                         fh.write(json.dumps({"type": "assistant.turn_start", "data": start_data}) + "\\n")
                         if MODE in ("cancel_unicode", "followup_unicode"):
@@ -2736,6 +2737,11 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             fh.write(json.dumps({
                                 "type": "assistant.usage",
                                 "data": {"turnId": turn_id, "model": MODEL, **USAGE},
+                            }) + "\\n")
+                        if MODE.endswith("_unconfirmed_shutdown") and not completed:
+                            fh.write(json.dumps({
+                                "type": "tool.execution_start",
+                                "data": {"arguments": {"command": "python example.py"}},
                             }) + "\\n")
                         if completed:
                             fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
@@ -2764,6 +2770,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     if MODE in (
                         "followup_closed", "followup_legacy_only",
                         "followup_repaired_closed", "followup_repaired_malformed",
+                        "followup_repaired_foreign_closed",
                     ):
                         with EVENTS.open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
@@ -2806,6 +2813,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("complete_ok", "ok", "skipped", None, True, 0),
                 ("followup_ok", "ok", "ok", None, True, 0),
                 ("followup_open", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_unconfirmed_shutdown", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_malformed", "ok", "cancelled", "solver_timeout", False, 1),
                 ("followup_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_legacy_only", "ok", "cancelled", "solver_timeout", False, 0),
@@ -2813,6 +2821,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 ("followup_repaired_open", "ok", "cancelled", "solver_timeout", True, 1),
                 ("followup_repaired_closed", "ok", "cancelled", "solver_timeout", True, 0),
                 ("followup_repaired_malformed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_repaired_foreign_open", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_repaired_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
             ):
                 with self.subTest(scenario=scenario):
                     def _fake_client_factory(_cmd, *, cwd, env, _scenario=scenario):
@@ -2827,9 +2837,11 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             timeout_s = min(timeout_s, 0.25)
                         return orig_send_prompt(self_client, session_id, text, timeout_s=timeout_s)
 
+                    shutdown_unconfirmed = scenario.endswith("_unconfirmed_shutdown")
+
                     def close(self_client):
                         rc = orig_close(self_client)
-                        return None if scenario == "cancel_unconfirmed_shutdown" else rc
+                        return None if shutdown_unconfirmed else rc
 
                     followup = turn2_status != "skipped"
                     with (
@@ -2875,12 +2887,30 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(cli["cancel_reason"], expected_reason)
                     self.assertEqual(cli["served_model_verified_chk2"], expected_chk2)
                     self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
-                    self.assertEqual(receipt["turn1"]["summary"]["route_verified"], followup or expected_chk2)
-                    self.assertEqual(receipt["served_models"], [model] if followup or expected_chk2 else [])
+                    repaired_conflict = scenario.startswith("followup_repaired_foreign_")
+                    expected_turn1_models = [model] if followup or expected_chk2 else []
+                    if repaired_conflict:
+                        expected_turn1_models.append("other-model")
+                    expected_turn2_models = [model] if followup and (expected_chk2 or repaired_conflict) else []
+                    self.assertEqual(receipt["turn1"]["summary"]["served_models"], expected_turn1_models)
+                    self.assertEqual(receipt["turn1"]["summary"]["route_verified"], expected_turn1_models == [model])
+                    self.assertEqual(receipt["served_models"], expected_turn1_models)
+                    self.assertEqual(cli["served_models"], expected_turn1_models)
                     self.assertEqual(receipt["turn2"]["executed"], followup)
                     if followup:
-                        self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_chk2)
-                    self.assertEqual(receipt["post_turn2"]["rollback_applied"], turn2_status == "cancelled")
+                        self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_turn2_models)
+                        self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_turn2_models == [model])
+                    if shutdown_unconfirmed:
+                        summary = receipt["turn2" if followup else "turn1"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 1)
+                        self.assertEqual(summary["tool_call_count"], 1)
+                        self.assertTrue(summary["python_executed"])
+                        if followup:
+                            self.assertEqual(receipt["post_turn2"]["reason"], "acp_shutdown_unconfirmed")
+                    self.assertEqual(
+                        receipt["post_turn2"]["rollback_applied"],
+                        turn2_status == "cancelled" and not shutdown_unconfirmed,
+                    )
 
 
 if __name__ == "__main__":
