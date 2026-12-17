@@ -109,7 +109,6 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
-- The run log `runs.md`: created with the first evaluation run.
 - The Writeup itself: only its outline exists
   ([`docs/writeup-outline.md`](docs/writeup-outline.md)).
 - Dev task data: never committed (see `AGENTS.md`).

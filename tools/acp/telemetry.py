@@ -14,11 +14,36 @@ from typing import Any, Sequence
 SCHEMA_VERSION = "acp-telemetry-1.0.0"
 VALID_ACCOUNTING_MODES = ("auto", "cumulative", "per_turn")
 
-_STAGE2_PRICING = {
-    "uncached_input_per_m": 1.50,
-    "cached_read_per_m": 0.075,
-    "output_per_m": 7.50,
+# Fixed competition Stage-2 reference pricing per 1M tokens (docs/competition-notes.md §5).
+STAGE2_PRICING_BY_MODEL: dict[str, dict[str, float]] = {
+    "gemini-4-hydrogen": {
+        "uncached_input_per_m": 1.50,
+        "cached_read_per_m": 0.075,
+        "output_per_m": 7.50,
+    },
+    "gemini-4-neon": {
+        "uncached_input_per_m": 3.00,
+        "cached_read_per_m": 0.15,
+        "output_per_m": 15.00,
+    },
 }
+
+
+def resolve_stage2_pricing(model: str | None = None) -> tuple[str, dict[str, float]]:
+    """Return the canonical model ID and a copy of its Stage-2 reference rates.
+
+    Accepts the exact IDs ``gemini-4-hydrogen`` and ``gemini-4-neon``, with or
+    without one literal ``google-cloud/`` prefix. Omitting ``model`` or passing
+    ``None`` selects Hydrogen; unsupported strings raise ``ValueError``.
+    """
+    model_id = "gemini-4-hydrogen" if model is None else model.removeprefix("google-cloud/")
+    pricing = STAGE2_PRICING_BY_MODEL.get(model_id)
+    if pricing is None:
+        raise ValueError(
+            f"Unsupported Stage-2 pricing model: {model!r} "
+            f"(known: {sorted(STAGE2_PRICING_BY_MODEL)})"
+        )
+    return model_id, pricing.copy()
 
 
 def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
@@ -101,16 +126,20 @@ def _with_derived_counters(
     return completed
 
 
-def _stage2_usd(counters: dict[str, int | None] | None) -> float | None:
+def _stage2_usd(
+    counters: dict[str, int | None] | None,
+    *,
+    pricing: dict[str, float],
+) -> float | None:
     if counters is None:
         return None
     priced = (counters["uncached_input_tokens"], counters["cached_read_tokens"], counters["output_tokens"])
     if None in priced:
         return None
     return (
-        priced[0] * _STAGE2_PRICING["uncached_input_per_m"]
-        + priced[1] * _STAGE2_PRICING["cached_read_per_m"]
-        + priced[2] * _STAGE2_PRICING["output_per_m"]
+        priced[0] * pricing["uncached_input_per_m"]
+        + priced[1] * pricing["cached_read_per_m"]
+        + priced[2] * pricing["output_per_m"]
     ) / 1_000_000.0
 
 
@@ -127,6 +156,7 @@ def _build_turn_record(
     executed: bool,
     raw_usage: dict[str, int | None] | None,
     delta: dict[str, int | None] | None,
+    pricing: dict[str, float],
 ) -> dict[str, Any]:
     return {
         "turn_index": turn_index,
@@ -134,7 +164,7 @@ def _build_turn_record(
         "raw_usage": raw_usage,
         **{f"delta_{field}": delta[field] if delta is not None else None for field in COUNTERS},
         "delta_cache_read_ratio": _cache_read_ratio(delta),
-        "delta_stage2_usd": _stage2_usd(delta),
+        "delta_stage2_usd": _stage2_usd(delta, pricing=pricing),
     }
 
 
@@ -143,6 +173,7 @@ def reconcile_session_usage(
     *,
     accounting_mode: str = "auto",
     executed_flags: Sequence[bool] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile raw per-turn ACP usage payloads into exact per-turn deltas and session totals.
 
@@ -155,11 +186,15 @@ def reconcile_session_usage(
         executed_flags: Optional sequence of booleans aligned with ``turn_payloads``.
             Skipped turns (``False``) emit zero deltas and do not participate in
             monotonicity checks.
+        model: Stage-2 pricing ID, resolved by ``resolve_stage2_pricing``.
+            Model selection does not change token counters.
 
     Returns:
         Canonical reconciliation dictionary with ``usage_accounting_mode``, per-turn
         ``turns`` (including raw usage and ``delta_*`` fields), ``session_total_*``
         fields, ``added_token_cost_pct``, and ``reconciliation_verified``.
+        ``pricing_model`` is the canonical ID, and ``pricing`` gives the rates
+        per million tokens used for both turn and session reference costs.
     """
     if accounting_mode not in VALID_ACCOUNTING_MODES:
         raise ValueError(
@@ -177,7 +212,7 @@ def reconcile_session_usage(
     reported = [normalize_usage_payload(p) if flag else None for p, flag in zip(turn_payloads, flags)]
     derived = iter(_with_derived_counters([usage for usage in reported if usage is not None]))
     normalized = [next(derived) if usage is not None else None for usage in reported]
-    return _reconcile_usage(reported, normalized, flags, accounting_mode)
+    return _reconcile_usage(reported, normalized, flags, accounting_mode, model=model)
 
 
 def _reconcile_usage(
@@ -185,7 +220,10 @@ def _reconcile_usage(
     normalized: Sequence[dict[str, int | None] | None],
     flags: Sequence[bool],
     accounting_mode: str,
+    *,
+    model: str | None = None,
 ) -> dict[str, Any]:
+    pricing_model, pricing = resolve_stage2_pricing(model)
     observed = [(i, raw) for i, raw in enumerate(reported) if raw is not None]
     missing = [i + 1 for i, flag in enumerate(flags) if flag and reported[i] is None]
     notes = [f"missing_usage_turn_{i}" for i in missing]
@@ -230,6 +268,7 @@ def _reconcile_usage(
                 executed=executed,
                 raw_usage=reported[idx],
                 delta=delta,
+                pricing=pricing,
             )
         )
 
@@ -240,7 +279,7 @@ def _reconcile_usage(
             values = [t[f"delta_{field}"] for t in turns]
             totals[field] = None if None in values else sum(values)
         notes.extend(f"unknown_counter_{field}" for field in COUNTERS if totals[field] is None)
-    tot_usd = _stage2_usd(totals)
+    tot_usd = _stage2_usd(totals, pricing=pricing)
 
     # Strict incremental added cost: post-Turn-1 incremental USD / Turn-1 incremental USD.
     executed_turns = [t for t in turns if t["executed"]]
@@ -273,7 +312,8 @@ def _reconcile_usage(
         "usage_accounting_mode": resolved_mode,
         "non_monotonic_fallback": resolved_mode == "per_turn_fallback",
         "accounting_notes": notes,
-        "pricing": _STAGE2_PRICING.copy(),
+        "pricing_model": pricing_model,
+        "pricing": pricing,
         "turns": turns,
         **{
             f"session_total_{field}": totals[field] if totals is not None else None
