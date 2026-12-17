@@ -2425,13 +2425,31 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         followup=followup,
                         turn_status="cancelled",
                         requested_model=model,
-                        cancel_reason="solver_timeout",
                     )
                     self.assertTrue(summary["route_verified"])
                     self.assertEqual(summary["served_models"], [model])
-                    self.assertTrue(summary["turn_incomplete"])
-                    self.assertEqual(summary["cancel_reason"], "solver_timeout")
                     self.assertFalse(summary["event_frames_complete"])
+
+    def test_cancelled_turn_completing_during_cancel_grace_uses_only_its_own_frame(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t0"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t0"}}
+        start_next = {"type": "assistant.turn_start", "data": {"turnId": "t1"}}
+        end_next = {"type": "assistant.turn_end", "data": {"turnId": "t1"}}
+        usage_event = {"type": "assistant.usage", "data": _usage(turnId="t0", model=model)}
+        late_end_resp = {"result": {"stopReason": "end_turn"}}
+
+        for label, events, expected in (
+            ("late_end_turn_with_usage", [start, usage_event, end], True),
+            ("late_end_turn_without_usage", [start, end], False),
+            ("late_end_turn_borrowing_earlier_frame", [start, usage_event, end, start_next, end_next], False),
+        ):
+            with self.subTest(label=label):
+                summary = driver._summarize_events_slice(
+                    events, late_end_resp, turn_status="cancelled", requested_model=model,
+                )
+                self.assertEqual(summary["route_verified"], expected)
+                self.assertEqual(summary["served_models"], [model] if expected else [])
 
     def test_cancelled_turn_with_zero_usage_frames_fails_closed(self) -> None:
         model = "gemini-4-neon"
@@ -2463,12 +2481,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         followup=followup,
                         turn_status="cancelled",
                         requested_model=model,
-                        cancel_reason="solver_timeout",
                     )
                     self.assertFalse(summary["route_verified"])
                     self.assertEqual(summary["served_models"], [])
-                    self.assertTrue(summary["turn_incomplete"])
-                    self.assertEqual(summary["cancel_reason"], "solver_timeout")
 
     def test_cancelled_turn_with_mixed_foreign_or_malformed_models_fails_closed(self) -> None:
         model = "gemini-4-neon"
@@ -2514,6 +2529,11 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             ("whitespace_requested_model", [start, valid_usage], "   "),
             ("none_requested_model", [start, valid_usage], None),
         ]
+        for bad_label, bad_record_usage in (("null", None), ("list", []), ("string", "usage")):
+            cases.append((f"valid_plus_malformed_record_usage_{bad_label}", [start, valid_usage, {
+                "type": "session.usage_record",
+                "data": {"turnId": "t0", "usage": bad_record_usage},
+            }], model))
         for bad_label, bad_model in (
             ("empty_string", ""),
             ("whitespace_only", "   "),
@@ -2543,11 +2563,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     cancel_resp,
                     turn_status="cancelled",
                     requested_model=req_model,
-                    cancel_reason="solver_timeout",
                 )
                 self.assertFalse(summary["route_verified"])
                 self.assertEqual(summary["served_models"], [])
-                self.assertTrue(summary["turn_incomplete"])
 
     def test_normal_completed_turn_preserves_route_verification_and_marks_complete(self) -> None:
         model = "gemini-4-neon"
@@ -2576,12 +2594,9 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     response,
                     turn_status=status,
                     requested_model=model,
-                    cancel_reason=None,
                 )
                 self.assertTrue(summary["route_verified"])
                 self.assertEqual(summary["served_models"], [model])
-                self.assertFalse(summary["turn_incomplete"])
-                self.assertIsNone(summary["cancel_reason"])
                 self.assertTrue(summary["event_frames_complete"])
 
         open_summary = driver._summarize_events_slice(
@@ -2592,8 +2607,6 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         )
         self.assertFalse(open_summary["route_verified"])
         self.assertEqual(open_summary["served_models"], [])
-        self.assertFalse(open_summary["turn_incomplete"])
-        self.assertIsNone(open_summary["cancel_reason"])
         self.assertFalse(open_summary["event_frames_complete"])
 
     def test_completed_route_preserves_foreign_models_without_verifying(self) -> None:
@@ -2733,15 +2746,38 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(receipt["turn1"]["status"], expected_status)
                     self.assertEqual(receipt["turn_incomplete"], expected_incomplete)
                     self.assertEqual(receipt["turn1"]["turn_incomplete"], expected_incomplete)
-                    self.assertEqual(receipt["turn1"]["summary"]["turn_incomplete"], expected_incomplete)
                     self.assertEqual(receipt["cancel_reason"], expected_reason)
                     self.assertEqual(receipt["turn1"]["cancel_reason"], expected_reason)
-                    self.assertEqual(receipt["turn1"]["summary"]["cancel_reason"], expected_reason)
                     self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
                     self.assertEqual(receipt["turn1"]["summary"]["route_verified"], expected_chk2)
                     self.assertEqual(receipt["served_models"], [model] if expected_chk2 else [])
                     self.assertFalse(receipt["turn2"]["turn_incomplete"])
                     self.assertIsNone(receipt["turn2"]["cancel_reason"])
+
+    def test_cli_exit_stays_nonzero_when_verified_followup_was_cancelled(self) -> None:
+        def receipt_for(turn2_status: str) -> dict:
+            return {
+                "session_id": "s", "mode": "verify", "usage_accounting_mode": "x",
+                "served_models": ["gemini-4-neon"], "served_model_verified_chk2": True,
+                "turn_incomplete": turn2_status == "cancelled",
+                "cancel_reason": "solver_timeout" if turn2_status == "cancelled" else None,
+                "turn1": {"status": "ok"},
+                "turn2": {"executed": True, "status": turn2_status},
+                "telemetry": {"added_token_cost_pct": 0.0},
+                "post_turn2": {"validated": False, "rollback_attempted": True, "rollback_applied": True},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            prompt = Path(td) / "prompt.txt"
+            prompt.write_text("synthetic", encoding="utf-8")
+            argv = ["--task-container", "offline", "--prompt-file", str(prompt)]
+            for turn2_status, expected_exit in (("cancelled", 1), ("ok", 0)):
+                with self.subTest(turn2_status=turn2_status):
+                    with (
+                        mock.patch.object(driver, "run_acp_episode", return_value=receipt_for(turn2_status)),
+                        mock.patch("sys.stdout", new_callable=io.StringIO),
+                    ):
+                        self.assertEqual(driver.main(argv), expected_exit)
 
 
 if __name__ == "__main__":

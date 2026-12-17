@@ -813,7 +813,6 @@ def _summarize_events_slice(
     followup: bool = False,
     turn_status: str | None = None,
     requested_model: str | None = None,
-    cancel_reason: str | None = None,
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     is_cancelled = turn_status == "cancelled"
@@ -825,7 +824,7 @@ def _summarize_events_slice(
     route_complete = True
     closed = False
     unattributed_frames = 0
-    active_frame_has_usage = False
+    last_frame_has_usage = False
     unverified_usage_observed = False
     malformed_model_observed = False
     turn_id = None
@@ -849,7 +848,7 @@ def _summarize_events_slice(
             active = True
             turn_id = data.get("turnId")
             frame_has_usage = False
-            active_frame_has_usage = False
+            last_frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
             event_turn_id = data.get("turnId")
@@ -872,7 +871,7 @@ def _summarize_events_slice(
                 active = False
                 closed = True
                 continue
-            active_frame_has_usage = True
+            last_frame_has_usage = True
             unverified_usage_observed |= not ev_models
             usage = telemetry.normalize_usage_payload(data)
             if usage is None or any(value is None for key, value in usage.items() if key != "total_tokens"):
@@ -910,7 +909,7 @@ def _summarize_events_slice(
                     complete = False
                     continue
                 frame_has_model = frame_has_model or bool(u_models)
-                active_frame_has_usage = True
+                last_frame_has_usage = True
                 unverified_usage_observed |= not u_models
                 usage = _normalize_session_usage_record(u_obj)
                 if usage is None or any(
@@ -923,6 +922,8 @@ def _summarize_events_slice(
                     "call_index": len(per_call_usage) + 1,
                     **usage,
                 })
+            elif is_cancelled and "usage" in data:
+                unverified_usage_observed = True
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -934,8 +935,8 @@ def _summarize_events_slice(
     if is_cancelled:
         route_attributed = (
             route_complete
-            and active
-            and active_frame_has_usage
+            and (active or (closed and _stop_reason(acp_resp) == "end_turn"))
+            and last_frame_has_usage
             and not unverified_usage_observed
             and unattributed_frames == 0
             and not malformed_model_observed
@@ -953,8 +954,6 @@ def _summarize_events_slice(
     return {
         "served_models": served_models,
         "route_verified": served_models == [requested_model],
-        "turn_incomplete": is_cancelled,
-        "cancel_reason": cancel_reason if is_cancelled else None,
         "usage_event_count": len(per_call_usage),
         "per_call_usage": per_call_usage,
         "event_frames_complete": bool(complete and closed and not active and per_call_usage),
@@ -1275,7 +1274,6 @@ def run_acp_episode(
                 turn1_resp,
                 turn_status=turn1_status,
                 requested_model=model,
-                cancel_reason=turn1_cancel_reason,
             )
 
             # Read-only host interlude (runs on both control and verify for matched telemetry)
@@ -1315,7 +1313,6 @@ def run_acp_episode(
                         turn1_resp,
                         turn_status=turn1_status,
                         requested_model=model,
-                        cancel_reason=turn1_cancel_reason,
                     )
                     time_left = t_end - time.monotonic()
                     trigger_bool, trigger_reason = wm.should_trigger_verification(
@@ -1360,7 +1357,6 @@ def run_acp_episode(
                                     turn1_resp,
                                     turn_status=turn1_status,
                                     requested_model=model,
-                                    cancel_reason=turn1_cancel_reason,
                                 )
                                 events = []
                             turn2_summary = _summarize_events_slice(
@@ -1369,7 +1365,6 @@ def run_acp_episode(
                                 followup=True,
                                 turn_status=turn2_status,
                                 requested_model=model,
-                                cancel_reason=turn2_cancel_reason,
                             )
                             if turn2_status != "ok":
                                 post_valid_reason = f"turn2_status_{turn2_status}"
@@ -1433,7 +1428,6 @@ def run_acp_episode(
                 turn1_resp,
                 turn_status=turn1_status,
                 requested_model=model,
-                cancel_reason=turn1_cancel_reason,
             )
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
@@ -1602,7 +1596,11 @@ def main(argv: list[str] | None = None) -> int:
         "rollback_applied": receipt["post_turn2"]["rollback_applied"],
     }, indent=2))
     post = receipt["post_turn2"]
-    ok = receipt["served_model_verified_chk2"] and receipt["turn1"]["status"] == "ok"
+    ok = (
+        receipt["served_model_verified_chk2"]
+        and receipt["turn1"]["status"] == "ok"
+        and not receipt["turn_incomplete"]
+    )
     return 0 if ok and (post["validated"] or post["rollback_applied"]) else 1
 
 
