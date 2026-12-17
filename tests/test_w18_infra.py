@@ -7,6 +7,7 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import unittest
 
@@ -16,33 +17,31 @@ from tools.acp import telemetry
 
 class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
     def test_neon_and_hydrogen_stage2_rates_exact(self) -> None:
-        for default_arg in (None, "", "   "):
-            m_def, r_def = telemetry.resolve_stage2_pricing(default_arg)
-            self.assertEqual(m_def, "gemini-4-hydrogen")
-            self.assertEqual(
-                r_def,
-                {"uncached_input_per_m": 1.50, "cached_read_per_m": 0.075, "output_per_m": 7.50},
-            )
+        """Check the published rates in docs/competition-notes.md section 5."""
+        hydrogen = "gemini-4-hydrogen"
+        neon = "gemini-4-neon"
+        hydrogen_rates = {"uncached_input_per_m": 1.50, "cached_read_per_m": 0.075, "output_per_m": 7.50}
+        neon_rates = {"uncached_input_per_m": 3.00, "cached_read_per_m": 0.15, "output_per_m": 15.00}
+        self.assertEqual(telemetry.resolve_stage2_pricing(), (hydrogen, hydrogen_rates))
+        self.assertEqual(telemetry.resolve_stage2_pricing(None), (hydrogen, hydrogen_rates))
+        for model, rates in ((hydrogen, hydrogen_rates), (neon, neon_rates)):
+            for name in (model, f"google-cloud/{model}"):
+                with self.subTest(name=name):
+                    self.assertEqual(telemetry.resolve_stage2_pricing(name), (model, rates))
 
-        for name in ("gemini-4-neon", "google-cloud/gemini-4-neon", "  GOOGLE-CLOUD/Gemini-4-Neon "):
-            m_n, r_n = telemetry.resolve_stage2_pricing(name)
-            self.assertEqual(m_n, "gemini-4-neon")
-            self.assertEqual(
-                r_n,
-                {"uncached_input_per_m": 3.00, "cached_read_per_m": 0.15, "output_per_m": 15.00},
-            )
+    def test_explicit_unsupported_model_never_gets_a_price(self) -> None:
+        for model in (
+            "", "   ", " gemini-4-hydrogen ", "GOOGLE-CLOUD/Gemini-4-Neon",
+            "google-cloud/", "google-cloud/google-cloud/gemini-4-neon",
+            "gemini-4-carbon", "google-cloud/gemini-4-argon", "claude-opus-5-5", "claude-opus-5.5",
+        ):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(ValueError, "Unsupported Stage-2 pricing model"):
+                    telemetry.resolve_stage2_pricing(model)
+                with self.assertRaisesRegex(ValueError, "Unsupported Stage-2 pricing model"):
+                    telemetry.reconcile_session_usage([], model=model)
 
-        for high_tier in ("gemini-4-carbon", "google-cloud/gemini-4-argon", "claude-opus-5-5", "claude-opus-5.5"):
-            _, r_hi = telemetry.resolve_stage2_pricing(high_tier)
-            self.assertEqual(
-                r_hi,
-                {"uncached_input_per_m": 4.00, "cached_read_per_m": 0.20, "output_per_m": 20.00},
-            )
-
-        with self.assertRaises(ValueError):
-            telemetry.resolve_stage2_pricing("unknown-model-xyz")
-
-    def test_reconcile_session_usage_neon_prices_exactly_2x_hydrogen(self) -> None:
+    def test_reconciliation_prices_turns_and_totals_without_changing_tokens(self) -> None:
         t1 = {
             "inputTokens": 2_000_000,
             "cachedReadTokens": 1_500_000,
@@ -64,120 +63,120 @@ class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
         rec_neon = telemetry.reconcile_session_usage([t1, t2], model="google-cloud/gemini-4-neon")
 
         self.assertTrue(rec_default["reconciliation_verified"])
-        self.assertTrue(rec_hyd["reconciliation_verified"])
         self.assertTrue(rec_neon["reconciliation_verified"])
         self.assertEqual(rec_default["pricing_model"], "gemini-4-hydrogen")
         self.assertEqual(rec_neon["pricing_model"], "gemini-4-neon")
-        self.assertAlmostEqual(
-            rec_default["session_total_stage2_usd"],
-            rec_hyd["session_total_stage2_usd"],
-            places=12,
-        )
-        # Token counters remain identical across pricing models.
+        self.assertEqual(rec_default, rec_hyd)
         for field in telemetry.COUNTERS:
             key = "session_total_tokens" if field == "total_tokens" else f"session_total_{field}"
             self.assertEqual(rec_neon[key], rec_hyd[key])
+            for neon_turn, hydrogen_turn in zip(rec_neon["turns"], rec_hyd["turns"]):
+                self.assertEqual(neon_turn[f"delta_{field}"], hydrogen_turn[f"delta_{field}"])
 
-        # Expected Neon total: uncached=550,000 * $3 + cached=1,950,000 * $0.15 + output=120,000 * $15
-        # = $1.65 + $0.2925 + $1.80 = $3.7425
-        self.assertAlmostEqual(rec_neon["session_total_stage2_usd"], 3.7425, places=6)
-        self.assertAlmostEqual(
-            rec_neon["session_total_stage2_usd"],
-            2.0 * rec_hyd["session_total_stage2_usd"],
-            places=9,
-        )
-        # Turn-level sum invariant holds exactly.
-        self.assertAlmostEqual(
-            rec_neon["turn_1_delta_stage2_usd"] + rec_neon["turn_2_delta_stage2_usd"],
-            rec_neon["session_total_stage2_usd"],
-            places=12,
-        )
+        self.assertAlmostEqual(rec_neon["turn_1_delta_stage2_usd"], 3.225)
+        self.assertAlmostEqual(rec_neon["turn_2_delta_stage2_usd"], 0.5175)
+        self.assertAlmostEqual(rec_neon["session_total_stage2_usd"], 3.7425)
+        self.assertAlmostEqual(rec_hyd["session_total_stage2_usd"], 1.87125)
 
 
 class TestInfra3SanitizedDhdtArtifactsExtractor(unittest.TestCase):
-    def test_extracts_satisfied_cited_and_strips_all_prose(self) -> None:
-        raw_artifacts = {
-            "satisfied": {
-                "H01_check_alpha": True,
-                "H02_check_beta": True,
-                "H03_check_gamma": False,
-                "S01_soft_delta": True,
-                "A long sentence with confidential gated task prose that must never leak": True,
-            },
-            "cited": {
-                "H01_check_alpha": True,
-                "H02_check_beta": False,  # pure register forfeit
-                "H03_check_gamma": True,
-                "S01_soft_delta": False,  # pure register forfeit
-                "A long sentence with confidential gated task prose that must never leak": True,
-            },
-            "objective": {
-                "cost": 125000.0,
-                "bound": 100000.0,
-                "O": 0.8,
-                "G": False,
-                "A": False,
-                "beats_bound": False,
-                "debug_prose": "This sensitive verifier commentary must be completely stripped.",
-            },
-            "freeform_notes": "More gated text that must never appear in sanitized output.",
-        }
-
-        res = dhdt_ext.extract_dhdt_artifacts(raw_artifacts)
+    def test_extracts_only_per_check_statuses(self) -> None:
+        res = dhdt_ext.extract_dhdt_artifacts({
+            "satisfied": {"H01": True, "H02": True, "C03": False},
+            "cited": {"H01": True, "H02": False, "C03": True},
+            "hard_families": ["H02"],
+            "objective": {"bound": 456.0, "G": True},
+            "freeform_notes": "Synthetic verifier commentary.",
+        })
         self.assertTrue(res["available"])
         self.assertTrue(res["privacy_sanitized"])
-        self.assertEqual(res["checks_total"], 5)
-        self.assertEqual(res["checks_passed"], 2)
-        self.assertEqual(res["physical_only_passed"], 4)
-        self.assertEqual(res["register_forfeit_count"], 2)
-        self.assertEqual(res["physical_fail_count"], 1)
-        self.assertEqual(res["register_forfeit_check_ids"], ["H02_check_beta", "S01_soft_delta"])
-        self.assertEqual(res["physical_fail_check_ids"], ["H03_check_gamma"])
-        self.assertEqual(res["primary_failure_class"], "FC-4")
-        self.assertEqual(res["hard_total"], 3)
-        self.assertEqual(res["hard_passed"], 1)
-        self.assertFalse(res["hard_gate_passed"])
-        self.assertEqual(res["objective"]["cost"], 125000.0)
-        self.assertNotIn("debug_prose", res["objective"])
-        self.assertTrue(
-            any(row["check_id"].startswith("id_sha256_") for row in res["per_check"])
+        self.assertEqual(set(res), {"schema_version", "available", "reason", "privacy_sanitized", "per_check"})
+        self.assertEqual(
+            res["per_check"],
+            [
+                {"check_id": "C03", "physical_pass": False, "registered": True,
+                 "engineered_pass": False, "register_forfeit": False},
+                {"check_id": "H01", "physical_pass": True, "registered": True,
+                 "engineered_pass": True, "register_forfeit": False},
+                {"check_id": "H02", "physical_pass": True, "registered": False,
+                 "engineered_pass": False, "register_forfeit": True},
+            ],
         )
+        self.assertNotIn("Synthetic verifier commentary.", json.dumps(res))
 
-        dumped = json.dumps(res)
-        self.assertNotIn("confidential", dumped)
-        self.assertNotIn("sensitive verifier commentary", dumped)
-        self.assertNotIn("freeform_notes", dumped)
+    def test_hashes_original_invalid_key_bytes_without_leaking_prose(self) -> None:
+        """Use SHA-256 of exact UTF-8 byte fixtures, not normalized key text."""
+        prose = "Synthetic caf\u00e9 check"
+        max_id = "az.A_0-" + "x" * 41
+        res = dhdt_ext.extract_dhdt_artifacts({
+            "satisfied": {"C01": False, " C01\n": True, prose: False, max_id: True, max_id + "x": True},
+            "cited": {"C01": True, " C01\n": False, prose: True, "": True},
+        })
+        self.assertTrue(res["available"])
+        self.assertEqual(len(res["per_check"]), 6)
+        self.assertEqual(
+            {row["check_id"]: (row["physical_pass"], row["registered"]) for row in res["per_check"]},
+            {
+                "C01": (False, True),
+                max_id: (True, False),
+                "id_sha256_" + hashlib.sha256(b"az.A_0-" + b"x" * 42).hexdigest(): (True, False),
+                "id_sha256_" + hashlib.sha256(b" C01\n").hexdigest(): (True, False),
+                "id_sha256_" + hashlib.sha256(b"Synthetic caf\xc3\xa9 check").hexdigest(): (False, True),
+                "id_sha256_" + hashlib.sha256(b"").hexdigest(): (False, True),
+            },
+        )
+        self.assertNotIn(json.dumps(prose)[1:-1], json.dumps(res))
 
-    def test_pass_and_fc3_and_explicit_hard_ids(self) -> None:
-        all_pass = {
-            "satisfied": {"C01": True, "C02": True},
-            "cited": {"C01": True, "C02": True},
-            "hard_families": ["C01"],
-        }
-        res_pass = dhdt_ext.extract_dhdt_artifacts(all_pass)
-        self.assertEqual(res_pass["primary_failure_class"], "PASS")
-        self.assertEqual(res_pass["hard_total"], 1)
-        self.assertEqual(res_pass["hard_passed"], 1)
-        self.assertTrue(res_pass["hard_gate_passed"])
+    def test_literal_fallback_spelling_does_not_join_distinct_checks(self) -> None:
+        digest = hashlib.sha256(b"check A").hexdigest()
+        hashed = f"id_sha256_{digest}"
+        short_literal = f"id_sha256_{digest[:10]}"
+        for literal, expected_id in (
+            (short_literal, short_literal),
+            (hashed, "id_sha256_" + hashlib.sha256(hashed.encode("ascii")).hexdigest()),
+        ):
+            with self.subTest(literal=literal):
+                res = dhdt_ext.extract_dhdt_artifacts({
+                    "satisfied": {"check A": True},
+                    "cited": {literal: True},
+                })
+                self.assertTrue(res["available"])
+                self.assertEqual(len(res["per_check"]), 2)
+                self.assertEqual(
+                    {row["check_id"]: (row["physical_pass"], row["registered"]) for row in res["per_check"]},
+                    {hashed: (True, False), expected_id: (False, True)},
+                )
+                self.assertFalse(any(row["engineered_pass"] for row in res["per_check"]))
 
-        phys_fail = {
-            "satisfied": {"C01": False, "C02": False, "C03": True},
-            "cited": {"C01": True, "C02": True, "C03": False},
-        }
-        res_fc3 = dhdt_ext.extract_dhdt_artifacts(phys_fail, hard_ids=["C01", "C02"])
-        self.assertEqual(res_fc3["primary_failure_class"], "FC-3")
-        self.assertEqual(res_fc3["physical_fail_count"], 2)
-        self.assertEqual(res_fc3["register_forfeit_count"], 1)
-        self.assertEqual(res_fc3["hard_total"], 2)
-        self.assertEqual(res_fc3["hard_passed"], 0)
-        self.assertFalse(res_fc3["hard_gate_passed"])
+    def test_rejects_non_boolean_status_in_either_map(self) -> None:
+        for field in ("satisfied", "cited"):
+            for value in ("false", 1, None):
+                with self.subTest(field=field, value=value):
+                    artifacts: dict[str, dict[str, object]] = {
+                        "satisfied": {"C01": True}, "cited": {"C01": True},
+                    }
+                    artifacts[field]["C01"] = value
+                    res = dhdt_ext.extract_dhdt_artifacts(artifacts)
+                    self.assertFalse(res["available"])
+                    self.assertEqual(res["reason"], "invalid_check_entry")
+                    self.assertEqual(res["per_check"], [])
 
-    def test_missing_or_malformed_artifacts_returns_fc6(self) -> None:
-        for bad in (None, {}, {"satisfied": [], "cited": {}}, {"satisfied": {}, "cited": {}}):
-            res = dhdt_ext.extract_dhdt_artifacts(bad)  # type: ignore[arg-type]
-            self.assertFalse(res["available"])
-            self.assertEqual(res["primary_failure_class"], "FC-6")
-            self.assertEqual(res["per_check"], [])
+    def test_missing_or_malformed_artifacts_have_no_check_rows(self) -> None:
+        for bad, reason in (
+            (None, "artifacts_missing"),
+            ({}, "satisfied_or_cited_missing"),
+            ({"satisfied": [], "cited": {}}, "satisfied_or_cited_missing"),
+            ({"satisfied": {}, "cited": {}}, "empty_check_maps"),
+            ({"satisfied": {"\ud800": True}, "cited": {}}, "invalid_check_entry"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(dhdt_ext.extract_dhdt_artifacts(bad), {
+                    "schema_version": "dhdt-sanitized-artifacts-1.0.0",
+                    "available": False,
+                    "reason": reason,
+                    "privacy_sanitized": True,
+                    "per_check": [],
+                })
 
 
 if __name__ == "__main__":

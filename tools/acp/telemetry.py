@@ -14,12 +14,6 @@ from typing import Any, Sequence
 SCHEMA_VERSION = "acp-telemetry-1.0.0"
 VALID_ACCOUNTING_MODES = ("auto", "cumulative", "per_turn")
 
-_STAGE2_PRICING = {
-    "uncached_input_per_m": 1.50,
-    "cached_read_per_m": 0.075,
-    "output_per_m": 7.50,
-}
-
 # Fixed competition Stage-2 reference pricing per 1M tokens (docs/competition-notes.md §5).
 STAGE2_PRICING_BY_MODEL: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen": {
@@ -32,47 +26,22 @@ STAGE2_PRICING_BY_MODEL: dict[str, dict[str, float]] = {
         "cached_read_per_m": 0.15,
         "output_per_m": 15.00,
     },
-    "gemini-4-carbon": {
-        "uncached_input_per_m": 4.00,
-        "cached_read_per_m": 0.20,
-        "output_per_m": 20.00,
-    },
-    "gemini-4-argon": {
-        "uncached_input_per_m": 4.00,
-        "cached_read_per_m": 0.20,
-        "output_per_m": 20.00,
-    },
-    "claude-opus-5-5": {
-        "uncached_input_per_m": 4.00,
-        "cached_read_per_m": 0.20,
-        "output_per_m": 20.00,
-    },
-    "claude-opus-5.5": {
-        "uncached_input_per_m": 4.00,
-        "cached_read_per_m": 0.20,
-        "output_per_m": 20.00,
-    },
 }
 
 
 def resolve_stage2_pricing(model: str | None = None) -> tuple[str, dict[str, float]]:
     """Return (canonical_model_id, pricing_dict) for Stage-2 reference USD accounting.
 
-    Defaults to ``gemini-4-hydrogen`` ($1.50 / $7.50 / $0.075 per 1M) when ``model`` is
-    omitted for backwards compatibility with Wave 16/17 receipts.
+    Defaults to ``gemini-4-hydrogen`` only when ``model`` is omitted or ``None``.
     """
-    if model is None or not str(model).strip():
-        return "gemini-4-hydrogen", _STAGE2_PRICING.copy()
-    norm = str(model).strip().lower()
-    if norm.startswith("google-cloud/"):
-        norm = norm[len("google-cloud/"):]
-    pricing = STAGE2_PRICING_BY_MODEL.get(norm)
+    model_id = "gemini-4-hydrogen" if model is None else model.removeprefix("google-cloud/")
+    pricing = STAGE2_PRICING_BY_MODEL.get(model_id)
     if pricing is None:
         raise ValueError(
             f"Unsupported Stage-2 pricing model: {model!r} "
             f"(known: {sorted(STAGE2_PRICING_BY_MODEL)})"
         )
-    return norm, pricing.copy()
+    return model_id, pricing.copy()
 
 
 def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
@@ -157,18 +126,18 @@ def _with_derived_counters(
 
 def _stage2_usd(
     counters: dict[str, int | None] | None,
-    pricing: dict[str, float] | None = None,
+    *,
+    pricing: dict[str, float],
 ) -> float | None:
     if counters is None:
         return None
-    rates = pricing if pricing is not None else _STAGE2_PRICING
     priced = (counters["uncached_input_tokens"], counters["cached_read_tokens"], counters["output_tokens"])
     if None in priced:
         return None
     return (
-        priced[0] * rates["uncached_input_per_m"]
-        + priced[1] * rates["cached_read_per_m"]
-        + priced[2] * rates["output_per_m"]
+        priced[0] * pricing["uncached_input_per_m"]
+        + priced[1] * pricing["cached_read_per_m"]
+        + priced[2] * pricing["output_per_m"]
     ) / 1_000_000.0
 
 
@@ -185,7 +154,7 @@ def _build_turn_record(
     executed: bool,
     raw_usage: dict[str, int | None] | None,
     delta: dict[str, int | None] | None,
-    pricing: dict[str, float] | None = None,
+    pricing: dict[str, float],
 ) -> dict[str, Any]:
     return {
         "turn_index": turn_index,
@@ -340,7 +309,7 @@ def _reconcile_usage(
         "non_monotonic_fallback": resolved_mode == "per_turn_fallback",
         "accounting_notes": notes,
         "pricing_model": pricing_model,
-        "pricing": pricing.copy(),
+        "pricing": pricing,
         "turns": turns,
         **{
             f"session_total_{field}": totals[field] if totals is not None else None
