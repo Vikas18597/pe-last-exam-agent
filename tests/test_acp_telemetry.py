@@ -401,6 +401,12 @@ class TestAcpTelemetryReconciliation(unittest.TestCase):
                 self.assertAlmostEqual(rec["turns"][0]["delta_stage2_usd"], expected_usd, places=18)
                 self.assertAlmostEqual(rec["turn_1_delta_stage2_usd"], expected_usd, places=18)
                 self.assertAlmostEqual(rec["session_total_stage2_usd"], expected_usd, places=18)
+                rec["pricing"]["output_per_m"] = -1.0
+                again = reconcile_session_usage([usage], model="claude-opus-5.5", accounting_mode="per_turn")
+                self.assertEqual(again["pricing"], {
+                    "uncached_input_per_m": 4.00, "cached_read_per_m": 0.20, "output_per_m": 20.00,
+                })
+                self.assertAlmostEqual(again["session_total_stage2_usd"], expected_usd, places=18)
 
     def test_build_episode_telemetry_auto_detects_events_vs_acp_response(self) -> None:
         # Case 1: ACP response cumulative payloads (usage_event_count == 0)

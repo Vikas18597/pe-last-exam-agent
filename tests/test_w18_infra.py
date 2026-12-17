@@ -42,6 +42,11 @@ class TestInfra1ModelAwareStage2Pricing(unittest.TestCase):
                     self.assertEqual((resolved_id, resolved_rates), (canonical, rates))
                     resolved_rates["output_per_m"] = -1.0
                     self.assertEqual(telemetry.STAGE2_PRICING_BY_MODEL[canonical], rates)
+                    self.assertEqual(telemetry.resolve_stage2_pricing(name), (canonical, rates))
+        _, default_rates = telemetry.resolve_stage2_pricing()
+        default_rates["uncached_input_per_m"] = -1.0
+        self.assertEqual(telemetry.resolve_stage2_pricing(), (hydrogen, hydrogen_rates))
+        self.assertEqual(telemetry.resolve_stage2_pricing(None), (hydrogen, hydrogen_rates))
 
     def test_explicit_unsupported_model_never_gets_a_price(self) -> None:
         for model in (
