@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Sequence
 import datetime
 import hashlib
 import json
@@ -497,6 +498,7 @@ class ACPClient:
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self.stderr_lines: list[str] = []
         self.permission_requests: list[dict[str, Any]] = []
+        self.last_cancel_reason: str | None = None
         self._closed = False
         self._transport_error: str | None = None
 
@@ -649,6 +651,7 @@ class ACPClient:
         timeout_s: float,
     ) -> tuple[dict[str, Any] | None, str, float | None]:
         """Send session/prompt; on timeout sends session/cancel and returns (resp, status, cancel_latency_s)."""
+        self.last_cancel_reason = None
         rid, q = self._start_request(
             "session/prompt",
             {
@@ -665,7 +668,10 @@ class ACPClient:
             return resp, status, 0.0 if status == "cancelled" else None
         except queue.Empty:
             resp, cancel_lat = self.cancel_and_await_prompt(session_id, q)
-            return resp, "error" if resp is not None and "error" in resp else "cancelled", cancel_lat
+            status = "error" if resp is not None and "error" in resp else "cancelled"
+            if status == "cancelled":
+                self.last_cancel_reason = "solver_timeout"
+            return resp, status, cancel_lat
         finally:
             with self._lock:
                 self._pending.pop(rid, None)
@@ -714,21 +720,21 @@ class ACPClient:
         return rc
 
 
-def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any]]:
+def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any] | None]:
     ev_path = Path(copilot_home) / "session-state" / session_id / "events.jsonl"
     if not ev_path.is_file():
         return []
-    events: list[dict[str, Any]] = []
-    for raw in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            events.append(obj)
+    events: list[dict[str, Any] | None] = []
+    with ev_path.open(encoding="utf-8", errors="replace", newline="\n") as event_file:
+        for raw in event_file:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                obj = None
+            events.append(obj if isinstance(obj, dict) else None)
     return events
 
 
@@ -738,11 +744,107 @@ def _stop_reason(resp: dict[str, Any] | None) -> str | None:
     return reason if reason in STOP_REASON_STATUS else None
 
 
-def _event_models(data: dict[str, Any]) -> set[str]:
-    return {
-        model for key in ("model", "modelId")
-        if isinstance(model := data.get(key), str) and model
-    }
+def _split_followup_events(
+    turn1_events: list[dict[str, Any] | None],
+    events: list[dict[str, Any] | None],
+) -> tuple[
+    list[dict[str, Any] | None],
+    list[dict[str, Any] | None] | None,
+]:
+    boundary = len(turn1_events)
+    if events[:boundary] == turn1_events:
+        turn2_events = events[boundary:]
+        return turn2_events, turn2_events
+    parsed_prefix = [ev for ev in turn1_events if ev is not None]
+    parsed_events = [ev for ev in events if ev is not None]
+    parsed_boundary = len(parsed_prefix)
+    if parsed_events[:parsed_boundary] != parsed_prefix:
+        return [], None
+    legacy_turn2_events = parsed_events[parsed_boundary:]
+    if (
+        len(events) >= boundary
+        and turn1_events[-1] is None
+        and events[:boundary - 1] == turn1_events[:-1]
+    ):
+        return events[boundary - 1:], legacy_turn2_events
+    return [], legacy_turn2_events
+
+
+def _is_late_turn1_usage(ev: dict[str, Any] | None, turn1_ids: list[Any]) -> bool:
+    if ev is None or ev.get("type") not in ("assistant.usage", "session.usage_record"):
+        return False
+    data = ev.get("data")
+    if not isinstance(data, dict):
+        return False
+    if ev["type"] == "assistant.usage":
+        model_data = data
+        ids = [data.get("turnId")]
+    else:
+        model_data = data.get("usage")
+        if not isinstance(model_data, dict):
+            return False
+        metrics = data.get("modelMetrics", {})
+        if not isinstance(metrics, dict) or any(not _is_valid_model_name(key) for key in metrics):
+            return False
+        ids = [data.get("turnId"), model_data.get("turnId")]
+    explicit_ids = [turn_id for turn_id in ids if turn_id is not None]
+    models, malformed = _inspect_event_models(model_data, strict=True)
+    return (
+        bool(explicit_ids)
+        and explicit_ids[0] in turn1_ids
+        and all(turn_id == explicit_ids[0] for turn_id in explicit_ids)
+        and bool(models)
+        and not malformed
+    )
+
+
+def _attribute_late_turn1_usage(
+    turn1_events: list[dict[str, Any] | None],
+    route_events: list[dict[str, Any] | None],
+) -> tuple[list[dict[str, Any] | None], list[dict[str, Any] | None]]:
+    def start_ids(events: list[dict[str, Any] | None]) -> list[Any]:
+        return [
+            ev["data"]["turnId"]
+            for ev in events
+            if ev is not None and ev.get("type") == "assistant.turn_start"
+            and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
+        ]
+
+    turn1_ids = start_ids(turn1_events)
+    followup_ids = start_ids(route_events)
+    distinct_turn1_ids = [turn_id for turn_id in turn1_ids if turn_id not in followup_ids]
+    reused_id = len(distinct_turn1_ids) != len(turn1_ids)
+    late_usage = []
+    followup_events = []
+    for ev in route_events:
+        if _is_late_turn1_usage(ev, distinct_turn1_ids):
+            late_usage.append(ev)
+        elif not reused_id:
+            followup_events.append(ev)
+    return late_usage, followup_events
+
+
+def _is_valid_model_name(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    )
+
+
+def _inspect_event_models(data: dict[str, Any], *, strict: bool) -> tuple[set[str], bool]:
+    models: set[str] = set()
+    malformed = False
+    for key in ("model", "modelId"):
+        if key not in data:
+            continue
+        value = data[key]
+        if strict and not _is_valid_model_name(value):
+            malformed = True
+        elif isinstance(value, str) and value:
+            models.add(value)
+    return models, malformed
 
 
 def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | None] | None:
@@ -786,9 +888,16 @@ def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | No
 
 
 def _summarize_events_slice(
-    events: list[dict[str, Any]], acp_resp: dict[str, Any] | None, *, followup: bool = False,
+    events: Sequence[dict[str, Any] | None],
+    acp_resp: dict[str, Any] | None,
+    *,
+    followup: bool = False,
+    turn_status: str | None = None,
+    requested_model: str | None = None,
+    shutdown_confirmed: bool = True,
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
+    is_cancelled = turn_status == "cancelled"
     models: set[str] = set()
     record_models: set[str] = set()
     unframed_models: set[str] = set()
@@ -797,6 +906,9 @@ def _summarize_events_slice(
     route_complete = True
     closed = False
     unattributed_frames = 0
+    last_frame_has_usage = False
+    unverified_usage_observed = False
+    malformed_evidence_observed = False
     turn_id = None
     frame_has_usage = False
     frame_has_model = False
@@ -805,37 +917,58 @@ def _summarize_events_slice(
     python_executed = False
 
     for ev in events:
+        if ev is None:
+            malformed_evidence_observed = True
+            continue
         etype = str(ev.get("type") or "")
-        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        raw_data = ev.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
 
+        if is_cancelled and etype in (
+            "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
+        ) and not isinstance(raw_data, dict):
+            malformed_evidence_observed = True
         if etype in ("assistant.turn_start", "assistant.usage", "assistant.turn_end"):
-            ev_models = _event_models(data)
+            ev_models, ev_malformed = _inspect_event_models(data, strict=is_cancelled)
             models |= ev_models
+            malformed_evidence_observed |= ev_malformed
         if etype == "assistant.turn_start":
             complete = complete and not active
             route_complete = route_complete and not active
             active = True
             turn_id = data.get("turnId")
             frame_has_usage = False
+            last_frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
             event_turn_id = data.get("turnId")
-            if (not active or (turn_id is not None and event_turn_id not in (None, turn_id))
-                    or (followup and event_turn_id != turn_id)):
+            conflicting_id = event_turn_id not in (None, turn_id)
+            if (
+                not active
+                or (conflicting_id and turn_id is not None)
+                or (followup and event_turn_id != turn_id)
+            ):
                 complete = False
                 if etype == "assistant.turn_end":
                     route_complete = False
+                else:
+                    unverified_usage_observed |= active or not closed or conflicting_id or not ev_models
                 continue
             if etype == "assistant.usage" and followup and turn_id is None:
                 complete = False
+                unverified_usage_observed = True
                 continue
+            route_conflict = is_cancelled and conflicting_id
             frame_has_model = frame_has_model or bool(ev_models)
             if etype == "assistant.turn_end":
+                route_complete = route_complete and not route_conflict
                 complete = complete and frame_has_usage
                 unattributed_frames += not frame_has_model
                 active = False
                 closed = True
                 continue
+            last_frame_has_usage |= not route_conflict
+            unverified_usage_observed |= route_conflict or not ev_models
             usage = telemetry.normalize_usage_payload(data)
             if usage is None or any(value is None for key, value in usage.items() if key != "total_tokens"):
                 complete = False
@@ -849,21 +982,28 @@ def _summarize_events_slice(
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
+                if is_cancelled and any(not _is_valid_model_name(key) for key in metrics):
+                    malformed_evidence_observed = True
+            elif is_cancelled and "modelMetrics" in data:
+                malformed_evidence_observed = True
             u_obj = data.get("usage")
             if isinstance(u_obj, dict):
-                u_models = _event_models(u_obj)
+                u_models, u_malformed = _inspect_event_models(u_obj, strict=is_cancelled)
                 models |= u_models
+                malformed_evidence_observed |= u_malformed
                 event_turn_ids = (data.get("turnId"), u_obj.get("turnId"))
-                if (
-                    not active
-                    or any(value is not None and value != turn_id for value in event_turn_ids)
-                    or (followup and turn_id is None)
-                ):
-                    if not active and not closed and all(value is None for value in event_turn_ids):
+                conflicting_id = any(value not in (None, turn_id) for value in event_turn_ids)
+                unverified_usage_observed |= not u_models
+                if not active or conflicting_id or (followup and turn_id is None):
+                    if not active and not closed and not conflicting_id:
                         unframed_models |= u_models
+                    unverified_usage_observed |= active or conflicting_id
                     complete = False
                     continue
                 frame_has_model = frame_has_model or bool(u_models)
+                last_frame_has_usage |= not (
+                    is_cancelled and followup and turn_id not in event_turn_ids
+                )
                 usage = _normalize_session_usage_record(u_obj)
                 if usage is None or any(
                     value is None for key, value in usage.items() if key != "total_tokens"
@@ -875,6 +1015,8 @@ def _summarize_events_slice(
                     "call_index": len(per_call_usage) + 1,
                     **usage,
                 })
+            elif is_cancelled and ("usage" in data or not isinstance(metrics, dict)):
+                malformed_evidence_observed = True
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -883,14 +1025,29 @@ def _summarize_events_slice(
                 python_executed = True
 
     models |= record_models
-    route_verified = route_complete and not active and (
-        (closed and unattributed_frames == 0)
-        or (not followup and (bool(record_models) or (not closed and bool(unframed_models))))
-    )
+    if is_cancelled:
+        route_attributed = (
+            shutdown_confirmed
+            and route_complete
+            and (active or (closed and _stop_reason(acp_resp) == "end_turn"))
+            and last_frame_has_usage
+            and not unverified_usage_observed
+            and unattributed_frames == 0
+            and not malformed_evidence_observed
+            and _is_valid_model_name(requested_model)
+            and models == {requested_model}
+        )
+    else:
+        route_attributed = route_complete and not active and (
+            (closed and unattributed_frames == 0)
+            or (not followup and (bool(record_models) or (not closed and bool(unframed_models))))
+        )
+    served_models = sorted(models) if route_attributed else []
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
     return {
-        "served_models": sorted(models) if route_verified else [],
+        "served_models": served_models,
+        "route_verified": served_models == [requested_model],
         "usage_event_count": len(per_call_usage),
         "per_call_usage": per_call_usage,
         "event_frames_complete": bool(complete and closed and not active and per_call_usage),
@@ -1029,6 +1186,40 @@ def run_acp_episode(
     out_receipt_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run one complete single-session ACP episode (default-OFF Turn-2 control baseline)."""
+    receipt, _ = _run_acp_episode(
+        task_container=task_container,
+        workdir=workdir,
+        turn1_prompt=turn1_prompt,
+        mode=mode,
+        model=model,
+        effort=effort,
+        toolbox=toolbox,
+        wall_clock_cap_s=wall_clock_cap_s,
+        sub_deadline_cap_s=sub_deadline_cap_s,
+        cancel_margin_s=cancel_margin_s,
+        usage_accounting_mode=usage_accounting_mode,
+        gh_config_dir=gh_config_dir,
+        out_receipt_path=out_receipt_path,
+    )
+    return receipt
+
+
+def _run_acp_episode(
+    *,
+    task_container: str,
+    workdir: str,
+    turn1_prompt: str,
+    mode: str,
+    model: str,
+    effort: str,
+    toolbox: str,
+    wall_clock_cap_s: float,
+    sub_deadline_cap_s: float,
+    cancel_margin_s: float,
+    usage_accounting_mode: str,
+    gh_config_dir: str | None,
+    out_receipt_path: Path | None,
+) -> tuple[dict[str, Any], bool]:
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {mode!r} (expected one of {VALID_MODES})")
     if usage_accounting_mode not in telemetry.VALID_ACCOUNTING_MODES:
@@ -1121,6 +1312,7 @@ def run_acp_episode(
         turn1_resp: dict[str, Any] | None = None
         turn1_status = "not_started"
         turn1_cancel_lat: float | None = None
+        turn1_cancel_reason: str | None = None
         turn1_elapsed_s = 0.0
         turn1_summary: dict[str, Any] = {}
 
@@ -1139,10 +1331,13 @@ def run_acp_episode(
         turn2_resp: dict[str, Any] | None = None
         turn2_status = "skipped"
         turn2_cancel_lat: float | None = None
+        turn2_cancel_reason: str | None = None
         turn2_elapsed_s = 0.0
         turn2_sub_deadline_s: int | None = None
         turn2_margin_at_cancel_s: float | None = None
         turn2_summary: dict[str, Any] = {}
+        followup_events: list[dict[str, Any] | None] | None = None
+        legacy_route_verified = False
 
         after_manifest: dict[str, Any] | None = None
         after_readiness: dict[str, Any] | None = None
@@ -1200,9 +1395,16 @@ def run_acp_episode(
                 timeout_s=t1_timeout,
             )
             turn1_elapsed_s = round(time.monotonic() - t1_start, 3)
+            if turn1_status == "cancelled":
+                turn1_cancel_reason = client.last_cancel_reason
 
-            events_after_t1 = _read_session_events(cop_home, session_id)
-            turn1_summary = _summarize_events_slice(events_after_t1, turn1_resp)
+            if turn1_status == "ok":
+                turn1_summary = _summarize_events_slice(
+                    _read_session_events(cop_home, session_id),
+                    turn1_resp,
+                    turn_status=turn1_status,
+                    requested_model=model,
+                )
 
             # Read-only host interlude (runs on both control and verify for matched telemetry)
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
@@ -1236,7 +1438,12 @@ def run_acp_episode(
                     }:
                         raise RuntimeError("Pre-verification snapshot does not cover the interlude deliverables")
                     turn1_events = _read_session_events(cop_home, session_id)
-                    turn1_summary = _summarize_events_slice(turn1_events, turn1_resp)
+                    turn1_summary = _summarize_events_slice(
+                        turn1_events,
+                        turn1_resp,
+                        turn_status=turn1_status,
+                        requested_model=model,
+                    )
                     time_left = t_end - time.monotonic()
                     trigger_bool, trigger_reason = wm.should_trigger_verification(
                         interlude_manifest, time_left, gate_turns_used
@@ -1267,35 +1474,45 @@ def run_acp_episode(
                         )
                         turn2_elapsed_s = round(time.monotonic() - t2_start, 3)
                         if turn2_status == "cancelled":
+                            turn2_cancel_reason = client.last_cancel_reason
                             turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
-                        if client.close() is None:
-                            post_valid_reason = "acp_shutdown_unconfirmed"
-                        else:
-                            events = _read_session_events(cop_home, session_id)
-                            boundary = len(turn1_events)
-                            if events[:boundary] != turn1_events:
-                                turn1_summary = _summarize_events_slice([], turn1_resp)
-                                events = []
-                            turn2_summary = _summarize_events_slice(
-                                events[boundary:], turn2_resp, followup=True
+                        shutdown_confirmed = client.close() is not None
+                        if shutdown_confirmed:
+                            followup_events = _read_session_events(cop_home, session_id)
+                            _, legacy_events = _split_followup_events(turn1_events, followup_events)
+                            legacy_summary = _summarize_events_slice(
+                                legacy_events or [], turn2_resp, followup=True, requested_model=model,
                             )
-                            if turn2_status != "ok":
-                                post_valid_reason = f"turn2_status_{turn2_status}"
-                            elif turn2_summary["served_models"] != [model]:
-                                post_valid_reason = "turn2_model_unverified"
-                            else:
-                                total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
-                                after_readiness = run_container_readiness(
-                                    toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
-                                )
-                                after_manifest = run_container_manifest(
-                                    toolbox, task_container, workdir, host_backup=host_backup,
-                                )
-                                post_valid, reason = wm.validate_post_turn2(
-                                    interlude_manifest, after_manifest, after_readiness,
-                                    turn2_status=turn2_status,
-                                )
-                                post_valid_reason = reason.partition(":")[0]
+                            legacy_route_verified = (
+                                legacy_events is not None
+                                and turn1_summary["route_verified"]
+                                and legacy_summary["route_verified"]
+                            )
+                            if turn2_status != "cancelled":
+                                turn2_summary = legacy_summary
+                                if legacy_events is None:
+                                    turn1_summary = _summarize_events_slice(
+                                        [], turn1_resp, requested_model=model,
+                                    )
+                        if not shutdown_confirmed:
+                            post_valid_reason = "acp_shutdown_unconfirmed"
+                        elif turn2_status != "ok":
+                            post_valid_reason = f"turn2_status_{turn2_status}"
+                        elif turn2_summary["served_models"] != [model]:
+                            post_valid_reason = "turn2_model_unverified"
+                        else:
+                            total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
+                            after_readiness = run_container_readiness(
+                                toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
+                            )
+                            after_manifest = run_container_manifest(
+                                toolbox, task_container, workdir, host_backup=host_backup,
+                            )
+                            post_valid, reason = wm.validate_post_turn2(
+                                interlude_manifest, after_manifest, after_readiness,
+                                turn2_status=turn2_status,
+                            )
+                            post_valid_reason = reason.partition(":")[0]
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                         post_valid_reason = "post_validation_error"
             elif verify_opt_in:
@@ -1336,7 +1553,47 @@ def run_acp_episode(
                             episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
-            turn1_summary = _summarize_events_slice(_read_session_events(cop_home, session_id), turn1_resp)
+            turn1_summary = _summarize_events_slice(
+                _read_session_events(cop_home, session_id),
+                turn1_resp,
+                turn_status=turn1_status,
+                requested_model=model,
+                shutdown_confirmed=acp_exit_code is not None,
+            )
+            legacy_route_verified = turn1_summary["route_verified"]
+        elif turn2_status == "cancelled":
+            if followup_events is None:
+                try:
+                    followup_events = _read_session_events(cop_home, session_id)
+                except OSError:
+                    print("Could not read final ACP follow-up events", file=sys.stderr)
+            route_events, legacy_events = (
+                _split_followup_events(turn1_events, followup_events)
+                if followup_events is not None else ([], [])
+            )
+            late_usage, route_events = _attribute_late_turn1_usage(turn1_events, route_events)
+            if acp_exit_code is not None:
+                if legacy_events is None:
+                    turn1_summary = _summarize_events_slice([], turn1_resp, requested_model=model)
+                elif late_usage:
+                    finalized_turn1 = _summarize_events_slice(
+                        turn1_events + late_usage, turn1_resp, requested_model=model,
+                    )
+                    turn1_summary["served_models"] = finalized_turn1["served_models"]
+                    turn1_summary["route_verified"] = finalized_turn1["route_verified"]
+            turn2_summary = _summarize_events_slice(
+                legacy_events or [], turn2_resp, followup=True, requested_model=model,
+            )
+            route_summary = _summarize_events_slice(
+                route_events,
+                turn2_resp,
+                followup=True,
+                turn_status=turn2_status,
+                requested_model=model,
+                shutdown_confirmed=acp_exit_code is not None,
+            )
+            turn2_summary["served_models"] = route_summary["served_models"]
+            turn2_summary["route_verified"] = route_summary["route_verified"]
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
@@ -1385,6 +1642,8 @@ def run_acp_episode(
             "telemetry": episode_telemetry,
             "turn1": {
                 "status": turn1_status,
+                "turn_incomplete": turn1_status == "cancelled",
+                "cancel_reason": turn1_cancel_reason,
                 "elapsed_s": turn1_elapsed_s,
                 "cancel_latency_s": turn1_cancel_lat,
                 "stop_reason": _stop_reason(turn1_resp),
@@ -1410,6 +1669,8 @@ def run_acp_episode(
             "turn2": {
                 "executed": turn2_executed,
                 "status": turn2_status,
+                "turn_incomplete": turn2_status == "cancelled",
+                "cancel_reason": turn2_cancel_reason,
                 "sub_deadline_s": turn2_sub_deadline_s,
                 "elapsed_s": turn2_elapsed_s,
                 "cancel_latency_s": turn2_cancel_lat,
@@ -1432,7 +1693,7 @@ def run_acp_episode(
             out_receipt_path.parent.mkdir(parents=True, exist_ok=True)
             out_receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
-        return receipt
+        return receipt, legacy_route_verified
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1462,7 +1723,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
-    receipt = run_acp_episode(
+    receipt, legacy_route_verified = _run_acp_episode(
         task_container=args.task_container,
         workdir=args.workdir,
         turn1_prompt=prompt_text,
@@ -1477,21 +1738,24 @@ def main(argv: list[str] | None = None) -> int:
         gh_config_dir=args.gh_config_dir,
         out_receipt_path=Path(args.out_receipt) if args.out_receipt else None,
     )
+    turn1, turn2 = receipt["turn1"], receipt["turn2"]
+    post = receipt["post_turn2"]
     print(json.dumps({
         "session_id": receipt["session_id"],
         "mode": receipt["mode"],
         "usage_accounting_mode": receipt["usage_accounting_mode"],
         "served_models": receipt["served_models"],
         "served_model_verified_chk2": receipt["served_model_verified_chk2"],
-        "turn1_status": receipt["turn1"]["status"],
-        "turn2_executed": receipt["turn2"]["executed"],
-        "turn2_status": receipt["turn2"]["status"],
+        "turn_incomplete": turn1["turn_incomplete"] or turn2["turn_incomplete"],
+        "cancel_reason": turn1["cancel_reason"] if turn1["turn_incomplete"] else turn2["cancel_reason"],
+        "turn1_status": turn1["status"],
+        "turn2_executed": turn2["executed"],
+        "turn2_status": turn2["status"],
         "added_token_cost_pct": receipt["telemetry"]["added_token_cost_pct"],
-        "rollback_attempted": receipt["post_turn2"]["rollback_attempted"],
-        "rollback_applied": receipt["post_turn2"]["rollback_applied"],
+        "rollback_attempted": post["rollback_attempted"],
+        "rollback_applied": post["rollback_applied"],
     }, indent=2))
-    post = receipt["post_turn2"]
-    ok = receipt["served_model_verified_chk2"] and receipt["turn1"]["status"] == "ok"
+    ok = legacy_route_verified and turn1["status"] == "ok"
     return 0 if ok and (post["validated"] or post["rollback_applied"]) else 1
 
 

@@ -2374,5 +2374,709 @@ class TestAcpReliabilityFixes(unittest.TestCase):
                     self.assertIn("--workspace", missing_workspace.stderr)
 
 
+class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
+    """Fail-closed CHK-2 route verification for cancelled mid-flight turns (Wave 18-C1)."""
+
+    def test_cancelled_turn_with_valid_usage_frames_verifies_route_and_marks_incomplete(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t0"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t0"}}
+        start_next = {"type": "assistant.turn_start", "data": {"turnId": "t1"}}
+        usage_event = {
+            "type": "assistant.usage",
+            "data": _usage(turnId="t0", model=model, inputTokens=1200, outputTokens=80),
+        }
+        usage_record = {
+            "type": "session.usage_record",
+            "data": {
+                "turnId": "t0",
+                "usage": {
+                    "model": model,
+                    "inputTokens": 1200,
+                    "outputTokens": 80,
+                    "cacheReadTokens": 900,
+                    "cacheWriteTokens": 0,
+                    "reasoningTokens": 10,
+                },
+            },
+        }
+        usage_next = {
+            "type": "assistant.usage",
+            "data": _usage(turnId="t1", model=model, inputTokens=1400, outputTokens=90),
+        }
+        record_next = {
+            "type": "session.usage_record",
+            "data": {**usage_record["data"], "turnId": "t1"},
+        }
+        unframed_record = {"type": "session.usage_record", "data": {"usage": usage_record["data"]["usage"]}}
+        cancel_resp = {"result": {"stopReason": "cancelled", "usage": _usage(inputTokens=1200, outputTokens=80)}}
+
+        for label, events, resp in (
+            ("assistant_usage_open_turn", [start, usage_event], cancel_resp),
+            ("session_usage_record_open_turn", [start, usage_record], cancel_resp),
+            ("valid_usage_with_legacy_metrics", [start, usage_event, {
+                "type": "session.usage_record", "data": {"modelMetrics": {model: {}}},
+            }], cancel_resp),
+            ("session_usage_model_comes_from_nested_usage", [start, {
+                "type": "session.usage_record",
+                "data": {**usage_record["data"], "model": "other-model", "modelId": ""},
+            }], cancel_resp),
+            ("cancelled_without_acp_resp", [start, usage_event], None),
+            ("closed_then_cancelled_open_turn", [start, usage_event, end, start_next, usage_next], cancel_resp),
+            ("closed_then_cancelled_with_record", [start, usage_event, end, start_next, record_next], cancel_resp),
+            ("unframed_before_open_turn", [unframed_record, start, usage_event], cancel_resp),
+            ("unframed_between_frames", [start, usage_event, end, unframed_record, start_next, record_next], cancel_resp),
+        ):
+            for followup in (False, True):
+                with self.subTest(label=label, followup=followup):
+                    summary = driver._summarize_events_slice(
+                        events,
+                        resp,
+                        followup=followup,
+                        turn_status="cancelled",
+                        requested_model=model,
+                    )
+                    self.assertTrue(summary["route_verified"])
+                    self.assertEqual(summary["served_models"], [model])
+                    self.assertFalse(summary["event_frames_complete"])
+
+    def test_cancelled_idless_frame_requires_idless_evidence(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {}}
+        usage = {"type": "assistant.usage", "data": _usage(model=model)}
+        tagged_usage = {"type": "assistant.usage", "data": _usage(model=model, turnId="other")}
+        tagged_end = {"type": "assistant.turn_end", "data": {"turnId": "other"}}
+        late_end_resp = {"result": {"stopReason": "end_turn"}}
+
+        for label, events, expected in (
+            ("idless_assistant", [start, usage], True),
+            ("idless_record", [start, {"type": "session.usage_record", "data": {"usage": usage["data"]}}], True),
+            ("idless_end", [start, usage, {"type": "assistant.turn_end", "data": {}}], True),
+            ("unbound_assistant", [start, tagged_usage], False),
+            ("unbound_end", [start, usage, tagged_end], False),
+            ("unbound_record_envelope", [start, usage, {
+                "type": "session.usage_record", "data": {"turnId": "other", "usage": usage["data"]},
+            }], False),
+            ("unbound_record_payload", [start, usage, {
+                "type": "session.usage_record", "data": {"usage": tagged_usage["data"]},
+            }], False),
+        ):
+            with self.subTest(label=label):
+                summary = driver._summarize_events_slice(
+                    events, late_end_resp, turn_status="cancelled", requested_model=model,
+                )
+                self.assertEqual(summary["route_verified"], expected)
+                self.assertEqual(summary["served_models"], [model] if expected else [])
+
+        completed = driver._summarize_events_slice(
+            [start, tagged_usage, tagged_end], late_end_resp, turn_status="ok", requested_model=model,
+        )
+        self.assertTrue(completed["route_verified"])
+
+    def test_cancelled_turn_completing_during_cancel_grace_uses_only_its_own_frame(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t0"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t0"}}
+        start_next = {"type": "assistant.turn_start", "data": {"turnId": "t1"}}
+        end_next = {"type": "assistant.turn_end", "data": {"turnId": "t1"}}
+        usage_event = {"type": "assistant.usage", "data": _usage(turnId="t0", model=model)}
+        unframed_record = {"type": "session.usage_record", "data": {"usage": _usage(model=model)}}
+        late_end_resp = {"result": {"stopReason": "end_turn"}}
+
+        cases = [
+            ("late_end_turn_with_usage", [start, usage_event, end], True),
+            ("unframed_after_closed_turn", [start, usage_event, end, unframed_record], True),
+            ("late_end_turn_without_usage", [start, end], False),
+            ("unframed_before_turn_with_no_usage", [unframed_record, start, end], False),
+            ("late_end_turn_borrowing_earlier_frame", [start, usage_event, end, start_next, end_next], False),
+            ("missing_start_envelope", [{"type": "assistant.turn_start"}, usage_event, end], False),
+            ("missing_usage_envelope", [start, usage_event, {"type": "assistant.usage"}, end], False),
+            ("missing_end_envelope", [start, usage_event, {"type": "assistant.turn_end"}], False),
+        ]
+        for label, data in (("empty", {}), ("id_only", {"turnId": "t0"})):
+            record = {"type": "session.usage_record", "data": data}
+            cases.append((f"{label}_record_after_closed_turn", [start, usage_event, end, record], False))
+        named_start = {"type": "assistant.turn_start", "data": {"turnId": "t0", "model": model}}
+        for label, event in (
+            ("assistant", usage_event),
+            ("record_envelope", {
+                "type": "session.usage_record", "data": {"turnId": "t0", "usage": _usage(model=model)},
+            }),
+            ("record_nested", {
+                "type": "session.usage_record", "data": {"usage": _usage(turnId="t0", model=model)},
+            }),
+        ):
+            cases.extend((
+                (f"{label}_after_closed_turn", [start, usage_event, end, event], True),
+                (f"{label}_is_not_in_frame_proof", [named_start, end, event], False),
+            ))
+        for label, event in (
+            ("assistant", {"type": "assistant.usage", "data": _usage(turnId="other", model=model)}),
+            ("record_envelope", {
+                "type": "session.usage_record", "data": {"turnId": "other", "usage": usage_event["data"]},
+            }),
+            ("record_nested", {
+                "type": "session.usage_record", "data": {"turnId": "t0", "usage": _usage(turnId="other", model=model)},
+            }),
+        ):
+            cases.append((f"{label}_conflicts_with_closed_turn", [start, usage_event, end, event], False))
+
+        for label, events, expected in cases:
+            for followup in (False, True):
+                with self.subTest(label=label, followup=followup):
+                    summary = driver._summarize_events_slice(
+                        events, late_end_resp, followup=followup, turn_status="cancelled", requested_model=model,
+                    )
+                    self.assertEqual(summary["route_verified"], expected)
+                    self.assertEqual(summary["served_models"], [model] if expected else [])
+
+    def test_untagged_record_counts_for_accounting_but_cannot_prove_cancelled_followup(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t2"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "t2"}}
+        record = {"type": "session.usage_record", "data": {"usage": _usage(model=model, inputTokens=500)}}
+        own_usage = {"type": "assistant.usage", "data": _usage(model=model, turnId="t2")}
+        end_resp = {"result": {"stopReason": "end_turn"}}
+
+        for label, events, response, followup, status, expected, usage_count in (
+            ("first_turn", [start, record], None, False, "cancelled", True, 1),
+            ("open_followup", [start, record], None, True, "cancelled", False, 1),
+            ("closed_in_grace", [start, record, end], end_resp, True, "cancelled", False, 1),
+            ("independent_proof", [start, own_usage, record], None, True, "cancelled", True, 2),
+            ("completed_followup", [start, record, end], end_resp, True, "ok", True, 1),
+        ):
+            with self.subTest(label=label):
+                summary = driver._summarize_events_slice(
+                    events, response, followup=followup, turn_status=status, requested_model=model,
+                )
+                self.assertEqual(summary["route_verified"], expected)
+                self.assertEqual(summary["served_models"], [model] if expected else [])
+                self.assertEqual(summary["usage_event_count"], usage_count)
+                self.assertEqual(summary["per_call_usage"][-1]["input_tokens"], 500)
+
+    def test_cancelled_turn_with_zero_usage_frames_fails_closed(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t0"}}
+        named_start = {"type": "assistant.turn_start", "data": {"turnId": "t0", "model": model}}
+        named_end = {"type": "assistant.turn_end", "data": {"turnId": "t0", "model": model}}
+        start_next = {"type": "assistant.turn_start", "data": {"turnId": "t1", "model": model}}
+        usage = _usage(turnId="t0", model=model, inputTokens=500, outputTokens=20)
+        event = {"type": "assistant.usage", "data": usage}
+        record = {"type": "session.usage_record", "data": {"usage": usage}}
+        metrics_only = {"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}
+        cancel_resp = {"result": {"stopReason": "cancelled"}}
+
+        for label, events in (
+            ("empty_events", []),
+            ("unframed_usage_only", [{"type": "session.usage_record", "data": {"usage": _usage(model=model)}}]),
+            ("open_turn_no_usage", [start]),
+            ("named_start_no_usage", [named_start]),
+            ("model_metrics_only_no_usage", [start, metrics_only]),
+            ("closed_frame_no_usage", [start, named_end]),
+            ("closed_usage_before_open_frame", [start, event, named_end, start_next]),
+            ("closed_record_before_open_frame", [start, record, named_end, start_next]),
+            ("closed_usage_without_open_frame", [start, event, named_end]),
+        ):
+            for followup in (False, True):
+                with self.subTest(label=label, followup=followup):
+                    summary = driver._summarize_events_slice(
+                        events,
+                        cancel_resp,
+                        followup=followup,
+                        turn_status="cancelled",
+                        requested_model=model,
+                    )
+                    self.assertFalse(summary["route_verified"])
+                    self.assertEqual(summary["served_models"], [])
+
+    def test_cancelled_turn_with_mixed_foreign_or_malformed_models_fails_closed(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "t0"}}
+        valid_usage = {
+            "type": "assistant.usage",
+            "data": _usage(turnId="t0", model=model, inputTokens=500, outputTokens=20),
+        }
+        foreign_usage = {
+            "type": "assistant.usage",
+            "data": _usage(turnId="t0", model="other-model", inputTokens=500, outputTokens=20),
+        }
+        unattributed_usage = {
+            "type": "assistant.usage",
+            "data": {"turnId": "t0", "inputTokens": 500, "outputTokens": 20},
+        }
+        stray_turn_usage = {
+            "type": "assistant.usage",
+            "data": _usage(turnId="other-turn", model=model, inputTokens=500, outputTokens=20),
+        }
+        foreign_record_usage = {
+            "type": "session.usage_record",
+            "data": {"turnId": "t0", "usage": _usage(model="other-model", inputTokens=500, outputTokens=20)},
+        }
+        foreign_metrics = {
+            "type": "session.usage_record",
+            "data": {"modelMetrics": {model: {}, "other-model": {}}},
+        }
+        cancel_resp = {"result": {"stopReason": "cancelled"}}
+
+        cases: list[tuple[str, list[dict], str | None]] = [
+            ("foreign_model", [start, foreign_usage], model),
+            ("mixed_models", [start, valid_usage, foreign_usage], model),
+            ("foreign_session_usage_record", [start, foreign_record_usage], model),
+            ("valid_usage_plus_foreign_metrics", [start, valid_usage, foreign_metrics], model),
+            ("missing_record_envelope", [start, valid_usage, {"type": "session.usage_record"}], model),
+            ("missing_model_on_second_usage", [start, valid_usage, unattributed_usage], model),
+            ("stray_turn_id_usage", [start, valid_usage, stray_turn_usage], model),
+            ("valid_model_with_blank_model_id", [start, {
+                "type": "assistant.usage",
+                "data": _usage(turnId="t0", model=model, modelId="", inputTokens=500, outputTokens=20),
+            }], model),
+            ("blank_requested_model", [start, valid_usage], ""),
+            ("whitespace_requested_model", [start, valid_usage], "   "),
+            ("none_requested_model", [start, valid_usage], None),
+        ]
+        for bad_label, bad_value in (("null", None), ("list", []), ("string", "usage")):
+            for field, data in (
+                ("data", bad_value),
+                ("usage", {"turnId": "t0", "usage": bad_value}),
+                ("modelMetrics", {"modelMetrics": bad_value}),
+            ):
+                bad_record = {"type": "session.usage_record", "data": data}
+                cases.append((
+                    f"valid_plus_malformed_record_{field}_{bad_label}", [start, valid_usage, bad_record], model,
+                ))
+        for label, data in (("empty", {}), ("id_only", {"turnId": "t0"})):
+            record = {"type": "session.usage_record", "data": data}
+            cases.extend((
+                (f"{label}_record_before_frame", [record, start, valid_usage], model),
+                (f"{label}_record_in_frame", [start, valid_usage, record], model),
+            ))
+        for label, data in (
+            ("foreign", {"usage": _usage(model="other-model")}),
+            ("missing_model", {"usage": _usage()}),
+            ("blank_model", {"usage": _usage(model="")}),
+            ("envelope_turn_id", {"turnId": "other-turn", "usage": _usage(model=model)}),
+            ("nested_turn_id", {"usage": _usage(turnId="other-turn", model=model)}),
+        ):
+            record = {"type": "session.usage_record", "data": data}
+            cases.append((f"unframed_{label}_before_valid_frame", [record, start, valid_usage], model))
+        for bad_label, bad_model in (
+            ("empty_string", ""),
+            ("whitespace_only", "   "),
+            ("padded_whitespace", f" {model} "),
+            ("none_value", None),
+            ("non_string_int", 123),
+        ):
+            bad_usage = {
+                "type": "assistant.usage",
+                "data": {
+                    "turnId": "t0",
+                    "model": bad_model,
+                    "inputTokens": 500,
+                    "outputTokens": 20,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "reasoningTokens": 0,
+                },
+            }
+            cases.append((f"malformed_only_{bad_label}", [start, bad_usage], model))
+            cases.append((f"valid_plus_malformed_{bad_label}", [start, valid_usage, bad_usage], model))
+
+        for label, events, req_model in cases:
+            for followup in (False, True):
+                with self.subTest(label=label, followup=followup):
+                    summary = driver._summarize_events_slice(
+                        events,
+                        cancel_resp,
+                        followup=followup,
+                        turn_status="cancelled",
+                        requested_model=req_model,
+                    )
+                    self.assertFalse(summary["route_verified"])
+                    self.assertEqual(summary["served_models"], [])
+
+    def test_normal_completed_turn_preserves_route_verification_and_marks_complete(self) -> None:
+        model = "gemini-4-neon"
+        events = [
+            {"type": "assistant.turn_start", "data": {"turnId": "t0", "modelId": ""}},
+            {"type": "assistant.usage", "data": _usage(
+                turnId="t0", model=model, modelId="", inputTokens=500, outputTokens=40,
+            )},
+            {"type": "session.usage_record", "data": {
+                "model": "ignored-envelope-model",
+                "modelMetrics": {"": {}, model: {}},
+                "usage": {
+                    "model": model, "modelId": None, "inputTokens": 1, "outputTokens": 1,
+                    "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0,
+                },
+            }},
+            {"type": "session.usage_record", "data": {"turnId": "t0"}},
+            {"type": "assistant.turn_end", "data": {"turnId": "t0", "modelId": None}},
+        ]
+        ok_resp = {"result": {"stopReason": "end_turn", "usage": _usage(inputTokens=500, outputTokens=40)}}
+        cancel_resp = {"result": {"stopReason": "cancelled"}}
+
+        for status, response in (("ok", ok_resp), (None, cancel_resp)):
+            with self.subTest(status=status):
+                summary = driver._summarize_events_slice(
+                    events,
+                    response,
+                    turn_status=status,
+                    requested_model=model,
+                )
+                self.assertTrue(summary["route_verified"])
+                self.assertEqual(summary["served_models"], [model])
+                self.assertTrue(summary["event_frames_complete"])
+
+        open_summary = driver._summarize_events_slice(
+            events[:-1],
+            ok_resp,
+            turn_status="ok",
+            requested_model=model,
+        )
+        self.assertFalse(open_summary["route_verified"])
+        self.assertEqual(open_summary["served_models"], [])
+        self.assertFalse(open_summary["event_frames_complete"])
+
+    def test_completed_route_preserves_foreign_models_without_verifying(self) -> None:
+        foreign = "other-model"
+        events = _framed_events({"type": "assistant.usage", "data": _usage(model=foreign)})
+        summary = driver._summarize_events_slice(
+            events, {"result": {"stopReason": "end_turn"}},
+            turn_status="ok", requested_model="gemini-4-neon",
+        )
+        self.assertEqual(summary["served_models"], [foreign])
+        self.assertFalse(summary["route_verified"])
+
+    def test_cli_cancelled_and_completed_turn_receipts_and_exit_codes(self) -> None:
+        model = "gemini-4-neon"
+        script = textwrap.dedent("""\
+            import json
+            import os
+            import pathlib
+            import sys
+
+            MODE = sys.argv[1]
+            MODEL = sys.argv[2]
+            SESSION_ID = "fake-cancel-session"
+            EVENTS = pathlib.Path(os.environ["COPILOT_HOME"]) / "session-state" / SESSION_ID / "events.jsonl"
+            USAGE = {
+                "inputTokens": 1000,
+                "outputTokens": 50,
+                "cacheReadTokens": 800,
+                "cacheWriteTokens": 0,
+                "reasoningTokens": 10,
+                "totalTokens": 1050,
+            }
+            pending_prompt_id = None
+            turn = 0
+
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                mid = msg.get("id")
+                method = msg.get("method")
+                if method == "initialize":
+                    print(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {"agentInfo": {"name": "FakeCopilot", "version": "1.0.128"}},
+                    }), flush=True)
+                elif method == "session/new":
+                    print(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {"sessionId": SESSION_ID},
+                    }), flush=True)
+                elif method == "session/prompt":
+                    turn += 1
+                    reused_id = MODE.startswith("followup_reused_")
+                    idless_start = MODE == "cancel_idless_tagged_closed"
+                    turn_id = "1" if reused_id else str(turn)
+                    completed = MODE in ("complete_ok", "followup_ok") or (MODE.startswith("followup_") and turn == 1)
+                    legacy_only = MODE == "followup_legacy_only" and turn == 2
+                    start_data = {} if idless_start else {"turnId": turn_id}
+                    if legacy_only:
+                        start_data["model"] = MODEL
+                    repaired_tail = MODE.startswith("followup_repaired_")
+                    EVENTS.parent.mkdir(parents=True, exist_ok=True)
+                    with EVENTS.open("a", encoding="utf-8") as fh:
+                        opening_rows = []
+                        if MODE == "followup_ok" and turn == 2:
+                            fh.write(',"data":{}}\\n')
+                        elif repaired_tail and turn == 2:
+                            tail_model = "other-model" if MODE.startswith("followup_repaired_foreign_") else MODEL
+                            tail_usage = {"model": tail_model, **USAGE}
+                            if MODE == "followup_repaired_conflicting_closed":
+                                tail_usage["turnId"] = "2"
+                            fh.write(',"data":' + json.dumps({
+                                "turnId": "1",
+                                "usage": tail_usage,
+                            }) + '}\\n')
+                        elif MODE.startswith(("followup_late_", "followup_reused_")) and turn == 2:
+                            late_model = "other-model" if MODE.endswith("_foreign_closed") else MODEL
+                            nested_id = "2" if MODE == "followup_late_conflicting_closed" else "1"
+                            opening_rows = [
+                                ("assistant.usage", {"turnId": "1", "model": MODEL, **USAGE}),
+                                ("session.usage_record", {"turnId": "1", "usage": {"model": MODEL, **USAGE}}),
+                                ("session.usage_record", {"usage": {"turnId": "1", "model": late_model, **USAGE}}),
+                                ("session.usage_record", {
+                                    "turnId": "1", "usage": {"turnId": nested_id, "model": MODEL, **USAGE},
+                                }),
+                            ]
+                            if MODE == "followup_late_null_usage_closed":
+                                opening_rows.append(("session.usage_record", {"turnId": "1", "usage": None}))
+                            if reused_id:
+                                variant = MODE.removeprefix("followup_reused_").removesuffix("_closed")
+                                index = ("assistant", "envelope", "nested", "both").index(variant)
+                                opening_rows = [opening_rows[index]]
+                        start_row = ("assistant.turn_start", start_data)
+                        if reused_id or MODE.startswith("followup_late_after_start_"):
+                            opening_rows.insert(0, start_row)
+                        else:
+                            opening_rows.append(start_row)
+                        for event_type, data in opening_rows:
+                            fh.write(json.dumps({"type": event_type, "data": data}) + "\\n")
+                        if MODE in ("cancel_unicode", "followup_unicode"):
+                            fh.write(json.dumps({
+                                "type": "assistant.message", "data": {"content": "first\\u2028second"},
+                            }, ensure_ascii=False) + "\\n")
+                        if MODE != "cancel_zero_usage" and not legacy_only and not (reused_id and turn == 2):
+                            fh.write(json.dumps({
+                                "type": "assistant.usage",
+                                "data": {"turnId": turn_id, "model": MODEL, **USAGE},
+                            }) + "\\n")
+                        if (MODE.endswith("_unconfirmed_shutdown") and not completed) or (
+                            MODE == "followup_final_read_error" and turn == 1
+                        ):
+                            fh.write(json.dumps({
+                                "type": "tool.execution_start",
+                                "data": {"arguments": {"command": "python example.py"}},
+                            }) + "\\n")
+                        if completed:
+                            fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
+                        if (MODE == "followup_ok" or repaired_tail) and turn == 1:
+                            fh.write('{"type":"session.usage_record"')
+                        elif MODE == "followup_repaired_malformed":
+                            fh.write("{\\n")
+                        elif MODE == "followup_open" and turn == 1:
+                            fh.write("null\\n")
+                        elif MODE in ("complete_ok", "cancel_malformed", "followup_malformed") and (
+                            MODE != "followup_malformed" or turn == 2
+                        ):
+                            fh.write('{"type":"session.usage_record","data":{"usage":{"model":"other-model"')
+                    if completed or MODE == "cancel_without_timeout":
+                        print(json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": mid,
+                            "result": {
+                                "stopReason": "end_turn" if completed else "cancelled",
+                                "usage": USAGE,
+                            },
+                        }), flush=True)
+                    else:
+                        pending_prompt_id = mid
+                elif method == "session/cancel" and pending_prompt_id is not None:
+                    if MODE.endswith(("_closed", "_delayed_close")) or MODE in (
+                        "followup_legacy_only", "followup_repaired_malformed",
+                    ):
+                        with EVENTS.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": turn_id}}) + "\\n")
+                    print(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": pending_prompt_id,
+                        "result": {
+                            "stopReason": "end_turn" if MODE.startswith("followup_") or idless_start else "cancelled",
+                            "usage": {"totalTokens": 1050} if idless_start else USAGE,
+                        },
+                    }), flush=True)
+                    pending_prompt_id = None
+        """)
+        orig_acp_client = driver.ACPClient
+        orig_send_prompt = orig_acp_client.send_prompt
+        orig_close = orig_acp_client.close
+        read_events = driver._read_session_events
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            server = root / "fake_cancel_acp.py"
+            server.write_text(script, encoding="utf-8")
+            ws = root / "ws"
+            ws.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("synthetic", encoding="utf-8")
+            receipt_path = root / "receipt.json"
+            outputs = [{"relpath": "output/test.csv", "size_bytes": 100}]
+            manifest = {
+                "elapsed_ms": 1.0, "budget_exceeded": False, "inventory_complete": True,
+                "counts": {"outputs": 1}, "outputs": outputs, "structured_inputs": ["inputs/test.csv"],
+            }
+
+            for scenario, turn1_status, turn2_status, expected_reason, expected_chk2, expected_exit in (
+                ("cancel_with_usage", "cancelled", "skipped", "solver_timeout", True, 1),
+                ("cancel_idless_tagged_closed", "cancelled", "skipped", "solver_timeout", False, 1),
+                ("cancel_unconfirmed_shutdown", "cancelled", "skipped", "solver_timeout", False, 1),
+                ("cancel_unicode", "cancelled", "skipped", "solver_timeout", True, 1),
+                ("cancel_malformed", "cancelled", "skipped", "solver_timeout", False, 1),
+                ("cancel_zero_usage", "cancelled", "skipped", "solver_timeout", False, 1),
+                ("cancel_without_timeout", "cancelled", "skipped", None, True, 1),
+                ("complete_ok", "ok", "skipped", None, True, 0),
+                ("followup_ok", "ok", "ok", None, True, 0),
+                ("followup_open", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_unconfirmed_shutdown", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_delayed_close", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_final_read_error", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_malformed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_legacy_only", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_unicode", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_repaired_open", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_repaired_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_repaired_malformed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_repaired_foreign_open", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_repaired_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_repaired_foreign_delayed_close", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_late_open", "ok", "cancelled", "solver_timeout", True, 1),
+                ("followup_late_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_late_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_late_after_start_closed", "ok", "cancelled", "solver_timeout", True, 0),
+                ("followup_late_after_start_foreign_closed", "ok", "cancelled", "solver_timeout", False, 1),
+                ("followup_reused_assistant_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_reused_envelope_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_reused_nested_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_reused_both_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_late_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_late_null_usage_closed", "ok", "cancelled", "solver_timeout", False, 0),
+                ("followup_repaired_conflicting_closed", "ok", "cancelled", "solver_timeout", False, 0),
+            ):
+                with self.subTest(scenario=scenario):
+                    def _fake_client_factory(_cmd, *, cwd, env, _scenario=scenario):
+                        return orig_acp_client(
+                            [sys.executable, str(server), _scenario, model],
+                            cwd=cwd,
+                            env=env,
+                        )
+
+                    def send_prompt(self_client, session_id, text, *, timeout_s):
+                        if turn1_status == "cancelled" and expected_reason == "solver_timeout":
+                            timeout_s = min(timeout_s, 0.25)
+                        return orig_send_prompt(self_client, session_id, text, timeout_s=timeout_s)
+
+                    shutdown_unconfirmed = scenario.endswith("_unconfirmed_shutdown")
+                    final_read_error = scenario == "followup_final_read_error"
+                    delayed_close = scenario.endswith("_delayed_close") or final_read_error
+                    close_calls = 0
+
+                    def close(self_client):
+                        nonlocal close_calls
+                        close_calls += 1
+                        rc = orig_close(self_client)
+                        return None if shutdown_unconfirmed or (delayed_close and close_calls == 1) else rc
+
+                    def read_session_events(copilot_home, session_id):
+                        if final_read_error and close_calls == 2:
+                            raise OSError("synthetic event log read failure after shutdown")
+                        return read_events(copilot_home, session_id)
+
+                    followup = turn2_status != "skipped"
+                    with (
+                        mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+                        mock.patch.object(driver, "get_personal_token", return_value="fake-token"),
+                        mock.patch.object(driver, "_resolve_helper_file", return_value=server),
+                        mock.patch.object(
+                            driver,
+                            "inject_container_helpers",
+                            return_value={"ok": True, "_host_backup": dict.fromkeys(driver._BACKUP_NAMES, "")},
+                        ),
+                        mock.patch.object(driver, "run_container_readiness", return_value={"passed": True, "telemetry": {"check_wall_ms": 1.0}}),
+                        mock.patch.object(driver, "run_container_manifest", return_value=manifest),
+                        mock.patch.object(driver, "run_container_snapshot", return_value={"snapshotted_outputs": outputs}),
+                        mock.patch.object(driver, "run_container_rollback", return_value={
+                            "rollback_complete": True, "restored_files": [], "deleted_new_files": [], "failures": [],
+                        }),
+                        mock.patch.object(driver, "cleanup_container_snapshot", return_value=True),
+                        mock.patch.object(driver, "ACPClient", side_effect=_fake_client_factory),
+                        mock.patch.object(orig_acp_client, "send_prompt", new=send_prompt),
+                        mock.patch.object(orig_acp_client, "close", new=close),
+                        mock.patch.object(driver, "_read_session_events", side_effect=read_session_events),
+                        redirect_stdout(io.StringIO()) as stdout,
+                    ):
+                        argv = [
+                            "--task-container", "offline", "--workdir", str(ws), "--prompt-file", str(prompt),
+                            "--out-receipt", str(receipt_path), "--model", model,
+                            "--mode", "verify" if followup else "control",
+                        ]
+                        if turn2_status == "cancelled":
+                            argv.extend(["--sub-deadline-cap-s", "1"])
+                        if scenario == "followup_repaired_conflicting_closed":
+                            argv.extend(["--usage-accounting-mode", "per_turn"])
+                        exit_code = driver.main(argv)
+
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    cli = json.loads(stdout.getvalue())
+                    self.assertEqual(exit_code, expected_exit)
+                    self.assertNotIn("turn_incomplete", receipt)
+                    self.assertNotIn("cancel_reason", receipt)
+                    for turn, status in (("turn1", turn1_status), ("turn2", turn2_status)):
+                        self.assertEqual(receipt[turn]["status"], status)
+                        self.assertEqual(receipt[turn]["turn_incomplete"], status == "cancelled")
+                        self.assertEqual(receipt[turn]["cancel_reason"], expected_reason if status == "cancelled" else None)
+                    self.assertEqual(cli["turn_incomplete"], "cancelled" in (turn1_status, turn2_status))
+                    self.assertEqual(cli["cancel_reason"], expected_reason)
+                    self.assertEqual(cli["served_model_verified_chk2"], expected_chk2)
+                    self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
+                    turn1_conflict = (
+                        scenario.startswith("followup_repaired_foreign_") or scenario.endswith("_foreign_closed")
+                    )
+                    expected_turn1_models = [model] if followup or expected_chk2 else []
+                    if turn1_conflict:
+                        expected_turn1_models.append("other-model")
+                    expected_turn2_models = [model] if followup and (expected_chk2 or turn1_conflict) else []
+                    self.assertEqual(receipt["turn1"]["summary"]["served_models"], expected_turn1_models)
+                    self.assertEqual(receipt["turn1"]["summary"]["route_verified"], expected_turn1_models == [model])
+                    self.assertEqual(receipt["served_models"], expected_turn1_models)
+                    self.assertEqual(cli["served_models"], expected_turn1_models)
+                    self.assertEqual(receipt["turn2"]["executed"], followup)
+                    if followup:
+                        self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_turn2_models)
+                        self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_turn2_models == [model])
+                    if scenario == "cancel_idless_tagged_closed" or scenario.startswith("followup_reused_"):
+                        summary = receipt["turn2" if followup else "turn1"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 1)
+                        self.assertTrue(summary["event_frames_complete"])
+                    if scenario == "cancel_idless_tagged_closed":
+                        telemetry = receipt["telemetry"]
+                        self.assertEqual(telemetry["usage_source"], "events_slice")
+                        self.assertTrue(telemetry["reconciliation_verified"])
+                        self.assertEqual(telemetry["turn_1_delta_total_tokens"], 1050)
+                    if scenario.startswith("followup_late_after_start_"):
+                        self.assertEqual(receipt["turn1"]["summary"]["usage_event_count"], 1)
+                        self.assertEqual(receipt["turn2"]["summary"]["usage_event_count"], 1)
+                        self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
+                    if scenario == "followup_repaired_conflicting_closed":
+                        self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
+                        self.assertEqual(receipt["telemetry"]["usage_source"], "acp_response_usage")
+                    if final_read_error:
+                        summary = receipt["turn1"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 1)
+                        self.assertEqual(summary["per_call_usage"][0]["total_tokens"], 1050)
+                        self.assertEqual(summary["tool_call_count"], 1)
+                        self.assertTrue(summary["python_executed"])
+                    if shutdown_unconfirmed:
+                        summary = receipt["turn2" if followup else "turn1"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 1)
+                        self.assertEqual(summary["tool_call_count"], 1)
+                        self.assertTrue(summary["python_executed"])
+                    if followup and (shutdown_unconfirmed or delayed_close):
+                        self.assertEqual(receipt["post_turn2"]["reason"], "acp_shutdown_unconfirmed")
+                    if delayed_close:
+                        self.assertEqual(receipt["acp_exit_code"], 0)
+                    self.assertEqual(
+                        receipt["post_turn2"]["rollback_applied"],
+                        turn2_status == "cancelled" and not shutdown_unconfirmed,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
