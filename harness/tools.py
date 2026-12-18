@@ -303,7 +303,6 @@ def _format_mcp_tool_page(
     offset: int,
     limit: int,
     query: str | None,
-    max_chars: int = MCP_CATALOG_CHARS,
 ) -> str:
     # Sort deterministically by tool name so multi-turn prompt prefixes stay
     # stable regardless of server enumeration order.
@@ -314,12 +313,12 @@ def _format_mcp_tool_page(
     total_tools = len(ordered)
 
     if query:
-        needle = query.lower()
+        needle = query.casefold()
         filtered = [
             t
             for t in ordered
-            if needle in str(t.get("name", "")).lower()
-            or needle in str(t.get("description", "")).lower()
+            if needle in str(t.get("name", "")).casefold()
+            or needle in str(t.get("description", "")).casefold()
         ]
     else:
         filtered = ordered
@@ -351,21 +350,25 @@ def _format_mcp_tool_page(
         return json.dumps(payload)
 
     serialized = _serialize(brief_page)
-    if len(serialized) <= max_chars or len(brief_page) <= 1:
-        return clip(serialized, max_chars)
+    if len(serialized) <= MCP_CATALOG_CHARS:
+        return serialized
 
-    # Fit as many complete tools as possible within `max_chars` (at least 1 so
-    # pagination always advances) to avoid middle-clipping JSON tool catalogs.
     lo, hi = 1, len(brief_page) - 1
-    best = 1
+    best = None
     while lo <= hi:
         mid = (lo + hi) // 2
-        if len(_serialize(brief_page[:mid])) <= max_chars:
-            best = mid
+        candidate = _serialize(brief_page[:mid])
+        if len(candidate) <= MCP_CATALOG_CHARS:
+            best = candidate
             lo = mid + 1
         else:
             hi = mid - 1
-    return clip(_serialize(brief_page[:best]), max_chars)
+    if best is None:
+        raise taskbridge.MCPError(
+            f"MCP catalog page cannot fit at offset {offset} within"
+            f" {MCP_CATALOG_CHARS} characters"
+        )
+    return best
 
 
 def _mcp_text(result: dict[str, Any]) -> str:

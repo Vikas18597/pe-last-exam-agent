@@ -101,6 +101,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 ## Deliberately not here yet
 
+- Individual MCP schemas as model-call tools: the model gets wrapper tools
+  and discovers schemas through paginated catalog results.
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.

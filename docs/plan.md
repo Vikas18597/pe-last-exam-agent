@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 Stage-2 Neon foundation).**
+**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 Neon foundation and MCP review fixes).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -18,7 +18,8 @@ Issues; each work item below becomes one Issue when it starts.
   (`REASONING_EFFORT=high`) baseline with the frozen `system_baseline.txt`
   prompt, frozen `pre_exit_gate.py`, Gemini-wide family detection in
   `harness/model_rules.py`, and paginated/filterable `mcp_list_tools` in
-  `harness/tools.py`. Offline unit tests and a local fake-model `kit check`
+  `harness/tools.py` (Unicode case folding and bounded pages that report
+  oversized entries). Offline unit tests and a local fake-model `kit check`
   have been run; these are not scored dev evidence. `artifacts/` still await
   the first scored dev runs. See the [run log](../runs.md) for local ACP
   practice/screen results (including `W18-C2`, `W19-A1`, `W19-B`, and `W19-C`).
@@ -424,3 +425,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   recorded the pre-Dec-22 4-PR build sequence. Frozen `system_baseline.txt`,
   `pre_exit_gate.py`, and vendored PLE files remain untouched. No readiness gate
   changed or scored dev run executed.
+- 2026-12-18: Wave 20 PR-1 review fixed oversized MCP catalog responses and
+  Unicode filtering, documented the Neon/high pin, and strengthened manifest
+  and 144/256-tool request coverage.

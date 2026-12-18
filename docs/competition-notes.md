@@ -248,8 +248,10 @@ From the [Guide][guide], the [Agents][agents] page and the
   reading graders or our own artifacts during a run, no bypassing the
   egress proxy, no provider-hosted tools (they return `400`). Never log or
   keep hidden-task content.
-- **Our packaged runtime** (15 Dec; [agent](../harness/agent.py),
+- **Our packaged runtime** (18 Dec; [agent](../harness/agent.py),
   [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
+  The Stage-2 [manifest](../submission.yaml) pins `google-cloud/gemini-4-neon`
+  with `REASONING_EFFORT="high"`.
   startup verifies the frozen prompt and gate hashes, without override hooks.
   History is append-only, schemas are sorted, and tools execute sequentially.
   Context overflow fails without rewriting history; terminal model errors,
@@ -281,8 +283,11 @@ From the [Guide][guide], the [Agents][agents] page and the
   thinking blocks, and cache telemetry is logged per turn and episode
   ([request rules](../harness/model_rules.py); [agent](../harness/agent.py)).
   `mcp_list_tools` sorts tools deterministically by name and supports
-  pagination (`offset`, `limit`) and case-insensitive substring filtering
-  (`query`) so large MCP catalogs never middle-clip ([tools](../harness/tools.py)).
+  pagination (`offset`, `limit`) and Unicode case-insensitive substring
+  filtering (`query`). Pages contain complete JSON within 30,000 characters;
+  if the first entry at the requested offset cannot fit, the tool reports
+  an error with that offset instead of clipping the JSON
+  ([tools](../harness/tools.py)).
   Only `MODEL_NAME` and `REASONING_EFFORT` configure
   [`Settings.from_env`](../harness/config.py); output-token, wrap-up and tool-timeout
   budgets use its fixed defaults. Legacy budget variables and

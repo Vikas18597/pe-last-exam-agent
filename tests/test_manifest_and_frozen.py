@@ -36,6 +36,7 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
 
         env = manifest["env"]
         self.assertIsInstance(env, dict)
+        self.assertEqual(env["REASONING_EFFORT"], "high")
         for key, value in env.items():
             self.assertIsInstance(value, str, f"env[{key}] must be a string")
             self.assertNotIn("\n", value)
