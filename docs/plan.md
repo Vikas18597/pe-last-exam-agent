@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 runtime docs).**
+**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 CI fix).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -423,3 +423,5 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-18: clarified the [packaged runtime contract](competition-notes.md#6-the-harness-interface)
   and replaced duplicate local results with a run-log pointer. No readiness
   gate changed or evaluation run executed.
+- 2026-12-18: fixed the [offline Neon/high wire test](../tests/test_manifest_and_frozen.py)
+  to use `httpx2`, the transport installed by the pinned OpenAI SDK.

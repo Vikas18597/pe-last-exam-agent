@@ -109,7 +109,7 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
 
 class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_manifest_settings_send_neon_high_as_json(self) -> None:
-        import httpx
+        import httpx2
         from openai import AsyncOpenAI
 
         manifest = yaml.safe_load((ROOT / "submission.yaml").read_text(encoding="utf-8"))
@@ -121,11 +121,11 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
             effort=settings.effort,
             max_output_tokens=settings.max_output_tokens,
         )
-        sent: list[httpx.Request] = []
+        sent: list[httpx2.Request] = []
 
-        def capture(outbound: httpx.Request) -> httpx.Response:
+        def capture(outbound: httpx2.Request) -> httpx2.Response:
             sent.append(outbound)
-            return httpx.Response(200, json={
+            return httpx2.Response(200, json={
                 "id": "offline-completion",
                 "object": "chat.completion",
                 "created": 0,
@@ -140,7 +140,7 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
         async with AsyncOpenAI(
             api_key="offline-test",
             base_url="https://model.invalid/v1",
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(capture)),
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(capture)),
             max_retries=0,
         ) as sdk:
             client = OpenAIModelClient()
