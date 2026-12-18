@@ -11,6 +11,7 @@ import yaml
 from harness.agent import Agent, SYSTEM_PROMPT_PATH, SYSTEM_PROMPT_SHA256, verify_frozen_artifacts
 from harness.config import Settings
 from harness.gate_bridge import PRE_EXIT_GATE_PATH, PRE_EXIT_GATE_SHA256, PreExitGateBridge
+from harness.model_rules import build_request
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,14 +23,14 @@ VENDORED_SHA256 = {
 
 
 class ManifestAndFrozenContractTests(unittest.TestCase):
-    def test_submission_yaml_pins_wave11_hydrogen_high_and_valid_schema(self) -> None:
+    def test_submission_yaml_pins_neon_high_and_valid_schema(self) -> None:
         raw = (ROOT / "submission.yaml").read_bytes()
         self.assertNotIn(b"\r\n", raw, "submission.yaml must use LF endings")
         manifest = yaml.safe_load(raw.decode("utf-8"))
         self.assertIsInstance(manifest, dict)
 
         self.assertEqual(manifest["name"], "pe-last-exam-agent")
-        self.assertEqual(manifest["model_api"], "google-cloud/gemini-4-hydrogen")
+        self.assertEqual(manifest["model_api"], "google-cloud/gemini-4-neon")
         self.assertTrue((ROOT / "serve.py").is_file())
         self.assertTrue((ROOT / "requirements.txt").is_file())
 
@@ -41,8 +42,17 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
             self.assertNotIn("${", value)
 
         settings = Settings.from_env(env)
-        self.assertEqual(settings.model, "gemini-4-hydrogen")
+        self.assertEqual(settings.model, "gemini-4-neon")
         self.assertEqual(settings.effort, "high")
+
+        req = build_request(
+            settings.model,
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}],
+            [],
+            effort=settings.effort,
+        )
+        self.assertEqual(req["model"], "gemini-4-neon")
+        self.assertEqual(req["reasoning_effort"], "high")
 
     def test_vendored_ple_files_match_upstream_sha256_and_lf(self) -> None:
         for rel, expected in VENDORED_SHA256.items():

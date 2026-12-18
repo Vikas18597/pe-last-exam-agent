@@ -30,6 +30,8 @@ import taskbridge
 MAX_BASH_CHARS = 30_000
 MAX_READ_CHARS = 60_000
 MCP_CATALOG_CHARS = 30_000
+MCP_LIST_DEFAULT_LIMIT = 50
+MCP_LIST_MAX_LIMIT = 100
 
 
 def clip(text: str, limit: int = MAX_BASH_CHARS) -> str:
@@ -88,8 +90,29 @@ BASE_TOOLS: tuple[dict[str, Any], ...] = (
 MCP_TOOLS: tuple[dict[str, Any], ...] = (
     _tool(
         "mcp_list_tools",
-        "List the tools of one of the task's MCP servers.",
-        {"server": {"type": "string"}},
+        "List the tools of one of the task's MCP servers, with optional"
+        " pagination (offset, limit) and case-insensitive substring filtering"
+        " (query).",
+        {
+            "server": {"type": "string"},
+            "offset": {
+                "type": "integer",
+                "description": "0-based start index (default 0).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": (
+                    "Maximum tools per page (default 50, clamped to 1..100)."
+                ),
+            },
+            "query": {
+                "type": "string",
+                "description": (
+                    "Optional case-insensitive substring filter on tool name"
+                    " and description."
+                ),
+            },
+        },
         ["server"],
     ),
     _tool(
@@ -208,17 +231,16 @@ class ToolRunner:
             size = await self.session.write_file(path, content)
             return f"wrote {size} bytes to {path}"
         if name == "mcp_list_tools":
-            client = await self._client(self._text(args, "server"))
+            server, offset, limit, query = _parse_mcp_list_args(args)
+            client = await self._client(server)
             tools = await client.list_tools()
-            brief = [
-                {
-                    "name": t["name"],
-                    "description": t["description"][:500],
-                    "inputSchema": t["inputSchema"],
-                }
-                for t in tools
-            ]
-            return clip(json.dumps(brief), MCP_CATALOG_CHARS)
+            return _format_mcp_tool_page(
+                server=server,
+                tools=tools,
+                offset=offset,
+                limit=limit,
+                query=query,
+            )
         if name == "mcp_call_tool":
             arguments = args.get("arguments", {})
             if not isinstance(arguments, dict):
@@ -240,6 +262,110 @@ class ToolRunner:
                 self._mcp[server] = client
                 return client
         raise ValueError(f"no MCP server named {server!r}")
+
+
+def _parse_mcp_list_args(
+    args: dict[str, Any],
+) -> tuple[str, int, int, str | None]:
+    server = ToolRunner._text(args, "server")
+
+    raw_offset = args.get("offset")
+    if raw_offset is None:
+        offset = 0
+    elif isinstance(raw_offset, bool) or not isinstance(raw_offset, int):
+        raise TypeError("offset must be an integer")
+    else:
+        offset = max(0, raw_offset)
+
+    raw_limit = args.get("limit")
+    if raw_limit is None:
+        limit = MCP_LIST_DEFAULT_LIMIT
+    elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+        raise TypeError("limit must be an integer")
+    else:
+        limit = max(1, min(raw_limit, MCP_LIST_MAX_LIMIT))
+
+    raw_query = args.get("query")
+    if raw_query is None:
+        query: str | None = None
+    elif not isinstance(raw_query, str):
+        raise TypeError("query must be a string")
+    else:
+        query = raw_query
+
+    return server, offset, limit, query
+
+
+def _format_mcp_tool_page(
+    *,
+    server: str,
+    tools: list[dict[str, Any]],
+    offset: int,
+    limit: int,
+    query: str | None,
+    max_chars: int = MCP_CATALOG_CHARS,
+) -> str:
+    # Sort deterministically by tool name so multi-turn prompt prefixes stay
+    # stable regardless of server enumeration order.
+    ordered = sorted(
+        tools,
+        key=lambda t: (str(t.get("name", "")), str(t.get("description", ""))),
+    )
+    total_tools = len(ordered)
+
+    if query:
+        needle = query.lower()
+        filtered = [
+            t
+            for t in ordered
+            if needle in str(t.get("name", "")).lower()
+            or needle in str(t.get("description", "")).lower()
+        ]
+    else:
+        filtered = ordered
+    filtered_tools = len(filtered)
+
+    brief_page = [
+        {
+            "name": str(t.get("name", "")),
+            "description": str(t.get("description", ""))[:500],
+            "inputSchema": t.get("inputSchema", {}),
+        }
+        for t in filtered[offset : offset + limit]
+    ]
+
+    def _serialize(items: list[dict[str, Any]]) -> str:
+        returned = len(items)
+        has_more = (offset + returned) < filtered_tools
+        payload = {
+            "server": server,
+            "total_tools": total_tools,
+            "filtered_tools": filtered_tools,
+            "offset": offset,
+            "limit": limit,
+            "returned": returned,
+            "has_more": has_more,
+            "next_offset": (offset + returned) if has_more else None,
+            "tools": items,
+        }
+        return json.dumps(payload)
+
+    serialized = _serialize(brief_page)
+    if len(serialized) <= max_chars or len(brief_page) <= 1:
+        return clip(serialized, max_chars)
+
+    # Fit as many complete tools as possible within `max_chars` (at least 1 so
+    # pagination always advances) to avoid middle-clipping JSON tool catalogs.
+    lo, hi = 1, len(brief_page) - 1
+    best = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if len(_serialize(brief_page[:mid])) <= max_chars:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return clip(_serialize(brief_page[:best]), max_chars)
 
 
 def _mcp_text(result: dict[str, Any]) -> str:

@@ -276,10 +276,13 @@ From the [Guide][guide], the [Agents][agents] page and the
   `RESOURCE_LIMIT`, rather than reporting format defects or retaining partial
   template baselines ([worker adapter](../harness/gate_bridge.py)).
   Prompt caching is selected automatically by model, without policy overrides:
-  Hydrogen uses implicit prefixes and Claude always receives explicit ephemeral
-  breakpoints. Assistant messages retain thought signatures and signed thinking
-  blocks, and cache telemetry is logged per turn and episode
+  Gemini models use implicit prefixes and Claude always receives explicit
+  ephemeral breakpoints. Assistant messages retain thought signatures and signed
+  thinking blocks, and cache telemetry is logged per turn and episode
   ([request rules](../harness/model_rules.py); [agent](../harness/agent.py)).
+  `mcp_list_tools` sorts tools deterministically by name and supports
+  pagination (`offset`, `limit`) and case-insensitive substring filtering
+  (`query`) so large MCP catalogs never middle-clip ([tools](../harness/tools.py)).
   Only `MODEL_NAME` and `REASONING_EFFORT` configure
   [`Settings.from_env`](../harness/config.py); output-token, wrap-up and tool-timeout
   budgets use its fixed defaults. Legacy budget variables and

@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-B outcomes and Wave 19-C tracks).**
+**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 Stage-2 Neon foundation).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -14,25 +14,34 @@ Issues; each work item below becomes one Issue when it starts.
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
-- **Entry:** the Week-1 Stage-2 server packages the frozen Wave 11
-  `RETAIN_HYDROGEN` baseline. Offline unit tests and a local fake-model
-  `kit check` have been run; these are not scored dev evidence.
-  `artifacts/` still await the first scored dev runs. See the [run log](../runs.md)
-  for local ACP practice/screen results (including `W18-C2`, `W19-A1`, and `W19-B`).
+- **Entry:** the Stage-2 server packages the verified `google-cloud/gemini-4-neon`
+  (`REASONING_EFFORT=high`) baseline with the frozen `system_baseline.txt`
+  prompt, frozen `pre_exit_gate.py`, Gemini-wide family detection in
+  `harness/model_rules.py`, and paginated/filterable `mcp_list_tools` in
+  `harness/tools.py`. Offline unit tests and a local fake-model `kit check`
+  have been run; these are not scored dev evidence. `artifacts/` still await
+  the first scored dev runs. See the [run log](../runs.md) for local ACP
+  practice/screen results (including `W18-C2`, `W19-A1`, `W19-B`, and `W19-C`).
   Licence approval is recorded in [readiness](readiness.md#submission-release).
-- **Local ACP champion & Wave 19-B/19-C status:** frozen `N0`
-  (`gemini-4-neon --effort high`, `main @ 48dedc7`, local practice/screen
-  `0.5392` on 10 tasks at `$5.91/task` and `0.5817` on 4 tasks at `$5.19/task`,
-  both at Stage-2 reference prices and neither an official dev nor leaderboard
-  score) remains the sole Pareto-dominant champion. Wave 19-B
-  eliminated both pure blind LLM Best-of-2 (`Option D-lite`, `FAIL`) and
-  unbudgeted Turn-1 self-verification prompting (`T1D`, `KILL`). Active Wave 19-C
-  tracks are offline failure forensics (`Option C`) and a
-  `gemini-4-neon --effort xhigh` screen (`Option B`); `gemini-4-carbon` is
-  deferred (`3-0` 3-Model Decision Council vote). The Dec 22 Azure sprint
-  prioritizes domain-independent architectural harness levers over prompt tweaks
-  or model shopping. See the [calendar](#4-calendar) for the separate code
-  and submission freezes.
+- **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0`
+  (`gemini-4-neon --effort high`, local practice/screen `0.5392` on 10 tasks at
+  `$5.91/task` and `0.5817` on 4 tasks at `$5.19/task`, both at Stage-2
+  reference prices and neither an official dev nor leaderboard score) remains
+  the sole Pareto-dominant champion and is now packaged in
+  [`submission.yaml`](../submission.yaml). Wave 19-C closed both tracks:
+  offline forensics across `21` historical runs isolated warm-cache self-check
+  echo, coupled tabular/rollup completeness drift, and harness context/tooling
+  gaps, while `gemini-4-neon --effort xhigh` tripped the Seed-1 circuit breaker
+  (`KILL`: `0.5847` vs `0.5817`, `$10.5009/task` `+102.2%`, `3,405.9 s`
+  `+81.2%`, `0/5` recurring cliff gates cleared, `1` 90-minute timeout on
+  `CWFP`). Pre-Dec-22 engineering follows a 4-PR architectural sequence leading
+  into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
+  `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
+  19-C logging), **PR-2** (`HP-CTX` context compaction, file-spill execution,
+  surgical editing, and non-aborting overflow recovery), **PR-3** (`D-EVG`
+  byte-exact workspace snapshot/rollback), and **PR-4** (`CC-EVG` cold-context
+  executable verifier behind flags). See the [calendar](#4-calendar) for the
+  separate code and submission freezes.
 - **Packaging review:** current runtime behavior and safety limits are owned by
   [notes §6](competition-notes.md#6-the-harness-interface), not the original
   pilot design below.
@@ -406,3 +415,12 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-18: logged Wave 19-B outcomes in the [run log](../runs.md), updated
   [Wave 19-C status](#status-18-dec-2026), and clarified the two freezes in the
   [calendar](#4-calendar). No readiness gate or submission behavior changed.
+- 2026-12-18: Wave 20 PR-1 (Stage-2 Neon foundation). Switched `submission.yaml`
+  and `harness/config.py` to `google-cloud/gemini-4-neon` (`high`), generalized
+  `harness/model_rules.py` `family()` to match all Gemini models, added
+  deterministic pagination/filtering to `mcp_list_tools` in `harness/tools.py`
+  with 144/256-tool regression coverage, logged Wave 19-C forensics and the
+  `W19-C-Xhigh` Seed-1 circuit-breaker `KILL` in [`runs.md`](../runs.md), and
+  recorded the pre-Dec-22 4-PR build sequence. Frozen `system_baseline.txt`,
+  `pre_exit_gate.py`, and vendored PLE files remain untouched. No readiness gate
+  changed or scored dev run executed.

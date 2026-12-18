@@ -18,6 +18,7 @@ from harness.model_rules import (
     cache_mode_for,
     cache_prefix_digest,
     effort_for,
+    family,
 )
 from harness.tools import ToolRunner
 from tests.fakes import ScriptedModelClient, make_text_reply, make_tool_reply
@@ -70,6 +71,47 @@ class _StubSession:
 
 
 class PromptCachingTests(unittest.TestCase):
+    def test_gemini_family_detection_effort_clamping_and_neon_request(self) -> None:
+        gemini_models = (
+            "google-cloud/gemini-4-neon",
+            "google-cloud/gemini-4-carbon",
+            "google-cloud/gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+        )
+        for model in gemini_models:
+            with self.subTest(model=model):
+                self.assertEqual(family(model), "gemini")
+                self.assertEqual(cache_mode_for(model), "implicit_prefix")
+                self.assertEqual(effort_for(model, None), "high")
+                self.assertEqual(effort_for(model, "low"), "low")
+                self.assertEqual(effort_for(model, "medium"), "medium")
+                self.assertEqual(effort_for(model, "high"), "high")
+                self.assertEqual(effort_for(model, "xhigh"), "high")
+                self.assertEqual(effort_for(model, "max"), "high")
+
+        for claude_model in ("claude-opus-5.5", "google-cloud/claude-opus-5-5"):
+            with self.subTest(model=claude_model):
+                self.assertEqual(family(claude_model), "claude")
+                self.assertEqual(cache_mode_for(claude_model), "breakpoints")
+                self.assertEqual(effort_for(claude_model, None), "max")
+                self.assertEqual(effort_for(claude_model, "max"), "max")
+                self.assertEqual(effort_for(claude_model, "xhigh"), "xhigh")
+
+        self.assertEqual(family("gpt-6"), "other")
+
+        for requested in (None, "high", "xhigh", "max"):
+            with self.subTest(requested=requested):
+                req = build_request(
+                    "gemini-4-neon",
+                    [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+                    [{"type": "function", "function": {"name": "bash", "parameters": {}}}],
+                    effort=requested,
+                )
+                self.assertEqual(req["model"], "gemini-4-neon")
+                self.assertEqual(req["reasoning_effort"], "high")
+
     def test_model_rules_effort_and_tool_filtering(self) -> None:
         self.assertEqual(effort_for("gemini-4-hydrogen", "high"), "high")
         self.assertEqual(effort_for("gemini-4-hydrogen", "max"), "high")
@@ -110,8 +152,8 @@ class PromptCachingTests(unittest.TestCase):
                 self.assertEqual(build_request(model, [], [])["reasoning_effort"], "high")
 
     def test_outbound_cache_breakpoints_follow_model_not_legacy_environment(self) -> None:
-        """Intent criterion 4: old overrides cannot disable Claude or mark Hydrogen."""
-        for model in ("gemini-4-hydrogen", "claude-opus-5.5"):
+        """Intent criterion 4: old overrides cannot disable Claude or mark Gemini."""
+        for model in ("gemini-4-neon", "gemini-4-hydrogen", "claude-opus-5.5"):
             for legacy_policy in ("auto", "always", "off"):
                 with self.subTest(model=model, legacy_policy=legacy_policy):
                     session = _StubSession()

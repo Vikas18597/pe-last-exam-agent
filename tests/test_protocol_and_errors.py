@@ -176,11 +176,23 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     json.loads(client.requests[1]["messages"][-1]["content"]),
-                    [{
-                        "name": "secret_word",
-                        "description": "Return secret word",
-                        "inputSchema": {"type": "object", "properties": {}},
-                    }],
+                    {
+                        "server": "apps",
+                        "total_tools": 1,
+                        "filtered_tools": 1,
+                        "offset": 0,
+                        "limit": 50,
+                        "returned": 1,
+                        "has_more": False,
+                        "next_offset": None,
+                        "tools": [
+                            {
+                                "name": "secret_word",
+                                "description": "Return secret word",
+                                "inputSchema": {"type": "object", "properties": {}},
+                            }
+                        ],
+                    },
                 )
                 self.assertEqual(
                     client.requests[2]["messages"][-2],
