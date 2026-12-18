@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified by the pe-last-exam-agent authors: Week-1 Stage-2 submission entry
-# packaging the Wave 11 baseline (RETAIN_HYDROGEN: google-cloud/gemini-4-hydrogen,
+# Modified by the pe-last-exam-agent authors: Stage-2 submission entry
+# packaging the Gemini 4 Neon baseline (google-cloud/gemini-4-neon,
 # reasoning_effort=high, frozen system_baseline.txt, frozen pre_exit_gate.py).
 
 name: pe-last-exam-agent
-model_api: google-cloud/gemini-4-hydrogen
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt

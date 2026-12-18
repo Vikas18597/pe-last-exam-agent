@@ -47,11 +47,11 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `README.md` | This file |
 | `LICENSE` | Apache License 2.0; approval evidence is in [readiness](docs/readiness.md#submission-release) |
 | `AGENTS.md` | Rules and memory for AI coding agents working here |
-| `submission.yaml` | Stage-2 submission manifest pinned to `google-cloud/gemini-4-hydrogen` (`REASONING_EFFORT=high`) |
+| `submission.yaml` | Stage-2 submission manifest pinned to `google-cloud/gemini-4-neon` (`REASONING_EFFORT=high`) |
 | `serve.py` | Stage-2 harness WebSocket server entry point |
 | `requirements.txt` | Pinned runtime dependencies (`openai`, `websockets`) |
 | `third_party/ple/` | Verbatim vendored PLE kit files (`protocol.py`, `taskbridge.py`, `LICENSE`) |
-| `harness/` | Minimal Wave 11 baseline harness (frozen `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving prompt caching) |
+| `harness/` | Minimal Stage-2 baseline harness (frozen `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving prompt caching) |
 | `tools/garage/` | Idea Intake & Decision Council tooling (v2.2.1) |
 | `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, and `tests/garage/` |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
@@ -101,12 +101,14 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 
 ## Deliberately not here yet
 
+- Individual MCP schemas as model-call tools: the model gets wrapper tools
+  and discovers schemas through the [MCP catalog](docs/competition-notes.md#6-the-harness-interface).
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.
 - Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
-  beyond Hydrogen/Claude: deliberately excluded from this package. See
+  beyond Gemini/Claude: deliberately excluded from this package. See
   [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.

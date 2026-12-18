@@ -1,9 +1,9 @@
 """Per-model request shaping and deterministic prompt-caching rules.
 
 Matches PLE `kit/model_proxy` and upstream `docs/models.md`:
-- Vertex AI Gemini (`gemini-4-hydrogen`) caches static prefixes
-  automatically whenever the prefix `(model, tools, messages[:k])` is 100%
-  byte-identical across turns (`implicit_prefix` mode).
+- Vertex AI Gemini 4 models (`gemini-4-neon`, `gemini-4-hydrogen`, etc.) cache
+  static prefixes automatically whenever the prefix `(model, tools, messages[:k])`
+  is 100% byte-identical across turns (`implicit_prefix` mode).
 - Claude requires explicit `cache_control: {"type": "ephemeral"}` breakpoints
   on the static system prompt and newest non-assistant message (`breakpoints`
   mode; assistant turns stay untouched so signed thinking blocks survive).
@@ -27,7 +27,7 @@ def family(model: str) -> str:
     low = model.lower()
     if "claude" in low:
         return "claude"
-    if "gemini-4-hydrogen" in low:
+    if "gemini" in low:
         return "gemini"
     return "other"
 

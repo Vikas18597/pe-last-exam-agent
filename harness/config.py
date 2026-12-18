@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from harness.model_rules import effort_for
 
-DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_EFFORT = "high"
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 DEFAULT_WRAP_UP_SEC = 240.0

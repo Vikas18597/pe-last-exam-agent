@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 from harness.agent import Agent, SYSTEM_PROMPT_PATH, SYSTEM_PROMPT_SHA256, verify_frozen_artifacts
 from harness.config import Settings
 from harness.gate_bridge import PRE_EXIT_GATE_PATH, PRE_EXIT_GATE_SHA256, PreExitGateBridge
+from harness.model_client import OpenAIModelClient
+from harness.model_rules import build_request
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,26 +26,27 @@ VENDORED_SHA256 = {
 
 
 class ManifestAndFrozenContractTests(unittest.TestCase):
-    def test_submission_yaml_pins_wave11_hydrogen_high_and_valid_schema(self) -> None:
+    def test_submission_yaml_pins_neon_high_and_valid_schema(self) -> None:
         raw = (ROOT / "submission.yaml").read_bytes()
         self.assertNotIn(b"\r\n", raw, "submission.yaml must use LF endings")
         manifest = yaml.safe_load(raw.decode("utf-8"))
         self.assertIsInstance(manifest, dict)
 
         self.assertEqual(manifest["name"], "pe-last-exam-agent")
-        self.assertEqual(manifest["model_api"], "google-cloud/gemini-4-hydrogen")
+        self.assertEqual(manifest["model_api"], "google-cloud/gemini-4-neon")
         self.assertTrue((ROOT / "serve.py").is_file())
         self.assertTrue((ROOT / "requirements.txt").is_file())
 
         env = manifest["env"]
         self.assertIsInstance(env, dict)
+        self.assertEqual(env["REASONING_EFFORT"], "high")
         for key, value in env.items():
             self.assertIsInstance(value, str, f"env[{key}] must be a string")
             self.assertNotIn("\n", value)
             self.assertNotIn("${", value)
 
         settings = Settings.from_env(env)
-        self.assertEqual(settings.model, "gemini-4-hydrogen")
+        self.assertEqual(settings.model, "gemini-4-neon")
         self.assertEqual(settings.effort, "high")
 
     def test_vendored_ple_files_match_upstream_sha256_and_lf(self) -> None:
@@ -100,6 +105,52 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
             Agent(None, None, Settings(), system_prompt="override")
         with self.assertRaises(TypeError):
             PreExitGateBridge(script_bytes=b"override")
+
+
+class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manifest_settings_send_neon_high_as_json(self) -> None:
+        import httpx2
+        from openai import AsyncOpenAI
+
+        manifest = yaml.safe_load((ROOT / "submission.yaml").read_text(encoding="utf-8"))
+        settings = Settings.from_env(manifest["env"])
+        request = build_request(
+            settings.model,
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}],
+            [],
+            effort=settings.effort,
+            max_output_tokens=settings.max_output_tokens,
+        )
+        sent: list[httpx2.Request] = []
+
+        def capture(outbound: httpx2.Request) -> httpx2.Response:
+            sent.append(outbound)
+            return httpx2.Response(200, json={
+                "id": "offline-completion",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gemini-4-neon",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }],
+            })
+
+        async with AsyncOpenAI(
+            api_key="offline-test",
+            base_url="https://model.invalid/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(capture)),
+            max_retries=0,
+        ) as sdk:
+            client = OpenAIModelClient()
+            with patch.object(client, "_get_client", return_value=sdk):
+                await client.complete(request)
+
+        self.assertEqual(len(sent), 1)
+        body = json.loads(sent[0].content)
+        self.assertEqual(body["model"], "gemini-4-neon")
+        self.assertEqual(body["reasoning_effort"], "high")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""PLE Stage-2 submission server entry point (Wave 11 RETAIN_HYDROGEN baseline)."""
+"""PLE Stage-2 submission server entry point (Gemini 4 Neon high baseline)."""
 
 from __future__ import annotations
 
