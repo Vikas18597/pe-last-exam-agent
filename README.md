@@ -51,7 +51,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `serve.py` | Stage-2 harness WebSocket server entry point |
 | `requirements.txt` | Pinned runtime dependencies (`openai`, `websockets`) |
 | `third_party/ple/` | Verbatim vendored PLE kit files (`protocol.py`, `taskbridge.py`, `LICENSE`) |
-| `harness/` | Minimal Stage-2 baseline harness (frozen `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving prompt caching, paginated MCP catalog) |
+| `harness/` | Minimal Stage-2 baseline harness (frozen `system_baseline.txt`, frozen `pre_exit_gate.py`, prefix-preserving prompt caching) |
 | `tools/garage/` | Idea Intake & Decision Council tooling (v2.2.1) |
 | `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, and `tests/garage/` |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
@@ -102,7 +102,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 ## Deliberately not here yet
 
 - Individual MCP schemas as model-call tools: the model gets wrapper tools
-  and discovers schemas through paginated catalog results.
+  and discovers schemas through the [MCP catalog](docs/competition-notes.md#6-the-harness-interface).
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.

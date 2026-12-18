@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 packaging review).**
+**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 runtime docs).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -14,29 +14,19 @@ Issues; each work item below becomes one Issue when it starts.
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
-- **Entry:** the Stage-2 server uses `google-cloud/gemini-4-neon`
-  (`REASONING_EFFORT=high`) with the frozen `system_baseline.txt`
-  prompt, frozen `pre_exit_gate.py`, Gemini-wide family detection in
-  `harness/model_rules.py`, and paginated/filterable `mcp_list_tools` in
-  `harness/tools.py` (Unicode case folding and bounded pages that report
-  oversized entries). The 14 Dec fake-model `kit check` covered the earlier
-  Hydrogen package, not this Neon revision. `artifacts/` still await the
-  first scored dev runs. See the [run log](../runs.md) for local ACP
-  practice/screen results (including `W18-C2`, `W19-A1`, `W19-B`, and `W19-C`).
+- **Entry:** Wave 20 PR-1 packages the Neon foundation; see
+  [notes §6](competition-notes.md#6-the-harness-interface) for the runtime
+  contract and safety limits. The 14 Dec fake-model `kit check` covered
+  the earlier Hydrogen package, not this Neon revision. `artifacts/`
+  still await the first scored dev runs.
   Licence approval is recorded in [readiness](readiness.md#submission-release).
-- **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0`
-  (`gemini-4-neon --effort high`, local practice/screen `0.5392` on 10 tasks at
-  `$5.91/task` and `0.5817` on 4 tasks at `$5.19/task`, both at Stage-2
-  reference prices and neither an official dev nor leaderboard score) remains
+- **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0` remains
   the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
   reuses its model and effort, not its [ACP harness](../tools/acp/README.md)
-  or scores. Wave 19-C closed both tracks:
-  offline forensics across `21` historical runs isolated warm-cache self-check
-  echo, coupled tabular/rollup completeness drift, and harness context/tooling
-  gaps, while `gemini-4-neon --effort xhigh` tripped the Seed-1 circuit breaker
-  (`KILL`: `0.5847` vs `0.5817`, `$10.5009/task` `+102.2%`, `3,405.9 s`
-  `+81.2%`, `0/5` recurring cliff gates cleared, `1` 90-minute timeout on
-  `CWFP`). Pre-Dec-22 engineering follows a 4-PR architectural sequence leading
+  or scores. Wave 19-C closed both tracks: the offline forensics are complete
+  and the `xhigh` screen stopped after the Seed-1 circuit breaker (`KILL`).
+  The [run log](../runs.md) owns the local results and forensics.
+  Pre-Dec-22 engineering follows a 4-PR architectural sequence leading
   into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
   `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
   19-C logging), **PR-2** (`HP-CTX` context compaction, file-spill execution,
@@ -44,9 +34,6 @@ Issues; each work item below becomes one Issue when it starts.
   byte-exact workspace snapshot/rollback), and **PR-4** (`CC-EVG` cold-context
   executable verifier behind flags). See the [calendar](#4-calendar) for the
   separate code and submission freezes.
-- **Packaging review:** current runtime behavior and safety limits are owned by
-  [notes §6](competition-notes.md#6-the-harness-interface), not the original
-  pilot design below.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
 - **ACP practice tooling:** see the [local driver guide](../tools/acp/README.md)
@@ -433,3 +420,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-18: Wave 20 PR-1 follow-up review added offline Neon/high wire-request
   coverage, separated Hydrogen packaging checks and ACP results from the Neon
   submission, and pinned LF checkout for touched Markdown files.
+- 2026-12-18: clarified the [packaged runtime contract](competition-notes.md#6-the-harness-interface)
+  and replaced duplicate local results with a run-log pointer. No readiness
+  gate changed or evaluation run executed.

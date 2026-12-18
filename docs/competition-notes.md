@@ -252,7 +252,7 @@ From the [Guide][guide], the [Agents][agents] page and the
   [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
   The Stage-2 [manifest](../submission.yaml) pins `google-cloud/gemini-4-neon`
   with `REASONING_EFFORT="high"`.
-  startup verifies the frozen prompt and gate hashes, without override hooks.
+  Startup verifies the frozen prompt and gate hashes, without override hooks.
   History is append-only, schemas are sorted, and tools execute sequentially.
   Context overflow fails without rewriting history; terminal model errors,
   incomplete output and blank final replies end with an explicit error.
@@ -279,15 +279,25 @@ From the [Guide][guide], the [Agents][agents] page and the
   template baselines ([worker adapter](../harness/gate_bridge.py)).
   Prompt caching is selected automatically by model, without policy overrides:
   Gemini models use implicit prefixes and Claude always receives explicit
-  ephemeral breakpoints. Assistant messages retain thought signatures and signed
-  thinking blocks, and cache telemetry is logged per turn and episode
+  ephemeral breakpoints. The request rules clamp `xhigh` and `max` to `high`
+  for Gemini model IDs, with or without a provider prefix; Claude is not
+  clamped. Assistant messages retain thought signatures and signed thinking
+  blocks, and cache telemetry is logged per turn and episode
   ([request rules](../harness/model_rules.py); [agent](../harness/agent.py)).
-  `mcp_list_tools` sorts tools deterministically by name and supports
-  pagination (`offset`, `limit`) and Unicode case-insensitive substring
-  filtering (`query`). Pages contain complete JSON within 30,000 characters;
-  if the first entry at the requested offset cannot fit, the tool reports
-  an error with that offset instead of clipping the JSON
-  ([tools](../harness/tools.py)).
+  On tasks with MCP servers, model requests include five function tools:
+  three workspace tools and two MCP wrappers, not the server's individual
+  tool schemas. `mcp_list_tools` takes `server` and defaults to `offset=0`
+  and `limit=50` (offset is clamped to at least zero, limit to 1 through 100).
+  Optional `query` matches a Unicode case-insensitive substring in the
+  tool name or description. The page is sorted by name and returned as a
+  JSON object with `server`, `total_tools`, `filtered_tools`, `offset`,
+  `limit`, `returned`, `has_more`, `next_offset`, and `tools`. Each tool
+  includes `name`, `description` (up to 500 characters), and `inputSchema`.
+  To continue, pass `next_offset` with the same server and query; a null
+  `next_offset` marks the end. A page may contain fewer than `limit` tools
+  to stay within 30,000 characters; if its first entry cannot fit, the tool
+  reports an error with the blocked offset instead of clipping JSON. Use
+  `mcp_call_tool` to invoke a discovered tool ([tools](../harness/tools.py)).
   Only `MODEL_NAME` and `REASONING_EFFORT` configure
   [`Settings.from_env`](../harness/config.py); output-token, wrap-up and tool-timeout
   budgets use its fixed defaults. Legacy budget variables and
