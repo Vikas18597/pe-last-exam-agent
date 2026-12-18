@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-B ledger and pricing).**
+**Last updated: 2026-12-18 (Wave 19-B outcomes and Wave 19-C tracks).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -18,8 +18,20 @@ Issues; each work item below becomes one Issue when it starts.
   `RETAIN_HYDROGEN` baseline. Offline unit tests and a local fake-model
   `kit check` have been run; these are not scored dev evidence.
   `artifacts/` still await the first scored dev runs. See the [run log](../runs.md)
-  for local ACP practice/screen results, including W18-C2 and W19-A1.
+  for local ACP practice/screen results (including `W18-C2`, `W19-A1`, and `W19-B`).
   Licence approval is recorded in [readiness](readiness.md#submission-release).
+- **Local ACP champion & Wave 19-B/19-C status:** frozen `N0`
+  (`gemini-4-neon --effort high`, `main @ 48dedc7`, local practice/screen
+  `0.5392` 10-task / `0.5817` 4-task @ `$5.19` Stage-2 ref, not an official dev
+  or leaderboard score) remains the sole Pareto-dominant champion. Wave 19-B
+  eliminated both pure blind LLM Best-of-2 (`Option D-lite`, `FAIL`) and
+  unbudgeted Turn-1 self-verification prompting (`T1D`, `KILL`). Active Wave 19-C
+  tracks are offline failure forensics (`Option C`) and a
+  `gemini-4-neon --effort xhigh` screen (`Option B`); `gemini-4-carbon` is
+  deferred (`3-0` 3-Model Decision Council vote). The Dec 22 Azure sprint
+  prioritizes domain-independent architectural harness levers over prompt tweaks
+  or model shopping, targeting internal freeze `2027-01-03` before the
+  `2027-01-05` deadline.
 - **Packaging review:** current runtime behavior and safety limits are owned by
   [notes §6](competition-notes.md#6-the-harness-interface), not the original
   pilot design below.
@@ -390,3 +402,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-18: logged the W18-C2 and W19-A1 screens in the [run log](../runs.md)
   and added Opus [Stage-2 reference pricing](competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices)
   to local telemetry. No readiness gate or submission behavior changed.
+- 2026-12-18: logged Wave 19-B (`W19-B-Dlite` `FAIL` and `W19-B-T1D` `KILL`) in
+  the [run log](../runs.md) and synced status for Wave 19-C (`Option C` offline
+  forensics, `Option B` `gemini-4-neon --effort xhigh` screen, `gemini-4-carbon`
+  deferred `3-0`, Dec 22 Azure sprint focused on domain-independent
+  architectural harness levers; internal freeze `2027-01-03`, deadline
+  `2027-01-05`). Frozen `N0` (`main @ 48dedc7`) and all code/prompts remain
+  untouched; no readiness gate or submission behavior changed.
