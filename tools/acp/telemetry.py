@@ -26,17 +26,32 @@ STAGE2_PRICING_BY_MODEL: dict[str, dict[str, float]] = {
         "cached_read_per_m": 0.15,
         "output_per_m": 15.00,
     },
+    "claude-opus-5.5": {
+        "uncached_input_per_m": 4.00,
+        "cached_read_per_m": 0.20,
+        "output_per_m": 20.00,
+    },
+}
+
+STAGE2_PRICING_ALIASES: dict[str, str] = {
+    "claude-opus-5-5": "claude-opus-5.5",
 }
 
 
 def resolve_stage2_pricing(model: str | None = None) -> tuple[str, dict[str, float]]:
     """Return the canonical model ID and a copy of its Stage-2 reference rates.
 
-    Accepts the exact IDs ``gemini-4-hydrogen`` and ``gemini-4-neon``, with or
-    without one literal ``google-cloud/`` prefix. Omitting ``model`` or passing
-    ``None`` selects Hydrogen; unsupported strings raise ``ValueError``.
+    Accepts the exact IDs ``gemini-4-hydrogen``, ``gemini-4-neon``,
+    ``claude-opus-5.5``, and alias ``claude-opus-5-5`` (canonicalized to
+    ``claude-opus-5.5``), with or without one literal ``google-cloud/``
+    prefix. Omitting ``model`` or passing ``None`` selects Hydrogen;
+    unsupported strings raise ``ValueError``.
     """
-    model_id = "gemini-4-hydrogen" if model is None else model.removeprefix("google-cloud/")
+    if model is None:
+        model_id = "gemini-4-hydrogen"
+    else:
+        stripped = model.removeprefix("google-cloud/")
+        model_id = STAGE2_PRICING_ALIASES.get(stripped, stripped)
     pricing = STAGE2_PRICING_BY_MODEL.get(model_id)
     if pricing is None:
         raise ValueError(

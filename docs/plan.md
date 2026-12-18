@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-17 (local ACP run ledger).**
+**Last updated: 2026-12-18 (Wave 19-B ledger and pricing).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
 is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
 from problems. Facts and sources live in
@@ -10,16 +10,15 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (17 Dec 2026)
+## Status (18 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
 - **Entry:** the Week-1 Stage-2 server packages the frozen Wave 11
   `RETAIN_HYDROGEN` baseline. Offline unit tests and a local fake-model
   `kit check` have been run; these are not scored dev evidence.
-  `artifacts/` still await the first scored dev runs. The [run log](../runs.md)
-  records local ACP practice/screen results, not official dev or leaderboard
-  scores.
+  `artifacts/` still await the first scored dev runs. See the [run log](../runs.md)
+  for local ACP practice/screen results, including W18-C2 and W19-A1.
   Licence approval is recorded in [readiness](readiness.md#submission-release).
 - **Packaging review:** current runtime behavior and safety limits are owned by
   [notes §6](competition-notes.md#6-the-harness-interface), not the original
@@ -388,3 +387,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-17: added two local ACP practice/screen records to the
   [run log](../runs.md), labeled separately from official dev and leaderboard
   scores. No readiness gate changed or scored dev run executed.
+- 2026-12-18: logged the W18-C2 and W19-A1 screens in the [run log](../runs.md)
+  and added Opus [Stage-2 reference pricing](competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices)
+  to local telemetry. No readiness gate or submission behavior changed.

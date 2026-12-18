@@ -103,10 +103,15 @@ Missing raw counters are `null`, never zero. Only reported values can trigger
 non-monotonic fallback. Each source uses one cache convention for the whole
 episode, inferred from distinguishing token totals or when cached reads exceed
 reported input. Ambiguous or conflicting evidence leaves cache-dependent
-counts and costs unknown. Reference costs use the fixed Hydrogen rates in
+counts and costs unknown. The driver prices its receipts at the fixed Hydrogen
+rates in
 [competition notes §5](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
 Usage reconciliation is verified only when every reconciled counter is known.
 Unconfirmed counts and costs are `null`, not zero.
+
+For model-specific reference costs, pass `model=` to
+`telemetry.reconcile_session_usage(...)`. See
+[`resolve_stage2_pricing`](telemetry.py#L41) for accepted IDs and aliases.
 
 ## Served-model verification (`CHK-2`)
 
