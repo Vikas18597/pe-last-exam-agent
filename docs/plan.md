@@ -1,9 +1,9 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-B ledger and pricing).**
-Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). Our own target
-is **3 Jan, 12:00 UTC (17:30 IST)**, which leaves about 60 hours to recover
-from problems. Facts and sources live in
+**Last updated: 2026-12-18 (Wave 19-B outcomes and Wave 19-C tracks).**
+Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
+[internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
+Facts and sources live in
 [`competition-notes.md`](competition-notes.md). Gates and owner decisions
 live in [`readiness.md`](readiness.md). The Writeup plan lives in
 [`writeup-outline.md`](writeup-outline.md). This file says what we will
@@ -18,8 +18,21 @@ Issues; each work item below becomes one Issue when it starts.
   `RETAIN_HYDROGEN` baseline. Offline unit tests and a local fake-model
   `kit check` have been run; these are not scored dev evidence.
   `artifacts/` still await the first scored dev runs. See the [run log](../runs.md)
-  for local ACP practice/screen results, including W18-C2 and W19-A1.
+  for local ACP practice/screen results (including `W18-C2`, `W19-A1`, and `W19-B`).
   Licence approval is recorded in [readiness](readiness.md#submission-release).
+- **Local ACP champion & Wave 19-B/19-C status:** frozen `N0`
+  (`gemini-4-neon --effort high`, `main @ 48dedc7`, local practice/screen
+  `0.5392` on 10 tasks at `$5.91/task` and `0.5817` on 4 tasks at `$5.19/task`,
+  both at Stage-2 reference prices and neither an official dev nor leaderboard
+  score) remains the sole Pareto-dominant champion. Wave 19-B
+  eliminated both pure blind LLM Best-of-2 (`Option D-lite`, `FAIL`) and
+  unbudgeted Turn-1 self-verification prompting (`T1D`, `KILL`). Active Wave 19-C
+  tracks are offline failure forensics (`Option C`) and a
+  `gemini-4-neon --effort xhigh` screen (`Option B`); `gemini-4-carbon` is
+  deferred (`3-0` 3-Model Decision Council vote). The Dec 22 Azure sprint
+  prioritizes domain-independent architectural harness levers over prompt tweaks
+  or model shopping. See the [calendar](#4-calendar) for the separate code
+  and submission freezes.
 - **Packaging review:** current runtime behavior and safety limits are owned by
   [notes §6](competition-notes.md#6-the-harness-interface), not the original
   pilot design below.
@@ -124,8 +137,8 @@ cannot support claims about all 29 dev tasks or the hidden set.
 | **6-12 Dec** | Operator, only once the gates allow: set up one Linux dev slot; run the smoke, proxy and cancel checks; then the tiny pilot (item 3). **8 Dec checkpoint:** if the endpoint or resources are still missing, reforecast the calendar. Do not promise the old 12 Dec full baseline. |
 | **13-19 Dec** | Operator and analyst: one reference pass over all 29 dev tasks; repeat a small A/B subset; a second-model comparison aiming at all 29. Label unmeasured tasks, the actual judge and the coverage. Make the architecture and failure figures. |
 | **20-26 Dec** | Analyst: keep at most one supported improvement; repeat disputed pairs; measure 2-3 budget levels only if the allowance permits. Make the score-cost plot and the engineering walkthrough. **20 Dec checkpoint:** if lawful access or evidence is too thin, cut the scope explicitly. Never invent results or spend. |
-| **27 Dec-2 Jan** | Maintainer and writer: code freeze 29 Dec; full draft by 30 Dec. After `submission-release` is approved: a genuine final export, artifact check, clean rebuild and smoke test, the sponsored-model setting, the committed SHA and an access check. Every check runs on the actual frozen entry. |
-| **3 Jan** | Repo owner: submit by **12:00 UTC (17:30 IST)**; check the submitted state, the SHA and that the repo is reachable. |
+| **27 Dec-2 Jan** | Maintainer and writer: target code freeze 29 Dec; only release-blocking fixes after that target; full draft by 30 Dec. After `submission-release` is approved, run the final export, artifact check, clean rebuild, smoke test, and model, SHA and access checks on the submission candidate. |
+| **3 Jan 2027** | Repo owner: hard internal submission freeze by **12:00 UTC (17:30 IST)**. If the candidate SHA changed, repeat the release checks and update the Writeup SHA before submitting. Submit the checked entry and matching Writeup; confirm the submitted state, SHA and repo access. |
 | **4-5 Jan** | Recovery buffer only. Any corrected commit needs the same checks and a matching Writeup SHA. No last-minute unmeasured feature. |
 
 **Dev slot setup (6-12 Dec, after `runtime-location`).** Upstream says
@@ -175,7 +188,7 @@ checks.
   missing file, timeout, bad tool use, broke a hard constraint) without
   task text. This feeds the Writeup's failure figure.
 
-## 6. Writeup schedule (aim: submitted 3 Jan, 12:00 UTC)
+## 6. Writeup schedule
 
 Section by section plan: [`writeup-outline.md`](writeup-outline.md).
 
@@ -185,9 +198,9 @@ Section by section plan: [`writeup-outline.md`](writeup-outline.md).
 | 19 Dec | Architecture diagram; first failure breakdown from the 29-task reference pass; pick the walkthrough task |
 | 26 Dec | Score-vs-cost plot, ablation table, cross-model table, engineering walkthrough |
 | 30 Dec | Full draft under 2,000 words; cover image |
-| 2 Jan | Final checks on the frozen entry; SHA at the top of the Writeup |
-| 3 Jan | Submit on Kaggle by 12:00 UTC; check the submitted state |
-| 4-5 Jan | Buffer. Hard deadline 5 Jan, 23:59 UTC. Fixes only |
+| 2 Jan | Run release checks on the submission candidate; put its SHA at the top of the Writeup |
+| 3 Jan | Follow the [submission freeze and SHA checks](#4-calendar) |
+| 4-5 Jan | [Recovery buffer](#4-calendar) |
 
 ## 7. Budget and resources
 
@@ -236,7 +249,7 @@ The Google Cloud $300 trial is **not a model funding option for us**
 | Dataset terms not reviewed | Possible rule breach | `data-permission` decision before any task data is used |
 | Slow runs (up to 6 hours per task) | Few runs before the deadline | Short capped pilots; 20 Dec scope check |
 | Rule ambiguity (dataset pledge, model switching) | Possible disqualification | Follow the staff rulings in notes §9; disclose every model and judge in the Writeup |
-| 33 days left | Rushed Writeup | Outline now; code freeze 29 Dec; 4-5 Jan buffer |
+| Deadline pressure | Rushed Writeup | Outline now; follow the [calendar](#4-calendar) for the freezes and recovery buffer |
 
 ## 9. Owner decisions
 
@@ -263,7 +276,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   [notes §11.5](competition-notes.md#115-ways-copilot-could-fit-ranked)).
   Unproven; removed from the critical path on 3 Dec.
 
-**Final freeze reminders:** verify the pinned model in
+**Before the 3 Jan submission freeze:** verify the pinned model in
 [`submission.yaml`](../submission.yaml); produce root `artifacts/` with `eval/run.py`; run
 `kit check` and `kit artifacts`; respect the artifact limits
 ([notes §2](competition-notes.md#2-what-we-must-submit)); confirm the remaining
@@ -390,3 +403,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-18: logged the W18-C2 and W19-A1 screens in the [run log](../runs.md)
   and added Opus [Stage-2 reference pricing](competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices)
   to local telemetry. No readiness gate or submission behavior changed.
+- 2026-12-18: logged Wave 19-B outcomes in the [run log](../runs.md), updated
+  [Wave 19-C status](#status-18-dec-2026), and clarified the two freezes in the
+  [calendar](#4-calendar). No readiness gate or submission behavior changed.
