@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 Neon foundation and MCP review fixes).**
+**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 packaging review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -14,22 +14,23 @@ Issues; each work item below becomes one Issue when it starts.
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
-- **Entry:** the Stage-2 server packages the verified `google-cloud/gemini-4-neon`
-  (`REASONING_EFFORT=high`) baseline with the frozen `system_baseline.txt`
+- **Entry:** the Stage-2 server uses `google-cloud/gemini-4-neon`
+  (`REASONING_EFFORT=high`) with the frozen `system_baseline.txt`
   prompt, frozen `pre_exit_gate.py`, Gemini-wide family detection in
   `harness/model_rules.py`, and paginated/filterable `mcp_list_tools` in
   `harness/tools.py` (Unicode case folding and bounded pages that report
-  oversized entries). Offline unit tests and a local fake-model `kit check`
-  have been run; these are not scored dev evidence. `artifacts/` still await
-  the first scored dev runs. See the [run log](../runs.md) for local ACP
+  oversized entries). The 14 Dec fake-model `kit check` covered the earlier
+  Hydrogen package, not this Neon revision. `artifacts/` still await the
+  first scored dev runs. See the [run log](../runs.md) for local ACP
   practice/screen results (including `W18-C2`, `W19-A1`, `W19-B`, and `W19-C`).
   Licence approval is recorded in [readiness](readiness.md#submission-release).
 - **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0`
   (`gemini-4-neon --effort high`, local practice/screen `0.5392` on 10 tasks at
   `$5.91/task` and `0.5817` on 4 tasks at `$5.19/task`, both at Stage-2
   reference prices and neither an official dev nor leaderboard score) remains
-  the sole Pareto-dominant champion and is now packaged in
-  [`submission.yaml`](../submission.yaml). Wave 19-C closed both tracks:
+  the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
+  reuses its model and effort, not its [ACP harness](../tools/acp/README.md)
+  or scores. Wave 19-C closed both tracks:
   offline forensics across `21` historical runs isolated warm-cache self-check
   echo, coupled tabular/rollup completeness drift, and harness context/tooling
   gaps, while `gemini-4-neon --effort xhigh` tripped the Seed-1 circuit breaker
@@ -116,7 +117,8 @@ first idea reviewed. On 3 Dec both reviewers said "go, with changes";
 Notes on the work items:
 
 - **Packaged control:** the original 3 Dec gate-on/gate-off pilot design is
-  superseded by the frozen Wave 11 package; see
+  superseded by the packaged harness, which retains the frozen Wave 11 prompt
+  and gate; see
   [runtime behavior](competition-notes.md#6-the-harness-interface).
 - **Future comparisons:** construct and freeze the candidate and control
   according to the [experiment protocol](experiment-architecture.md). The
@@ -428,3 +430,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-18: Wave 20 PR-1 review fixed oversized MCP catalog responses and
   Unicode filtering, documented the Neon/high pin, and strengthened manifest
   and 144/256-tool request coverage.
+- 2026-12-18: Wave 20 PR-1 follow-up review added offline Neon/high wire-request
+  coverage, separated Hydrogen packaging checks and ACP results from the Neon
+  submission, and pinned LF checkout for touched Markdown files.
