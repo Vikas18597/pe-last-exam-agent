@@ -370,8 +370,9 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   or duplicate worksheet coordinates is an integrity failure. The
   [shared verifier](../harness/d_evg.py) also
   checks readable JSON, CSV, and TSV members when another ZIP member fails
-  CRC or its declared length. It checks workbook part readability even when
-  workbook XML is invalid, retains verified sheet defects, and binds unresolved
+  CRC, stream completion, or its declared length. It checks workbook part
+  readability even when workbook XML is invalid or declares an unsupported
+  encoding, retains verified sheet defects, and binds unresolved
   workbook integrity findings to the inspected bytes.
   Files and archive members beyond the shared read limits are unverified
   without suppressing verified sibling defects. Only concrete defects admit repair. When defects are found and
@@ -389,7 +390,7 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   concrete defects (restored read coverage is not progress), without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
   members or corrupting their previously readable bytes, dropping unresolved
-  missing-file citations, emptying populated workbooks,
+  missing-file citations, deleting sheets or emptying populated worksheets,
   leaving an artifact unverified, or changing pre-repair inputs, including
   empty directories and unchanged inputs inspected only because a summary cited
   them. Reinspection includes exact paths and explicit

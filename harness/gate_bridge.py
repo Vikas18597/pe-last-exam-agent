@@ -758,7 +758,7 @@ class PreExitGateBridge:
         self._remaining(deadline, timeout_sec)
         is_d_evg = payload["action"] == "inspect_d_evg"
         roots = list(payload["roots"])
-        citations = d_evg._citations(payload.get("final_reply", ""), roots if is_d_evg else ())
+        citations = d_evg._citations(payload.get("final_reply", ""), roots if is_d_evg else None)
         cited = sorted({path for path, _ in citations})
         strict = is_d_evg or payload.get("strict", False)
         walked, files = await self._collect_metadata(

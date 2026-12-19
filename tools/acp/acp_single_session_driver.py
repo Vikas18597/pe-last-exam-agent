@@ -258,10 +258,6 @@ def inject_container_helpers(
         "readiness_check_v15a.py": base64.b64encode(rc_bytes).decode("ascii"),
         "workspace_manifest.py": base64.b64encode(wm_bytes).decode("ascii"),
     }
-    if include_d_evg:
-        for name in ("d_evg.py", "snapshot.py"):
-            helpers[name] = base64.b64encode(_resolve_helper_file(name).read_bytes()).decode("ascii")
-
     boot_script = _INSTALL_HELPERS + r"""
 import hashlib
 
@@ -272,8 +268,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     helpers = {name: base64.b64decode(encoded) for name, encoded in d['helpers'].items()}
     for name, content in helpers.items():
         (stage / name).write_bytes(content)
-        if name not in ('d_evg.py', 'snapshot.py'):
-            install(stage, target / name, content)
+        install(stage, target / name, content)
     install(stage, target / '.fm_tool_calls', b'0\n')
     sys.path.insert(0, tmp)
     import readiness_check_v15a as rc_mod
@@ -300,14 +295,6 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         'boot_manifest_b64': base64.b64encode(boot).decode('ascii'),
         'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
     }
-    if 'd_evg.py' in helpers:
-        import d_evg as d_evg_mod
-        try:
-            d_evg_init = d_evg_mod.snapshot_workspace([d['workdir']])
-        except Exception:
-            d_evg_init = None
-        d_evg_init_bytes = (json.dumps(d_evg_init) + '\n').encode('utf-8')
-        out['d_evg_initial_snapshot_b64'] = base64.b64encode(d_evg_init_bytes).decode('ascii')
     print(json.dumps(out))
 """
     envelope = json.dumps({
@@ -333,9 +320,40 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         ".fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
     }
     if include_d_evg:
-        host_backup[".fm_d_evg_initial_snapshot.json"] = boot_info.pop(
-            "d_evg_initial_snapshot_b64"
-        )
+        for name in ("d_evg.py", "snapshot.py"):
+            host_backup[name] = base64.b64encode(_resolve_helper_file(name).read_bytes()).decode("ascii")
+        snapshot_script = _INSTALL_HELPERS + r"""
+d = json.load(sys.stdin)
+with tempfile.TemporaryDirectory(dir=pathlib.Path('/tmp')) as tmp:
+    stage = pathlib.Path(tmp)
+    for name, encoded in d['helpers'].items():
+        (stage / name).write_bytes(base64.b64decode(encoded))
+    sys.path.insert(0, tmp)
+    import d_evg
+    print(json.dumps(d_evg.snapshot_workspace([d['workdir']])))
+"""
+        initial = None
+        try:
+            proc = _docker_exec_in_task(
+                toolbox,
+                task_container,
+                workdir,
+                ["python3", "-I", "-c", snapshot_script],
+                stdin_text=json.dumps({
+                    "helpers": {name: host_backup[name] for name in ("pre_exit_gate.py", "d_evg.py", "snapshot.py")},
+                    "workdir": workdir,
+                }),
+                timeout_s=45,
+            )
+            if proc.returncode == 0:
+                candidate = json.loads(proc.stdout)
+                if isinstance(candidate, dict):
+                    initial = candidate
+        except (OSError, ValueError, subprocess.SubprocessError):
+            initial = None
+        host_backup[".fm_d_evg_initial_snapshot.json"] = base64.b64encode(
+            (json.dumps(initial) + "\n").encode("utf-8")
+        ).decode("ascii")
     boot_info["_host_backup"] = host_backup
     return boot_info
 
@@ -1503,7 +1521,6 @@ def _run_acp_episode(
         followup_events: list[dict[str, Any] | None] | None = None
         legacy_route_verified = False
 
-        after_manifest: dict[str, Any] | None = None
         after_readiness: dict[str, Any] | None = None
         after_d_evg: dict[str, Any] | None = None
         d_evg_verdict: dict[str, Any] | None = None
@@ -1728,9 +1745,6 @@ def _run_acp_episode(
                             after_readiness = run_container_readiness(
                                 toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
                             )
-                            after_manifest = run_container_manifest(
-                                toolbox, task_container, workdir, host_backup=host_backup,
-                            )
                             if d_evg_mode:
                                 assert interlude_d_evg is not None
                                 after_d_evg = run_container_d_evg(
@@ -1747,21 +1761,15 @@ def _run_acp_episode(
                                     post_valid_reason = f"d_evg_{d_evg_verdict['reason']}"
                                 elif after_d_evg.get("inputs_unchanged") is not True:
                                     post_valid_reason = "pre_existing_input_changed"
+                                elif after_readiness.get("passed") is not True:
+                                    post_valid_reason = "readiness_failed"
                                 else:
-                                    wm_ok, wm_reason = wm.validate_post_turn2(
-                                        interlude_manifest,
-                                        after_manifest,
-                                        after_readiness,
-                                        turn2_status=turn2_status,
-                                        byte_shrink_veto=False,
-                                    )
-                                    post_valid = wm_ok
-                                    post_valid_reason = (
-                                        d_evg_verdict["reason"]
-                                        if wm_ok
-                                        else wm_reason.partition(":")[0]
-                                    )
+                                    post_valid = True
+                                    post_valid_reason = d_evg_verdict["reason"]
                             else:
+                                after_manifest = run_container_manifest(
+                                    toolbox, task_container, workdir, host_backup=host_backup,
+                                )
                                 post_valid, reason = wm.validate_post_turn2(
                                     interlude_manifest, after_manifest, after_readiness,
                                     turn2_status=turn2_status,

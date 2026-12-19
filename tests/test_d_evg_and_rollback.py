@@ -35,6 +35,7 @@ import unittest
 from typing import Any
 from unittest.mock import Mock, patch
 import zipfile
+import zlib
 
 import serve
 
@@ -201,7 +202,7 @@ def _valid_xlsx_bytes() -> bytes:
     return _build_xlsx_bytes(
         [
             (
-                "Summary",
+                "Sheet1",
                 [
                     [
                         {"ref": "A1", "t": "s", "v": "0"},
@@ -538,6 +539,34 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(result["archive_members"]), {expected_archive})
                 self.assertEqual([f.split(":")[0] for f in result["findings"]],
                                  ["UNVERIFIED_WORKBOOK_INPUT", "XLSX_DEFECT"])
+
+    async def test_cited_inputs_share_the_changed_deliverable_read_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write_archive(name, workbook):
+                with zipfile.ZipFile(root / name, "w") as archive:
+                    archive.writestr("report.xlsx", workbook)
+
+            write_archive("a.zip", _div0_xlsx_bytes())
+            write_archive("b.zip", _valid_xlsx_bytes())
+            bridge, session = PreExitGateBridge(), _DiskSession(root)
+            stage2_snapshot = await bridge.snapshot(session, strict=True)
+            local_snapshot = d_evg.snapshot_workspace([str(root)])
+            write_archive("z.zip", _div0_xlsx_bytes())
+
+            def reply(folder):
+                return " ".join(f"`{folder / name}::report.xlsx`" for name in ("b.zip", "a.zip"))
+
+            with patch.object(d_evg, "MAX_WORKSPACE_READ_BYTES", (root / "a.zip").stat().st_size):
+                stage2 = await bridge.inspect_d_evg(session, stage2_snapshot, reply(PurePosixPath("/app")))
+                local = d_evg.inspect_deliverables_extended([str(root)], local_snapshot, reply(root))
+            for result, folder in ((stage2, PurePosixPath("/app")), (local, root)):
+                self.assertEqual(list(result["archive_members"]), [str(folder / "a.zip")])
+                self.assertEqual(result["checked_files"], [str(folder / "z.zip")])
+                self.assertEqual(len(result["repair_findings"]), 1)
+                self.assertIn(f"{folder / 'a.zip'}::report.xlsx", result["repair_findings"][0])
+                self.assertEqual(result["total_findings"], 4)
 
     async def test_unverified_structured_file_preserves_actionable_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -897,6 +926,7 @@ class DEvgUnitTests(unittest.TestCase):
 
     def test_repair_cannot_hide_second_crc_failure_behind_existing_one(self) -> None:
         broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])])
+        fixed = _build_xlsx_bytes([("S", [[{"v": "1"}, {"v": "2"}]])])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.zip"
 
@@ -919,8 +949,8 @@ class DEvgUnitTests(unittest.TestCase):
                 return d_evg.inspect_deliverables_extended([tmp])
 
             before = inspect(broken)
-            clean_repair = inspect(_valid_xlsx_bytes())
-            corrupt_repair = inspect(_valid_xlsx_bytes(), corrupt_data=True)
+            clean_repair = inspect(fixed)
+            corrupt_repair = inspect(fixed, corrupt_data=True)
             self.assertEqual(before["total_findings"], 3)
             self.assertEqual(corrupt_repair["total_findings"], 1)
             self.assertTrue(d_evg.compare_repair_outcome(before, clean_repair)["accepted"])
@@ -929,7 +959,7 @@ class DEvgUnitTests(unittest.TestCase):
             for member, code in (("data.json", "INVALID_JSON"), ("data.csv", "CSV_DEFECT"),
                                  ("data.tsv", "CSV_DEFECT")):
                 with self.subTest(member=member):
-                    after = inspect(_valid_xlsx_bytes(), malformed_member=member)
+                    after = inspect(fixed, malformed_member=member)
                     self.assertEqual(after["total_findings"], 2)
                     self.assertTrue(any(f.startswith(f"{code}: {path}::{member} ")
                                         for f in after["findings"]))
@@ -997,6 +1027,7 @@ class DEvgUnitTests(unittest.TestCase):
 
     def test_no_structural_or_member_regression_for_fewer_findings(self) -> None:
         broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])])
+        fixed = _build_xlsx_bytes([("S", [[{"v": "1"}, {"v": "2"}]])])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             output = root / "output.xlsx"
@@ -1015,8 +1046,8 @@ class DEvgUnitTests(unittest.TestCase):
             before = d_evg.inspect_deliverables_extended([str(root)])
             for members in (
                 {"broken.xlsx": b"corrupt", "clean.xlsx": _valid_xlsx_bytes()},
-                {"broken.xlsx": _valid_xlsx_bytes()},
-                {"broken.xlsx": _valid_xlsx_bytes(), "clean.xlsx": _valid_xlsx_bytes()},
+                {"broken.xlsx": fixed},
+                {"broken.xlsx": fixed, "clean.xlsx": _valid_xlsx_bytes()},
             ):
                 with zipfile.ZipFile(bundle, "w") as archive:
                     for name, content in members.items():
@@ -1198,6 +1229,18 @@ class DEvgUnitTests(unittest.TestCase):
                                                 b"http://purl.oclc.org/ooxml/officeDocument/relationships")
                         output.writestr(name, data)
                 self.assertEqual(self._workbook_findings(buffer.getvalue()), [])
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    workbook, table = root / "chart.xlsx", root / "results.csv"
+                    workbook.write_bytes(buffer.getvalue())
+                    table.write_bytes(b"a,b\n1,2\n3,4,5\n")
+                    before = d_evg.inspect_deliverables_extended([str(root)])
+                    workbook.write_bytes(_build_xlsx_bytes([("Data", [[{"v": "2"}]])]))
+                    table.write_bytes(b"a,b\n1,2\n")
+                    after = d_evg.inspect_deliverables_extended([str(root)])
+                    self.assertEqual(after["findings"], [])
+                    self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                                     "deliverable_integrity_regression")
 
     def test_empty_workbook_does_not_skip_crc(self) -> None:
         raw = io.BytesIO(_build_xlsx_bytes([]))
@@ -1322,6 +1365,7 @@ class DEvgUnitTests(unittest.TestCase):
 
     def test_worksheet_identity_applies_directly_and_inside_zip(self) -> None:
         raw = _build_xlsx_bytes([("S", [[{"v": "1"}, {"v": "2"}], [{"v": "3"}]])])
+        broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#DIV/0!"}, {"v": "2"}], [{"v": "3"}]])])
         for old, new, valid in (
             (b'r="B1"', b'r="a1"', False),
             (b'<row r="2">', b'<row r="1">', False),
@@ -1350,9 +1394,9 @@ class DEvgUnitTests(unittest.TestCase):
                             self.assertIn(old, data)
                             data = data.replace(old, new)
                         target.writestr(part, data)
-                (root / "direct.xlsx").write_bytes(_div0_xlsx_bytes())
+                (root / "direct.xlsx").write_bytes(broken)
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
-                    archive.writestr("nested.xlsx", _div0_xlsx_bytes())
+                    archive.writestr("nested.xlsx", broken)
                 before = d_evg.inspect_deliverables_extended([str(root)])
                 (root / "direct.xlsx").write_bytes(modified.getvalue())
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
@@ -1425,6 +1469,85 @@ class DEvgUnitTests(unittest.TestCase):
                 (root / "book.xlsx").write_bytes(inflate_declared_length(raw.getvalue(), name))
                 result = d_evg.inspect_deliverables_extended([str(root)])
                 self.assertEqual(result["unreadable_workbook_parts"], [[str(root / "book.xlsx"), None, name]])
+
+    def test_zip_reader_rejects_prefix_crc_and_trailing_deflate_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                for suffix in (b"", b"trailing") if method == zipfile.ZIP_DEFLATED else (b"",):
+                    with self.subTest(method=method, suffix=suffix):
+                        out = io.BytesIO()
+                        content = b'{"value": 1}'
+                        with zipfile.ZipFile(out, "w", compression=method) as archive:
+                            archive.writestr("data.json", content + (b" " if not suffix else b""))
+                        data = bytearray(out.getvalue())
+                        with zipfile.ZipFile(out) as archive:
+                            central = archive.start_dir
+                            size = archive.getinfo("data.json").compress_size
+                        struct.pack_into("<III", data, 14, zlib.crc32(content), size + len(suffix), len(content))
+                        struct.pack_into("<III", data, central + 16,
+                                         zlib.crc32(content), size + len(suffix), len(content))
+                        struct.pack_into("<I", data, len(data) - 6, central + len(suffix))
+                        data[central:central] = suffix
+                        path = root / "bundle.zip"
+                        path.write_bytes(data)
+                        result = d_evg.inspect_deliverables_extended([str(root)])
+                        self.assertEqual(result["unreadable_archive_members"][str(path)], ["data.json"])
+
+    def test_repair_keeps_each_sheet_and_its_populated_state(self) -> None:
+        inputs = ("Inputs", [[{"v": "7"}]])
+        before = _build_xlsx_bytes([("Summary", [[{"t": "e", "v": "#DIV/0!"}]]), inputs])
+        summary = ("Summary", [[{"v": "3"}]])
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def inspect(raw):
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("report.xlsx", raw)
+                    else:
+                        (root / "report.xlsx").write_bytes(raw)
+                    return d_evg.inspect_deliverables_extended([str(root)])
+
+                original = inspect(before)
+                for sheets in ([summary], [summary, ("Inputs", [])]):
+                    after = inspect(_build_xlsx_bytes(sheets))
+                    self.assertEqual(after["findings"], [])
+                    verdict = d_evg.compare_repair_outcome(original, after)
+                    self.assertEqual(verdict["reason"], "deliverable_integrity_regression")
+                self.assertTrue(d_evg.compare_repair_outcome(
+                    original, inspect(_build_xlsx_bytes([inputs, summary])),
+                )["accepted"])
+
+    def test_bad_spreadsheet_parent_or_encoding_preserves_sibling_findings(self) -> None:
+        workbook = _valid_xlsx_bytes()
+        for name, old, new in (
+            ("xl/workbook.xml", b"</sheets>", b"<unexpected/></sheets>"),
+            ("xl/workbook.xml", b"</sheets>", b"unexpected</sheets>"),
+            ("xl/worksheets/sheet1.xml", b"</worksheet>", b"<row/><c/></worksheet>"),
+            ("xl/worksheets/sheet1.xml", b"UTF-8", b"x-unknown-encoding"),
+            ("xl/workbook.xml", b"UTF-8", b"x-unknown-encoding"),
+        ):
+            for nested in (False, True):
+                with self.subTest(name=name, new=new, nested=nested), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    raw = io.BytesIO()
+                    with zipfile.ZipFile(io.BytesIO(workbook)) as src, zipfile.ZipFile(raw, "w") as dst:
+                        for member in src.namelist():
+                            data = src.read(member)
+                            dst.writestr(member, data.replace(old, new) if member == name else data)
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("bad.xlsx", raw.getvalue())
+                            archive.writestr("sibling.xlsx", _div0_xlsx_bytes())
+                    else:
+                        (root / "bad.xlsx").write_bytes(raw.getvalue())
+                        (root / "sibling.xlsx").write_bytes(_div0_xlsx_bytes())
+                    findings = d_evg.inspect_deliverables_extended([str(root)])["findings"]
+                    self.assertEqual(len(findings), 2)
+                    self.assertTrue(any(f.startswith("INVALID_XLSX:") and "bad.xlsx" in f for f in findings))
+                    self.assertTrue(any("sibling.xlsx" in f and "#DIV/0!" in f for f in findings))
 
     def test_existing_workbook_error_does_not_hide_new_unreadable_part(self) -> None:
         raw = io.BytesIO(_build_xlsx_bytes([], workbook_xml_override="<workbook><broken"))
@@ -2791,11 +2914,12 @@ exec(compile(script, '<container-check>', 'exec'),
         stored_broken, compressed_valid = stored(workbook(error, error, filler)), workbook(fixed, fixed, filler)
         self.assertLess(len(compressed_valid), 0.8 * len(stored_broken))
         resolve_helper = acp_driver._resolve_helper_file
-        accepted = {"accept", "compressed"}
+        accepted = {"accept", "compressed", "hidden_output", "csv_row_removal", "outside_root"}
         for scenario in ("accept", "input_changed", "directory_changed", "link_changed",
                          "readiness_failed", "control", "late_first_output", "template_budget",
                          "snapshot_permission", "symlink_workdir", "turn1_citation",
-                         "turn2_citation", "compressed"):
+                         "turn2_citation", "compressed", "hidden_output", "csv_row_removal",
+                         "outside_root", "template_timeout"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "container-tmp"
@@ -2824,6 +2948,13 @@ exec(compile(script, '<container-check>', 'exec'),
                 )
                 if citation_turn == 1:
                     first = valid
+                output = ws / "calc.xlsx"
+                if scenario == "hidden_output":
+                    output = ws / ".results" / "calc.xlsx"
+                    output.parent.mkdir()
+                if scenario == "csv_row_removal":
+                    output = ws / "calc.csv"
+                    first, repaired = b"a,b\n1,2\n3,4,5\n", b"a,b\n1,2\n"
                 input_bytes = b"\x00pre-existing input\r\n"
                 (ws / ".input.bin").write_bytes(input_bytes)
                 (ws / ".input-dir" / "empty").mkdir(parents=True)
@@ -2842,12 +2973,12 @@ exec(compile(script, '<container-check>', 'exec'),
                 def on_turn(turn):
                     if turn == 1:
                         if scenario != "late_first_output":
-                            (ws / "calc.xlsx").write_bytes(first)
+                            output.write_bytes(first)
                         if citation_turn:
                             with zipfile.ZipFile(ws / "bundle.zip", "w") as archive:
                                 archive.writestr("report.xlsx", valid)
                     else:
-                        (ws / "calc.xlsx").write_bytes(repaired)
+                        output.write_bytes(repaired)
                         if citation_turn == 1:
                             with zipfile.ZipFile(ws / "bundle.zip", "a") as archive:
                                 archive.writestr("missing.xlsx", valid)
@@ -2871,9 +3002,18 @@ exec(compile(script, '<container-check>', 'exec'),
                 _FakeACPClient.replies = {
                     citation_turn: f"Private summary: see `{ws / 'bundle.zip'}::missing.xlsx`.",
                 }
+                if scenario == "hidden_output":
+                    _FakeACPClient.replies[1] = f"See `{output}`."
+                if scenario == "outside_root":
+                    _FakeACPClient.replies[1] = "See `/app/report.xlsx`."
                 container_exec = self._container_exec(target)
 
                 def execute(*args, **kwargs):
+                    if scenario == "template_timeout":
+                        request = json.loads(kwargs["stdin_text"])
+                        if request["helpers"].keys() == {"pre_exit_gate.py", "d_evg.py", "snapshot.py"}:
+                            self.assertTrue((target / ".fm_boot_manifest.json").is_file())
+                            raise subprocess.TimeoutExpired(args[3][:2], kwargs["timeout_s"])
                     if scenario == "late_first_output" and args[3][4:5] == ["snapshot"]:
                         (ws / "calc.xlsx").write_bytes(valid)
                     return container_exec(*args, **kwargs)
@@ -2910,7 +3050,8 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertNotIn("Private summary", saved)
                     self.assertNotIn("missing.xlsx", saved)
                     continue
-                if scenario in ("late_first_output", "template_budget", "snapshot_permission", "symlink_workdir"):
+                if scenario in ("late_first_output", "template_budget", "snapshot_permission",
+                                "symlink_workdir", "template_timeout"):
                     self.assertEqual(receipt["turn1"]["status"], "ok")
                     self.assertEqual(_FakeACPClient.prompts_sent, ["Solve task"])
                     self.assertFalse(receipt["turn2"]["executed"])
@@ -2929,8 +3070,10 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertNotIn("d_evg", receipt)
                 else:
                     self.assertTrue(receipt["turn2"]["executed"])
-                    self.assertIn("#DIV/0!", _FakeACPClient.prompts_sent[1])
-                    self.assertEqual(receipt["d_evg"]["before_findings_count"], 2)
+                    self.assertIn("ragged row" if scenario == "csv_row_removal" else "#DIV/0!",
+                                  _FakeACPClient.prompts_sent[1])
+                    self.assertEqual(receipt["d_evg"]["before_findings_count"],
+                                     1 if scenario == "csv_row_removal" else 2)
                     self.assertEqual(receipt["d_evg"]["after_findings_count"],
                                      1 if scenario == "readiness_failed" else 0)
                     self.assertEqual(receipt["post_turn2"]["validated"], scenario in accepted)
@@ -2958,11 +3101,14 @@ exec(compile(script, '<container-check>', 'exec'),
                 for private in ("PrivateSheet", "#DIV/0!", ".input.bin"):
                     self.assertNotIn(private, saved)
                 self.assertEqual(
-                    {p.name: p.read_bytes() for p in ws.iterdir() if not p.is_symlink() and p.is_file()},
-                    {".input.bin": input_bytes, "calc.xlsx": repaired if scenario in accepted else first},
+                    {p.relative_to(ws): p.read_bytes()
+                     for p in ws.rglob("*") if not p.is_symlink() and p.is_file()},
+                    {Path(".input.bin"): input_bytes,
+                     output.relative_to(ws): repaired if scenario in accepted else first},
                 )
                 self.assertEqual(list((ws / ".input-dir").iterdir()), [ws / ".input-dir" / "empty"])
-                expected = {ws / n for n in (".input.bin", ".input-dir", "calc.xlsx")}
+                expected = {ws / ".input.bin", ws / ".input-dir",
+                            output.parent if scenario == "hidden_output" else output}
                 if scenario == "link_changed":
                     expected.add(link)
                     self.assertEqual(os.readlink(link), ".input.bin")
