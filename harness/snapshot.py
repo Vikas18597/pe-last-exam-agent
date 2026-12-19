@@ -221,7 +221,7 @@ def _regular_matches(path: Path, expected_sha: str, size: int, mode: int) -> boo
                 digest.update(chunk)
             return (remaining == 0 and digest.hexdigest() == expected_sha
                     and _file_version(st) == _file_version(os.fstat(handle.fileno())))
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, PermissionError, ValueError):
         return False
 
 

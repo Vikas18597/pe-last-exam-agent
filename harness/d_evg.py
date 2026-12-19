@@ -72,16 +72,6 @@ _RUN_PROPERTIES = frozenset({
     "rFont", "charset", "family", "b", "i", "strike", "outline", "shadow",
     "condense", "extend", "color", "sz", "u", "vertAlign", "scheme",
 })
-_WORKSHEET_CHILDREN = (
-    "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData",
-    "sheetCalcPr", "sheetProtection", "protectedRanges", "scenarios", "autoFilter",
-    "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr",
-    "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions",
-    "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks",
-    "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing",
-    "legacyDrawing", "legacyDrawingHF", "picture", "oleObjects", "controls",
-    "webPublishItems", "tableParts", "extLst",
-)
 
 
 class _BoundedReadError(RuntimeError):
@@ -110,10 +100,7 @@ class _BoundedZipFile(zipfile.ZipFile):
             raise _BoundedReadError("ZIP central directory exceeds limits")
         super().__init__(stream)
         members = self.infolist()
-        if (
-            len(members) > MAX_ZIP_MEMBERS
-            or sum(info.file_size for info in members) > MAX_DECOMPRESSED_BYTES
-        ):
+        if len(members) > MAX_ZIP_MEMBERS:
             self.close()
             raise _BoundedReadError("ZIP exceeds archive limits")
         if len(self.NameToInfo) != len(members) or any(
@@ -436,15 +423,30 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                     raise ValueError("invalid sheet part")
                 if kind == "chartsheet":
                     return 0
-                _element_children(ws_root, ns, _WORKSHEET_CHILDREN, ("cols", "conditionalFormatting"))
-                sheet_data = ws_root.find(ns + "sheetData")
-                if sheet_data is None:
+                sheet_data = ws_root.findall(ns + "sheetData")
+                if len(sheet_data) != 1 or (ws_root.text or "").strip() or any(
+                    (child.tail or "").strip() for child in ws_root
+                ):
                     raise ValueError("invalid worksheet part")
+                required_parents = {
+                    ns + "sheetData": ns + "worksheet",
+                    ns + "row": ns + "sheetData",
+                    ns + "c": ns + "row",
+                    **{ns + tag: ns + "c" for tag in ("v", "f", "is")},
+                }
+                for parent in ws_root.iter():
+                    for child in parent:
+                        expected = required_parents.get(child.tag)
+                        if expected is not None and (
+                            parent.tag != expected
+                            or (child.tag == ns + "sheetData" and parent is not ws_root)
+                        ):
+                            raise ValueError("misplaced worksheet data element")
 
                 populated_cells = 0
                 row_num = 0
                 row_numbers = set()
-                for row_elem in _element_children(sheet_data, ns, ("row",), ("row",)):
+                for row_elem in _element_children(sheet_data[0], ns, ("row",), ("row",)):
                     row_ref = row_elem.get("r")
                     if row_ref is not None and not re.fullmatch(r"[1-9][0-9]{0,6}", row_ref):
                         raise ValueError("invalid row index")
@@ -457,8 +459,6 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                     for cell in _element_children(row_elem, ns, ("c", "extLst"), ("c",)):
                         if cell.tag == ns + "extLst":
                             _validate_extensions(cell, ns)
-                            if next(cell.iter(ns + "c"), None) is not None:
-                                raise ValueError("unexpected worksheet cell in row extension")
                             continue
                         ref = cell.get("r")
                         if ref is None:
@@ -746,14 +746,20 @@ def _citations(final_reply: str, roots: Sequence[str] | None = None) -> set[tupl
             for root in roots
         }
         prefix = "|".join(sorted(prefixes, key=lambda item: (-len(item), item)))
-        pattern = re.compile(r"""(?<![\w./\\])((?:%s)[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{1,8})""" % prefix)
+        pattern = re.compile(
+            rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^:\r\n])+\.[A-Za-z0-9]{{1,8}})"""
+            r"""(?:(?i:(?<=\.zip))::(?P<member>(?:(?!(?P=quote))[^\r\n])+))?(?P=quote)"""
+            rf"""|(?<![\w./\\])(?P<bare>(?:{prefix})[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{{1,8}})"""
+        )
     else:
         return set()
     citations = set()
     for match in pattern.finditer(final_reply):
-        path = match[1].rstrip(".")
-        member = ""
-        if path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
+        fields = match.groupdict()
+        quoted = fields.get("quoted")
+        path = quoted or fields.get("bare") or match[1]
+        member = fields.get("member") or ""
+        if not quoted and path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
             start = match.end() + 2
             opening = final_reply[match.start() - 1] if match.start() else ""
             if opening in ("`", "'", '"'):

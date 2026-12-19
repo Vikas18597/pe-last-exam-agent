@@ -44,9 +44,11 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   helpers (preserving `FROZEN_PRE_EXIT_GATE_SHA256` verification), runs
   `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
   repair when concrete defects exist and remaining time is at least 180 s,
+  binds the inspected files to a full-workspace snapshot, and uses the legacy
+  manifest only for telemetry. It
   validates post-Turn-2 outcomes with `d_evg.compare_repair_outcome`,
-  input preservation, and readiness, without legacy output vetoes,
-  rolls back byte-for-byte on rejection, and records a
+  input preservation, and readiness; rolls back byte-for-byte on rejection;
+  and records a
   `d_evg` block with counts, booleans, and reason codes (no paths or cell content).
   It checks Turn 1 citations before repair and both turns' citations afterward,
   without including assistant prose in receipts.

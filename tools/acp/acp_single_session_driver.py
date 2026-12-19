@@ -522,7 +522,6 @@ def _assistant_summary(events: list[dict[str, Any] | None]) -> str:
 
 def should_trigger_d_evg(
     d_evg_result: dict[str, Any],
-    manifest: dict[str, Any],
     time_left_s: float,
 ) -> tuple[bool, str]:
     """Trigger the single bounded D-EVG repair turn only on concrete defects with enough budget."""
@@ -535,8 +534,6 @@ def should_trigger_d_evg(
     findings = d_evg_result["repair_findings"]
     if not findings:
         return False, "no_d_evg_defects"
-    if manifest.get("inventory_complete") is not True:
-        return False, "manifest_inventory_incomplete"
     return True, f"d_evg_defects:{len(findings)}"
 
 
@@ -1600,9 +1597,14 @@ def _run_acp_episode(
                     tool_calls=int(turn1_summary.get("tool_call_count") or 0),
                     host_backup=host_backup,
                 )
-                interlude_manifest = run_container_manifest(
-                    toolbox, task_container, workdir, host_backup=host_backup,
-                )
+                try:
+                    interlude_manifest = run_container_manifest(
+                        toolbox, task_container, workdir, host_backup=host_backup,
+                    )
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    if not d_evg_mode:
+                        raise
+                    interlude_manifest = {"inventory_complete": False}
                 if d_evg_mode:
                     turn1_reply = _assistant_summary(turn1_events)
                     interlude_d_evg = run_container_d_evg(
@@ -1616,7 +1618,6 @@ def _run_acp_episode(
                         assert interlude_d_evg is not None
                         return should_trigger_d_evg(
                             interlude_d_evg,
-                            interlude_manifest,
                             time_left_s,
                         )
                     return wm.should_trigger_verification(
@@ -1636,15 +1637,12 @@ def _run_acp_episode(
                         snapshot_meta = run_container_snapshot(
                             toolbox, task_container, workdir, host_backup=host_backup, owner=snapshot_owner,
                         )
-                        captured = {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]}
-                        required = {item["relpath"] for item in interlude_manifest["outputs"]}
                         if d_evg_mode:
                             assert interlude_d_evg is not None
                             deliverables = set(interlude_d_evg["deliverables"])
-                            required |= deliverables
                             workspace = snapshot_meta["workspace_real"]
                             root = (PurePosixPath if workspace.startswith("/") else PureWindowsPath)(workspace)
-                            covered = required <= captured and d_evg.captured_generation_matches(
+                            covered = d_evg.captured_generation_matches(
                                 interlude_d_evg,
                                 {
                                     str(root / record["relpath"]): record
@@ -1661,6 +1659,8 @@ def _run_acp_episode(
                                 if entry != "file"
                             )
                         else:
+                            captured = {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]}
+                            required = {item["relpath"] for item in interlude_manifest["outputs"]}
                             covered = required == captured
                         if not covered:
                             raise ValueError("Snapshot does not cover the interlude deliverables")
