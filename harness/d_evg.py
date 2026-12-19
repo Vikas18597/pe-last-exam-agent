@@ -300,29 +300,40 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
     uncached_formulas = set()
     invalid = None
     unverified = None
+    shared_invalid = False
+
+    def unreadable_part(part, detail):
+        unreadable.add(part)
+        report(f"INVALID_XLSX: {label}!{part} ({detail})", ("INVALID_XLSX_PART_READ", part))
 
     try:
         def inspect_parts(zf):
-            nonlocal invalid, unverified
+            nonlocal invalid, unverified, shared_invalid
 
-            def read_xml(part: str) -> ET.Element:
+            def read_part(part: str) -> bytes:
                 try:
                     data = _read_zip_member_bounded(
                         zf, part, MAX_XLSX_MEMBER_XML_BYTES, budget, archive_budget,
                     )
                 except _BoundedReadError:
                     raise
-                except _InvalidZipMember:
-                    unreadable.add(part)
+                except _InvalidZipMember as exc:
+                    unreadable_part(part, str(exc))
                     raise
                 except _ZIP_ERRORS:
-                    unreadable.add(part)
-                    raise zipfile.BadZipFile("CRC error") from None
+                    unreadable_part(part, "CRC error")
+                    raise _InvalidZipMember("CRC error") from None
                 verified.add(part)
+                return data
+
+            def parse_xml(data: bytes) -> ET.Element:
                 try:
                     return ET.fromstring(data, parser=ET.XMLParser(target=_SpreadsheetXML()))
                 except LookupError as exc:
                     raise ValueError(str(exc)) from exc
+
+            def read_xml(part: str) -> ET.Element:
+                return parse_xml(read_part(part))
 
             types = read_xml("[Content_Types].xml")
             if types.tag != _OPC_CT + "Types":
@@ -398,21 +409,36 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
             if sheets or rel_part in zf.NameToInfo:
                 require_type(rel_part, rel_type)
                 rels = _relationships(read_xml(rel_part))
-            shared_strings: list[str] = []
+            shared_strings: list[str] | None = []
             shared = [rel for rel in rels.values() if rel.get("Type") == rel_ns + "/sharedStrings"]
-            if len(shared) > 1:
-                raise ValueError("multiple shared string parts")
             if shared:
-                part = target_of(shared[0], workbook)
-                require_type(part, _XLSX_TYPE + "sharedStrings+xml")
-                shared_root = read_xml(part)
-                if shared_root.tag != ns + "sst":
-                    raise ValueError("invalid shared strings part")
-                for item in _element_children(shared_root, ns, ("si", "extLst"), ("si",)):
-                    if item.tag == ns + "si":
-                        shared_strings.append(_rich_text(item, ns))
-                    else:
-                        _validate_extensions(item, ns)
+                part, data = rel_part, None
+                try:
+                    if len(shared) > 1:
+                        raise ValueError("multiple shared string parts")
+                    part = target_of(shared[0], workbook)
+                    require_type(part, _XLSX_TYPE + "sharedStrings+xml")
+                    data = read_part(part)
+                    shared_root = parse_xml(data)
+                    if shared_root.tag != ns + "sst":
+                        raise ValueError("invalid shared strings part")
+                    for item in _element_children(shared_root, ns, ("si", "extLst"), ("si",)):
+                        if item.tag == ns + "si":
+                            shared_strings.append(_rich_text(item, ns))
+                        else:
+                            _validate_extensions(item, ns)
+                except _BoundedReadError as exc:
+                    unverified = unverified or str(exc)
+                    shared_strings = None
+                except _InvalidZipMember:
+                    shared_strings = None
+                except (ET.ParseError, KeyError, ValueError) as exc:
+                    shared_invalid = True
+                    shared_strings = None
+                    report(f"INVALID_XLSX: {label}!{part} ({exc})", (
+                        "INVALID_XLSX_SHARED_STRINGS", part, str(exc),
+                        hashlib.sha256(data).hexdigest() if data is not None else None,
+                    ))
 
             sheet_parts = set()
 
@@ -508,7 +534,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                             try:
                                 if not re.fullmatch(r"[0-9]+", value):
                                     raise ValueError
-                                value = shared_strings[int(value)].strip()
+                                value = "" if shared_strings is None else shared_strings[int(value)].strip()
                             except (IndexError, ValueError):
                                 raise ValueError("invalid sharedStrings index") from None
                         elif cell_type == "b" and value not in {"0", "1"}:
@@ -551,6 +577,8 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                     populated += inspect_sheet(sheet)
                 except _BoundedReadError as exc:
                     unverified = unverified or str(exc)
+                except _InvalidZipMember:
+                    continue
                 except (ET.ParseError, KeyError, *_ZIP_ERRORS) as exc:
                     invalid = invalid or str(exc)
             return populated
@@ -561,6 +589,8 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                 populated = inspect_parts(zf)
             except _BoundedReadError as exc:
                 unverified = str(exc)
+            except _InvalidZipMember:
+                pass
             except (ET.ParseError, KeyError, *_ZIP_ERRORS) as exc:
                 invalid = str(exc)
             for name, info in sorted(zf.NameToInfo.items()):
@@ -572,15 +602,12 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                 except _BoundedReadError as exc:
                     unverified = unverified or str(exc)
                 except _InvalidZipMember as exc:
-                    unreadable.add(name)
-                    invalid = invalid or str(exc)
+                    unreadable_part(name, str(exc))
                 except _ZIP_ERRORS:
-                    unreadable.add(name)
+                    unreadable_part(name, "CRC error")
                 else:
                     verified.add(name)
-            if unreadable and invalid is None:
-                invalid = "CRC error"
-            if populated == 0 and invalid is None and unverified is None:
+            if populated == 0 and not (invalid or unreadable or shared_invalid or unverified):
                 report(f"EMPTY_XLSX: {label}", ("EMPTY_XLSX",))
     except _BoundedReadError as exc:
         unverified = str(exc)
@@ -592,7 +619,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
         report(f"INVALID_XLSX: {label} ({invalid})", ("INVALID_XLSX", invalid, digest))
     if unverified is not None:
         report(f"UNVERIFIED_XLSX: {label} ({unverified})", ("UNVERIFIED_XLSX", unverified))
-    return (invalid is not None or unverified is not None,
+    return (invalid is not None or bool(unreadable) or shared_invalid or unverified is not None,
             unreadable, present_sheets, populated_sheets, verified, cached_formulas, uncached_formulas)
 
 
@@ -956,7 +983,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     checked = sizes.keys() | direct_citations
     inspection_sizes = sizes | {path: files[path][0] for path, member in citations
                                 if path in files and (member or not files[path][0])}
-    display = set()
+    display = {False: set(), True: set()}
     examples = {}
     defects = Counter()
     defect_total = 0
@@ -982,19 +1009,21 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     uncached_formulas = []
 
     def show(path, member, text, unverified=False):
-        source = (path, member, unverified)
-        if source in examples:
-            examples[source] = min(text, examples[source])
-        elif len(examples) < MAX_FINDINGS:
-            examples[source] = text
-        else:
-            last = max(examples, key=examples.__getitem__)
-            if text < examples[last]:
-                del examples[last]
+        source = (path, member)
+        findings = display[unverified]
+        if not unverified:
+            if source in examples:
+                examples[source] = min(text, examples[source])
+            elif len(examples) < MAX_FINDINGS:
                 examples[source] = text
-        display.add(text)
-        if len(display) > MAX_FINDINGS:
-            display.remove(max(display))
+            else:
+                last = max(examples, key=examples.__getitem__)
+                if text < examples[last]:
+                    del examples[last]
+                    examples[source] = text
+        findings.add(text)
+        if len(findings) > MAX_FINDINGS:
+            findings.remove(max(findings))
 
     def record(path, member, text, identity):
         nonlocal incomplete, unverified, defect_total
@@ -1094,14 +1123,16 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     if not sizes:
         for finding in base["findings"]:
             record(None, None, finding, ("NO_DELIVERABLES",))
-    if identity_overflow:
-        representatives = set(examples.values())
-        remaining = MAX_FINDINGS - len(representatives)
-        display = representatives.union(sorted(display - representatives)[:remaining])
-    display = sorted(display)
+    actionable = set(examples.values()) if identity_overflow else set()
+    notice = ([f"UNVERIFIED_DEFECT_IDENTITIES: {min(identity_overflow)} (identity limit exceeded)"]
+              if identity_overflow else [])
+    findings = (
+        sorted(actionable) + notice
+        + sorted(display[False] - actionable) + sorted(display[True] - set(notice))
+    )[:MAX_FINDINGS]
     return {
-        "findings": display,
-        "repair_findings": [f for f in display if not f.startswith("UNVERIFIED_")],
+        "findings": sorted(findings),
+        "repair_findings": sorted(f for f in findings if f in actionable or f in display[False]),
         "defect_counts": dict(defects),
         "total_findings": defect_total + unverified,
         "checked_files": deliverables,

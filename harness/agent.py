@@ -302,6 +302,7 @@ class Agent:
             repaired_final = final
             try:
                 repaired_final = await self._work(messages, require_final=True)
+                generation = await self.gate_bridge._workspace_inventory(self.session, roots=roots)
                 after = await self.gate_bridge.inspect_d_evg(
                     self.session, input_snapshot,
                     "\n".join((final, repaired_final)),
@@ -311,6 +312,10 @@ class Agent:
                 reason, accepted = verdict["reason"], verdict["accepted"]
                 if accepted and not await session_inputs_unchanged(self.session, snap, checked_files):
                     reason, accepted = "pre_existing_input_changed", False
+                if accepted and generation != await self.gate_bridge._workspace_inventory(
+                    self.session, roots=roots,
+                ):
+                    reason, accepted = "verdict_generation_mismatch", False
             except (taskbridge.Cancelled, asyncio.CancelledError):
                 raise
             except Exception:

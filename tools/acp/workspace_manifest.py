@@ -839,6 +839,8 @@ def rollback_outputs(
     """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
     full_workspace = expected_snapshot is not None and expected_snapshot.get("full_workspace") is True
     if full_workspace:
+        if "snapshot_identity" not in expected_snapshot:
+            raise ValueError("Full workspace rollback requires the episode snapshot identity")
         import snapshot
         root = snapshot._workspace_root_path(workspace)
         snapshot._check_parents(Path(os.path.abspath(snapshot_dir)))
@@ -854,8 +856,6 @@ def rollback_outputs(
                 snapshot._prepare_workspace_root(root)
             return _restore_outputs(root, meta, restore, snapshot_dir=directory, anchor_fd=fd)
     meta, restore = _load_snapshot(root, snap_root, expected_snapshot)
-    if full_workspace:
-        snapshot._prepare_workspace_root(root)
     return _restore_outputs(root, meta, restore)
 
 

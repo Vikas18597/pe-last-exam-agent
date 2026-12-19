@@ -1772,7 +1772,53 @@ class DEvgUnitTests(unittest.TestCase):
             archive.writestr("custom.bin", b"CRC payload")
         corrupt = raw.getvalue().replace(b"CRC payload", b"CRC changed")
         self.assertEqual(self._workbook_findings(corrupt),
-                         ["INVALID_XLSX: book.xlsx (CRC error)"])
+                         ["INVALID_XLSX: book.xlsx!custom.bin (CRC error)"])
+
+    def test_partial_workbook_crc_repair_keeps_independent_part_identity(self) -> None:
+        raw = io.BytesIO(_valid_xlsx_bytes())
+        with zipfile.ZipFile(raw, "a") as workbook:
+            workbook.writestr("first.bin", b"first valid part")
+            workbook.writestr("second.bin", b"second valid part")
+        partial = raw.getvalue().replace(b"second valid part", b"second WRONG part")
+        broken = partial.replace(b"first valid part", b"first WRONG part")
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def check(data):
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("calc.xlsx", data)
+                    else:
+                        (root / "calc.xlsx").write_bytes(data)
+                    return d_evg.inspect_deliverables_extended([str(root)])
+
+                before, after = check(broken), check(partial)
+                self.assertEqual((before["total_findings"], after["total_findings"]), (2, 1))
+                self.assertIn("calc.xlsx!second.bin", after["repair_findings"][0])
+                self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                                 "strict_improvement")
+
+    def test_malformed_shared_strings_do_not_hide_independent_formula_error(self) -> None:
+        fixed = _build_xlsx_bytes(
+            [("S", [[{"t": "s", "v": "0"}, {"t": "e", "v": "#DIV/0!", "f": "1/0"}]])],
+            shared_strings=["label"],
+        )
+        broken = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(fixed)) as workbook, zipfile.ZipFile(broken, "w") as archive:
+            for name in workbook.namelist():
+                archive.writestr(name, b"<sst" if name == "xl/sharedStrings.xml" else workbook.read(name))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "calc.xlsx"
+            path.write_bytes(broken.getvalue())
+            before = d_evg.inspect_deliverables_extended([tmp])
+            self.assertEqual(len(before["repair_findings"]), 2)
+            self.assertTrue(any("!xl/sharedStrings.xml" in f for f in before["repair_findings"]))
+            self.assertTrue(any("!S!B1 (formula error #DIV/0!)" in f for f in before["repair_findings"]))
+            path.write_bytes(fixed)
+            after = d_evg.inspect_deliverables_extended([tmp])
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                             "strict_improvement")
 
     def test_repair_cannot_delete_defective_or_empty_artifacts_or_blank_a_book(self) -> None:
         broken = _build_xlsx_bytes([("Data", [[{"t": "e", "v": "#REF!"}] for _ in range(4)])])
@@ -2153,7 +2199,7 @@ class DEvgUnitTests(unittest.TestCase):
                 (root / "calc.xlsx").write_bytes(_valid_xlsx_bytes())
                 write_book(corrupt)
                 after = d_evg.inspect_deliverables_extended([str(root)])
-                self.assertEqual((before["total_findings"], after["total_findings"]), (2, 1))
+                self.assertEqual((before["total_findings"], after["total_findings"]), (2, 2))
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                                  "deliverable_integrity_regression")
 
@@ -2376,6 +2422,21 @@ class DEvgUnitTests(unittest.TestCase):
             self.assertTrue(result["inspection_incomplete"])
             self.assertEqual(len(result["repair_findings"]), 1)
             self.assertIn("::nested.xlsx!Sheet1!B2 (formula error #DIV/0!)", result["repair_findings"][0])
+
+    def test_unverified_zip_members_cannot_fill_the_actionable_finding_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            oversized = b"x" * (9 * 1024 * 1024)
+            with zipfile.ZipFile(Path(tmp) / "bundle.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+                for index in range(20):
+                    archive.writestr(f"{index}.csv", oversized)
+                archive.writestr("nested.xlsx", _div0_xlsx_bytes())
+            result = d_evg.inspect_deliverables_extended([tmp])
+            self.assertEqual(result["total_findings"], 21)
+            self.assertEqual(len(result["findings"]), 20)
+            finding, = result["repair_findings"]
+            self.assertIn("::nested.xlsx!Sheet1!B2 (formula error #DIV/0!)", finding)
+            self.assertIn(finding, result["findings"])
+            self.assertTrue(acp_driver.should_trigger_d_evg(result, 1000)[0])
 
     def test_expansion_limit_does_not_skip_readable_zip_members_or_workbook_parts(self) -> None:
         def add_large_member(archive):
@@ -2859,6 +2920,43 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((root / name).read_bytes(), input_bytes)
                 self.assertTrue(any("reason=pre_existing_input_changed" in line for line in evaluator.logs),
                                 evaluator.logs)
+
+    async def test_repair_rolls_back_when_inspected_deliverable_changes_before_acceptance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "calc.xlsx"
+            original = "Wrote /app/calc.xlsx"
+            broken = _div0_xlsx_bytes()
+
+            def write(data):
+                return make_tool_reply([("write", "bash", {
+                    "command": "WRITE_B64 /app/calc.xlsx " + base64.b64encode(data).decode("ascii"),
+                })])
+
+            async def finish_input_check(*args):
+                unchanged = await session_inputs_unchanged(*args)
+                self.assertTrue(unchanged)
+                output.write_bytes(b"incomplete export")
+                return unchanged
+
+            client = ScriptedModelClient([
+                write(broken), make_text_reply(original),
+                write(_valid_xlsx_bytes()), make_text_reply("Fixed the formula"),
+            ])
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            evaluator = _WorkspaceMockEvaluator(root)
+            try:
+                with patch("harness.agent.session_inputs_unchanged", side_effect=finish_input_check):
+                    done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(done["final_message"], original)
+            self.assertEqual(output.read_bytes(), broken)
+            self.assertTrue(any("reason=verdict_generation_mismatch" in line for line in evaluator.logs),
+                            evaluator.logs)
 
     async def test_repair_skipped_when_deliverable_changes_before_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3399,6 +3497,30 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AcpDriverDEvgTests(unittest.TestCase):
+    def test_only_legacy_rollback_accepts_a_snapshot_without_episode_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, legacy, full = root / "work", root / "legacy", root / "full"
+            output = workspace / "output" / "report.csv"
+            output.parent.mkdir(parents=True)
+            original = b"before\r\n"
+            output.write_bytes(original)
+            acp_driver.wm.snapshot_outputs(workspace, legacy)
+            with patch.dict(sys.modules, {"snapshot": snapshot_helpers}):
+                receipt = acp_driver.wm.snapshot_episode_outputs(
+                    workspace, full, owner="d" * 32, full_workspace=True,
+                )
+                receipt.pop("snapshot_identity")
+                metadata = full / "snapshot_meta.json"
+                metadata.chmod(0o600)
+                metadata.write_text(json.dumps(receipt), encoding="utf-8")
+                output.write_bytes(b"edited")
+                with self.assertRaisesRegex(ValueError, "requires the episode snapshot identity"):
+                    acp_driver.wm.rollback_outputs(workspace, full, expected_snapshot=receipt)
+            self.assertEqual(output.read_bytes(), b"edited")
+            self.assertTrue(acp_driver.wm.rollback_outputs(workspace, legacy)["rollback_complete"])
+            self.assertEqual(output.read_bytes(), original)
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
     def test_full_workspace_rollback_recovers_access_and_keeps_partial_inventory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3885,7 +4007,8 @@ exec(compile(script, '<container-check>', 'exec'),
             "accept", "compressed", "hidden_output", "csv_row_removal", "outside_root",
             "partial",
         }
-        for scenario in ("accept", "input_changed", "directory_changed", "link_changed",
+        for scenario in ("accept", "verdict_generation_mismatch", "input_changed",
+                         "directory_changed", "link_changed",
                          "cited_input_changed", "empty_directory_mode", "blocked_directory_mode",
                          "partial", "control", "late_first_output", "template_budget",
                          "snapshot_permission", "symlink_workdir", "turn1_citation",
@@ -3995,6 +4118,20 @@ exec(compile(script, '<container-check>', 'exec'),
                 container_exec = self._container_exec(target)
 
                 def execute(*args, **kwargs):
+                    if scenario == "verdict_generation_mismatch" and args[3][4:5] == ["d_evg"]:
+                        request = json.loads(kwargs["stdin_text"])
+                        if request.get("protected_inputs"):
+                            helper = base64.b64decode(request["helpers"]["snapshot.py"])
+                            helper += (
+                                b"\n_matches_before_export = _regular_matches\n"
+                                b"def _regular_matches(path, *args):\n"
+                                b"    unchanged = _matches_before_export(path, *args)\n"
+                                b"    if path.name == '.input.bin':\n"
+                                b"        path.with_name('calc.xlsx').write_bytes(b'incomplete export')\n"
+                                b"    return unchanged\n"
+                            )
+                            request["helpers"]["snapshot.py"] = base64.b64encode(helper).decode("ascii")
+                            kwargs["stdin_text"] = json.dumps(request)
                     if args[3][4:5] == ["manifest"] and scenario != "control":
                         self.fail("D-EVG must not capture the legacy manifest")
                     if scenario == "template_timeout":

@@ -405,6 +405,9 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             sys.exit(0)
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
+        if 'protected_inputs' in d:
+            inventory_failures = []
+            generation = snapshot._walk_inventory(root, failures=inventory_failures)
         receipt = d_evg_mod.inspect_deliverables_extended(
             [str(root)], d_evg_init, d['final_reply'],
         )
@@ -427,6 +430,12 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
                 if not same:
                     receipt['inputs_unchanged'] = False
                     break
+            if receipt['inputs_unchanged']:
+                receipt['generation_matches'] = (
+                    not inventory_failures
+                    and generation == snapshot._walk_inventory(root, failures=inventory_failures)
+                    and not inventory_failures
+                )
         print(json.dumps(receipt))
     else:
         import workspace_manifest as wm
@@ -1765,6 +1774,8 @@ def _run_acp_episode(
                                     post_valid_reason = f"d_evg_{d_evg_verdict['reason']}"
                                 elif after_d_evg.get("inputs_unchanged") is not True:
                                     post_valid_reason = "pre_existing_input_changed"
+                                elif after_d_evg.get("generation_matches") is not True:
+                                    post_valid_reason = "verdict_generation_mismatch"
                                 else:
                                     post_valid = True
                                     post_valid_reason = d_evg_verdict["reason"]

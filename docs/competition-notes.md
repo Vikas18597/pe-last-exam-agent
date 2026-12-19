@@ -378,11 +378,12 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   fixing one member can count as progress while another remains unreadable.
   It checks workbook part
   readability even when workbook XML is invalid or declares an unsupported
-  encoding, retains verified sheet defects, and binds unresolved
-  workbook integrity findings to the inspected bytes.
+  encoding. It counts unreadable workbook parts separately and still checks
+  independent worksheet cells when the shared-string table is malformed.
   Files and archive members beyond the shared read limits are unverified
   without suppressing verified sibling defects. The exact defect identity
   budget also marks inspection incomplete without dropping the total count.
+  The bounded display gives concrete defects priority over unverified notices.
   Only concrete defects admit repair. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
   snapshots regular file bytes, file and directory modes, and symlink targets, including
@@ -401,7 +402,11 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   missing-file citations, deleting sheets or emptying populated worksheets,
   leaving an artifact unverified, or changing pre-repair inputs, including
   empty directories and unchanged inputs inspected only because a summary cited
-  them. Reinspection includes exact paths and explicit
+  them. [Stage-2](../harness/agent.py) and [ACP](../tools/acp/acp_single_session_driver.py)
+  also recheck the full workspace generation after checking protected inputs
+  and reject the repair if it changed during or after reinspection.
+  [ACP full-workspace rollback](../tools/acp/workspace_manifest.py) requires
+  the episode snapshot identity. Reinspection includes exact paths and explicit
   `archive.zip::member` references under canonical workspace roots from
   both summaries, distinguishing unreadable archives from confirmed missing
   members and preserving spaces and colons in quoted POSIX paths. Explicitly
