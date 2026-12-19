@@ -266,8 +266,6 @@ class Agent:
         try:
             inventory = await self.gate_bridge.list_workspace_files(self.session, deadline=deadline)
             regular = {p for p, kind in inventory.items() if kind == "file"}
-            if not set(checked_files) <= regular:
-                raise ValueError("deliverable inventory changed before capture")
             snap = await snapshot_via_session(
                 self.session, sorted(regular), allowed_roots=roots,
                 pre_repair_inventory=inventory, deadline=deadline,

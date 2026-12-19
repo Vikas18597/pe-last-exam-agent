@@ -378,15 +378,18 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   inventory, and capture share the Stage-2 pre-wrap-up deadline.
   [Snapshot reads](../harness/snapshot.py) reject a file that changes while its
   bytes are captured.
-  It skips repair if capture fails or leaves too little time. It keeps at most
+  It skips repair if capture fails, the
+  [visible files or absent citations change](../harness/d_evg.py), or too little
+  time remains. It keeps at most
   one repair, and only if defects strictly decrease without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
   members or corrupting their previously readable bytes, dropping unresolved
   missing-file citations, emptying populated workbooks,
   leaving an artifact unverified, or changing pre-repair inputs, including
   empty directories. Reinspection includes exact paths and explicit
-  `archive.zip::member` references from both summaries. The comparison uses full defect
-  attribution, independent of the prompt display limit. On rejection it
+  `archive.zip::member` references from both summaries, distinguishing unreadable
+  archives from confirmed missing members. The comparison uses exact defect
+  locations and occurrence counts, independent of the prompt display limit. On rejection it
   leaves matching files in place and restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
   symlinks in container file operations, then compares complete inventories.

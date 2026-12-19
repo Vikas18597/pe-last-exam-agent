@@ -17,7 +17,7 @@ import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import queue
 import shutil
 import subprocess
@@ -305,7 +305,10 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     }
     if 'd_evg.py' in helpers:
         import d_evg as d_evg_mod
-        d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
+        try:
+            d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
+        except d_evg_mod._BoundedReadError:
+            d_evg_init = None
         d_evg_init_bytes = (json.dumps(d_evg_init) + '\n').encode('utf-8')
         out['d_evg_initial_snapshot_b64'] = base64.b64encode(d_evg_init_bytes).decode('ascii')
     print(json.dumps(out))
@@ -367,6 +370,10 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         import d_evg as d_evg_mod
         import workspace_manifest as wm
         d_evg_init = json.loads((stage / '.fm_d_evg_initial_snapshot.json').read_text(encoding='utf-8'))
+        if d_evg_init is None:
+            print(json.dumps({'findings': [], 'total_findings': 0, 'gate_error': None,
+                              'skipped': 'snapshot_unavailable'}))
+            sys.exit(0)
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
         receipt = d_evg_mod.inspect_deliverables_extended(
@@ -488,6 +495,8 @@ def should_trigger_d_evg(
         return False, f"insufficient_time_left:{time_left_s:.1f}s"
     if d_evg_result.get("gate_error"):
         return False, "d_evg_gate_error"
+    if d_evg_result.get("skipped"):
+        return False, d_evg_result["skipped"]
     findings = d_evg_result["repair_findings"]
     if not findings:
         return False, "no_d_evg_defects"
@@ -1596,14 +1605,13 @@ def _run_acp_episode(
                             assert interlude_d_evg is not None
                             deliverables = set(interlude_d_evg["deliverables"])
                             required |= deliverables
+                            workspace = snapshot_meta["workspace_real"]
+                            root = (PurePosixPath if workspace.startswith("/") else PureWindowsPath)(workspace)
                             covered = required <= captured and d_evg.captured_generation_matches(
                                 interlude_d_evg,
                                 {
-                                    path: record
-                                    for path, rel in zip(interlude_d_evg["checked_files"],
-                                                         interlude_d_evg["deliverables"])
+                                    str(root / record["relpath"]): record
                                     for record in snapshot_meta["snapshotted_outputs"]
-                                    if record["relpath"] == rel
                                 },
                             )
                             protected_inputs = [
@@ -1918,6 +1926,7 @@ def _run_acp_episode(
                     else None
                 ),
                 "before_gate_error": bool(interlude_d_evg and interlude_d_evg.get("gate_error")),
+                "before_skipped": interlude_d_evg.get("skipped") if interlude_d_evg else None,
                 "after_findings_count": (
                     after_d_evg.get("total_findings")
                     if after_d_evg is not None

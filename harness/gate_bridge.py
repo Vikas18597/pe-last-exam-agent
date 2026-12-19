@@ -15,7 +15,7 @@ import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness import d_evg, pre_exit_gate
-from harness.snapshot import _PATH_SCRIPT
+from harness.snapshot import RELAY_MAX_ARG_BYTES, _PATH_SCRIPT
 import protocol
 import taskbridge
 
@@ -24,7 +24,6 @@ D_EVG_PATH = Path(__file__).resolve().parent / "d_evg.py"
 PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
 )
-RELAY_MAX_ARG_BYTES = 100_000
 METADATA_PAGE_BYTES = 64_000
 MAX_METADATA_PAGES = 256
 CHUNK_RAW_BYTES = 72_000
@@ -573,7 +572,7 @@ class PreExitGateBridge:
                     raw = await session.read_file(fp)
             except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
                 raise
-            except OSError as exc:
+            except (OSError, taskbridge.TaskError) as exc:
                 raise _WorkspaceReadError("workspace file read failed") from exc
             if len(raw) != size:
                 raise _WorkspaceReadError("workspace file changed during read")
@@ -602,7 +601,7 @@ class PreExitGateBridge:
                 )
             except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
                 raise
-            except RuntimeError as exc:
+            except (RuntimeError, OSError, taskbridge.TaskError) as exc:
                 raise _WorkspaceReadError("workspace file read failed") from exc
             data_b64 = page.get("data_b64")
             encoding = page.get("encoding")

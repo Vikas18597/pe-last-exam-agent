@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-3 verification parity and repair integrity).**
+**Last updated: 2026-12-19 (Wave 20 PR-3 repair admission and defect identity).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -466,3 +466,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   and checks readable structured ZIP members even when a sibling fails CRC.
   Exact citations, shared read limits, stable snapshot reads, and deadline
   checks through worker startup close the remaining repair admission gaps.
+- 2026-12-19: Wave 20 PR-3 review binds the visible workspace and absent
+  citations at capture, compares exact defect locations, and preserves verified
+  findings on a file-read failure. ACP skips D-EVG when its initial template
+  budget is exceeded without blocking Turn 1.

@@ -615,6 +615,43 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(result["findings"], ["MISSING_OR_EMPTY: /app/bundle.zip::report.xlsx"])
 
+    async def test_citations_distinguish_empty_files_and_unverified_archives(self) -> None:
+        for scenario in ("empty", "over_budget", "invalid_archive"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                name = "blank.xlsx" if scenario == "empty" else "bundle.zip"
+                artifact = root / name
+                with artifact.open("wb") as stream:
+                    if scenario == "over_budget":
+                        stream.truncate(65 * 1024 * 1024)
+                    elif scenario == "invalid_archive":
+                        stream.write(b"not a ZIP package")
+                if scenario == "over_budget":
+                    with zipfile.ZipFile(artifact, "a") as archive:
+                        archive.writestr("report.xlsx", _valid_xlsx_bytes())
+                bridge, session = PreExitGateBridge(), _DiskSession(root)
+                stage2_snapshot = await bridge.snapshot(session, strict=True)
+                local_snapshot = d_evg.snapshot_workspace([str(root)])
+                (root / "valid.xlsx").write_bytes(_valid_xlsx_bytes())
+                member = "" if scenario == "empty" else "report.xlsx"
+                citation = f"/app/{name}" + (f"::{member}" if member else "")
+                reply = f"Included `{citation}`."
+                stage2 = await bridge.inspect_d_evg(session, stage2_snapshot, reply)
+                with patch.object(d_evg, "_citations", return_value={(str(artifact), member)}):
+                    local = d_evg.inspect_deliverables_extended([str(root)], local_snapshot, reply)
+                for result in (stage2, local):
+                    self.assertIsNone(result["gate_error"])
+                    if scenario == "empty":
+                        self.assertEqual(len(result["repair_findings"]), 1)
+                        self.assertTrue(result["repair_findings"][0].startswith("MISSING_OR_EMPTY:"))
+                        self.assertFalse(result["inspection_incomplete"])
+                    else:
+                        self.assertTrue(result["inspection_incomplete"])
+                        self.assertFalse(any(f.startswith("MISSING_OR_EMPTY:") for f in result["findings"]))
+                        self.assertTrue(any(f.startswith("UNVERIFIED_ZIP_CITATION:") for f in result["findings"]))
+                        if scenario == "over_budget":
+                            self.assertEqual(result["repair_findings"], [])
+
     async def test_initial_template_order_matches_global_lexical_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1338,10 +1375,7 @@ class DEvgUnitTests(unittest.TestCase):
 
     def test_compare_repair_outcome_monotonic_rules(self) -> None:
         before = {
-            "defects": [
-                "XLSX_DEFECT: /app/calc.xlsx!Sheet1!B2 (formula error #DIV/0!)",
-                "XLSX_DEFECT: /app/calc.xlsx!Sheet1!B3 (formula error #REF!)",
-            ],
+            "defect_counts": {"B2 error": 1, "B3 error": 1},
             "total_findings": 2,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/calc.xlsx"],
@@ -1351,7 +1385,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 1. All defects resolved -> accept
         clean = {
-            "defects": [],
+            "defect_counts": {},
             "total_findings": 0,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": [],
@@ -1364,7 +1398,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 2. Strict improvement (2 -> 1) without regressing clean file -> accept
         partial_fix = {
-            "defects": ["XLSX_DEFECT: /app/calc.xlsx!Sheet1!B3 (formula error #REF!)"],
+            "defect_counts": {"B3 error": 1},
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/calc.xlsx"],
@@ -1383,7 +1417,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 4. Regression on previously clean /app/summary.json even though count dropped 2 -> 1 -> reject
         regressed = {
-            "defects": ["INVALID_JSON: /app/summary.json (Expecting value)"],
+            "defect_counts": {"invalid JSON": 1},
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/summary.json"],
@@ -1397,7 +1431,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 5. Previously valid deliverable vanished even when after findings == 0 -> reject
         vanished = {
-            "defects": [],
+            "defect_counts": {},
             "total_findings": 0,
             "checked_files": ["/app/calc.xlsx"],
             "defective_files": [],
@@ -1411,7 +1445,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 6. Previously valid deliverable emptied to 0 bytes -> reject
         emptied = {
-            "defects": ["MISSING_OR_EMPTY: /app/summary.json"],
+            "defect_counts": {"empty JSON": 1},
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/summary.json"],
@@ -1443,6 +1477,48 @@ class DEvgUnitTests(unittest.TestCase):
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                              "new_defects_introduced")
 
+    def test_repair_cannot_move_a_defect_to_a_colliding_display_location(self) -> None:
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def inspect(data):
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("results.json", data)
+                    else:
+                        (root / "results.json").write_text(data, encoding="utf-8")
+                    return d_evg.inspect_deliverables_extended([str(root)])
+
+                before = inspect('{"a.b":"TODO","x":"TODO"}')
+                partial = inspect('{"a.b":"TODO","x":1}')
+                moved = inspect('{"a":{"b":"TODO"},"x":1}')
+                self.assertEqual(partial["findings"], moved["findings"])
+                self.assertTrue(d_evg.compare_repair_outcome(before, partial)["accepted"])
+                self.assertEqual(d_evg.compare_repair_outcome(before, moved)["reason"],
+                                 "new_defects_introduced")
+
+    def test_blank_inline_string_is_valid_but_not_populated(self) -> None:
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                blank = {"t": "inlineStr"}
+
+                def inspect(rows):
+                    raw = _build_xlsx_bytes([("S", rows)])
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("calc.xlsx", raw)
+                    else:
+                        (root / "calc.xlsx").write_bytes(raw)
+                    return d_evg.inspect_deliverables_extended([str(root)])["findings"]
+
+                self.assertEqual(inspect([[{"v": "1"}], [blank]]), [])
+                self.assertTrue(inspect([[blank]])[0].startswith("EMPTY_XLSX:"))
+                for payload in ("f", "v"):
+                    self.assertTrue(inspect([[{"v": "1"}], [{**blank, payload: "1"}]])[0]
+                                    .startswith("INVALID_XLSX:"))
+
     def test_captured_generation_must_match_inspected_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1471,6 +1547,46 @@ class DEvgUnitTests(unittest.TestCase):
 
 
 class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_evaluator_chunk_reply_preserves_workbook_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            client = ScriptedModelClient([
+                make_tool_reply([
+                    ("solve", "bash", {"command": "WRITE_B64 /app/calc.xlsx "
+                                       + base64.b64encode(_div0_xlsx_bytes()).decode("ascii")}),
+                    ("csv", "write_file", {"path": "/app/results.csv", "content": "a,b\n2,3\n"}),
+                ]),
+                make_text_reply("Original summary"),
+                make_text_reply("Retry summary"),
+            ])
+            evaluator = _WorkspaceMockEvaluator(root)
+            handle = evaluator._handle_exec
+            rejected = False
+
+            def reject_chunk(msg):
+                nonlocal rejected
+                cmd = msg["command"]
+                if cmd.startswith("PY=") and (root / "calc.xlsx").exists():
+                    request = json.loads(shlex.split(cmd.split(" && ", 1)[1])[-1])
+                    if request.get("path") == "/app/results.csv" and "source_length" in request:
+                        rejected = True
+                        return {"ok": False, "error": "could not read content chunk"}
+                return handle(msg)
+
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            try:
+                with patch.object(evaluator, "_handle_exec", side_effect=reject_chunk):
+                    await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertTrue(rejected)
+            self.assertTrue(any("codes=UNVERIFIED_STRUCTURED_INPUT,XLSX_DEFECT" in line
+                                for line in evaluator.logs), evaluator.logs)
+
     async def test_repair_preserves_cited_only_scope_and_input_directories(self) -> None:
         for remove_input in (False, True):
             with self.subTest(remove_input=remove_input), tempfile.TemporaryDirectory() as tmp:
@@ -1543,6 +1659,39 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((root / "calc.xlsx").read_bytes(), clean)
             self.assertIn("d_evg: reason=snapshot_unavailable repair_skipped=true rollback=false",
                           evaluator.logs)
+
+    async def test_repair_skipped_when_absence_changes_before_capture(self) -> None:
+        for cited in (False, True):
+            with self.subTest(cited=cited), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if cited:
+                    (root / ".results").mkdir()
+                    artifact = root / ".results" / "report.xlsx"
+                    original = "Included `/app/.results/report.xlsx`."
+                else:
+                    artifact = root / "report.xlsx"
+                    original = "Export is ready."
+                client = ScriptedModelClient([make_text_reply(original)])
+                gate = PreExitGateBridge()
+                inventory = gate.list_workspace_files
+
+                async def finish_background_export(session, **kwargs):
+                    artifact.write_bytes(_valid_xlsx_bytes())
+                    return await inventory(session, **kwargs)
+
+                server, url = await _start_serve_ws(client, env={"HARNESS_D_EVG": "true"}, gate=gate)
+                try:
+                    with patch.object(gate, "list_workspace_files", side_effect=finish_background_export):
+                        evaluator = _WorkspaceMockEvaluator(root)
+                        done = await evaluator.run_task(url, "Build calc")
+                finally:
+                    server.close()
+                    await server.wait_closed()
+                self.assertEqual(len(client.requests), 1)
+                self.assertEqual(done["final_message"], original)
+                self.assertTrue(artifact.exists())
+                self.assertIn("d_evg: reason=snapshot_unavailable repair_skipped=true rollback=false",
+                              evaluator.logs)
 
     async def test_repair_cannot_drop_unresolved_citation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2210,7 +2359,7 @@ exec(compile(script, '<container-check>', 'exec'),
             acp_driver.should_trigger_d_evg(report, {"inventory_complete": True}, 1000.0),
             (False, "d_evg_gate_error"),
         )
-        before = {"defects": ["X"], "total_findings": 1, "file_sizes": {}, "defective_files": [],
+        before = {"defect_counts": {"X": 1}, "total_findings": 1, "file_sizes": {}, "defective_files": [],
                   "gate_error": None}
         self.assertTrue(d_evg.compare_repair_outcome(before, report)["should_rollback"])
 
@@ -2289,7 +2438,8 @@ exec(compile(script, '<container-check>', 'exec'),
         fixed = {"v": "42"}
         broken, partial, valid = workbook(error, error), workbook(fixed, error), workbook(fixed, fixed)
         resolve_helper = acp_driver._resolve_helper_file
-        for scenario in ("accept", "input_changed", "directory_changed", "link_changed", "readiness_failed", "control"):
+        for scenario in ("accept", "input_changed", "directory_changed", "link_changed",
+                         "readiness_failed", "control", "late_first_output", "template_budget"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "container-tmp"
@@ -2306,10 +2456,15 @@ exec(compile(script, '<container-check>', 'exec'),
                     except OSError as exc:
                         self.skipTest(str(exc))
                 input_inode = (ws / ".input.bin").stat().st_ino
+                if scenario == "template_budget":
+                    for index in range(65):
+                        with (ws / f"template-{index}.csv").open("wb") as stream:
+                            stream.truncate(2 * 1024 * 1024)
 
                 def on_turn(turn):
                     if turn == 1:
-                        (ws / "calc.xlsx").write_bytes(broken)
+                        if scenario != "late_first_output":
+                            (ws / "calc.xlsx").write_bytes(broken)
                     else:
                         (ws / "calc.xlsx").write_bytes(partial if scenario == "readiness_failed" else valid)
                         if scenario == "input_changed":
@@ -2329,6 +2484,13 @@ exec(compile(script, '<container-check>', 'exec'),
 
                 _FakeACPClient.on_turn = on_turn
                 _FakeACPClient.prompts_sent = []
+                container_exec = self._container_exec(target)
+
+                def execute(*args, **kwargs):
+                    if scenario == "late_first_output" and args[3][4:5] == ["snapshot"]:
+                        (ws / "calc.xlsx").write_bytes(valid)
+                    return container_exec(*args, **kwargs)
+
                 with (
                     patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
                     patch.object(acp_driver, "_resolve_helper_file", side_effect=lambda name: (
@@ -2337,7 +2499,7 @@ exec(compile(script, '<container-check>', 'exec'),
                     )),
                     patch.object(acp_driver, "get_personal_token", return_value="tok"),
                     patch.object(acp_driver, "ACPClient", _FakeACPClient),
-                    patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)) as docker,
+                    patch.object(acp_driver, "_docker_exec_in_task", side_effect=execute) as docker,
                     patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(root / "rollback")),
                 ):
                     receipt = acp_driver.run_acp_episode(
@@ -2345,6 +2507,18 @@ exec(compile(script, '<container-check>', 'exec'),
                         mode="control" if scenario == "control" else "d_evg", model="m1",
                         wall_clock_cap_s=3600.0, out_receipt_path=root / "receipt.json",
                     )
+                if scenario in ("late_first_output", "template_budget"):
+                    self.assertEqual(receipt["turn1"]["status"], "ok")
+                    self.assertEqual(_FakeACPClient.prompts_sent, ["Solve task"])
+                    self.assertFalse(receipt["turn2"]["executed"])
+                    self.assertEqual(receipt["interlude"]["trigger_reason"], "snapshot_unavailable")
+                    if scenario == "template_budget":
+                        self.assertEqual(receipt["d_evg"]["before_skipped"], "snapshot_unavailable")
+                    else:
+                        self.assertEqual(receipt["d_evg"]["before_findings_count"], 1)
+                        self.assertEqual((ws / "calc.xlsx").read_bytes(), valid)
+                        self.assertFalse((root / "rollback").exists())
+                    continue
                 if scenario == "control":
                     self.assertFalse(receipt["turn2"]["executed"])
                     self.assertNotIn("d_evg", receipt)
