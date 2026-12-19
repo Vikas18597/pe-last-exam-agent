@@ -14,14 +14,6 @@ DEFAULT_WRAP_UP_SEC = 240.0
 DEFAULT_EXEC_TIMEOUT_SEC = 120
 DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
 
-_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
-
-
-def _parse_bool_env(raw: str | None) -> bool:
-    if raw is None:
-        return False
-    return raw.strip().lower() in _TRUTHY_VALUES
-
 
 def _parse_context_budget(raw: str | None) -> int:
     if raw is None or not raw.strip():
@@ -61,15 +53,9 @@ class Settings:
         return cls(
             model=model,
             effort=effort,
-            enable_overflow_elision=_parse_bool_env(
-                env.get("HARNESS_OVERFLOW_ELISION")
-            ),
-            enable_surgical_tools=_parse_bool_env(
-                env.get("HARNESS_SURGICAL_TOOLS")
-            ),
-            enable_time_pacing=_parse_bool_env(
-                env.get("HARNESS_TIME_PACING")
-            ),
+            enable_overflow_elision=env.get("HARNESS_OVERFLOW_ELISION") == "true",
+            enable_surgical_tools=env.get("HARNESS_SURGICAL_TOOLS") == "true",
+            enable_time_pacing=env.get("HARNESS_TIME_PACING") == "true",
             context_budget_tokens=_parse_context_budget(
                 env.get("HARNESS_CONTEXT_BUDGET_TOKENS")
             ),

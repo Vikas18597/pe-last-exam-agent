@@ -253,31 +253,25 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
         from_empty = Settings.from_env({})
         self.assertEqual(from_empty, defaults)
 
-        for raw in ("1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " true "):
-            with self.subTest(truthy=raw):
-                s = Settings.from_env(
-                    {
-                        "HARNESS_OVERFLOW_ELISION": raw,
-                        "HARNESS_SURGICAL_TOOLS": raw,
-                        "HARNESS_TIME_PACING": raw,
-                    }
-                )
-                self.assertTrue(s.enable_overflow_elision)
-                self.assertTrue(s.enable_surgical_tools)
-                self.assertTrue(s.enable_time_pacing)
-
-        for raw in ("0", "false", "FALSE", "no", "off", "", "   ", "2", "enabled"):
-            with self.subTest(falsy=raw):
-                s = Settings.from_env(
-                    {
-                        "HARNESS_OVERFLOW_ELISION": raw,
-                        "HARNESS_SURGICAL_TOOLS": raw,
-                        "HARNESS_TIME_PACING": raw,
-                    }
-                )
-                self.assertFalse(s.enable_overflow_elision)
-                self.assertFalse(s.enable_surgical_tools)
-                self.assertFalse(s.enable_time_pacing)
+        for enabled, values in (
+            (True, ("true",)),
+            (False, (
+                "1", "TRUE", "True", "yes", "YES", "on", "ON", " true ",
+                "0", "false", "FALSE", "no", "off", "", "   ", "2", "enabled",
+            )),
+        ):
+            for raw in values:
+                with self.subTest(raw=raw):
+                    s = Settings.from_env(
+                        {
+                            "HARNESS_OVERFLOW_ELISION": raw,
+                            "HARNESS_SURGICAL_TOOLS": raw,
+                            "HARNESS_TIME_PACING": raw,
+                        }
+                    )
+                    self.assertIs(s.enable_overflow_elision, enabled)
+                    self.assertIs(s.enable_surgical_tools, enabled)
+                    self.assertIs(s.enable_time_pacing, enabled)
 
         tuned = Settings.from_env(
             {
@@ -383,6 +377,28 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_serve_does_not_advertise_surgical_tools_for_noncanonical_flag(self) -> None:
+        async def scenario() -> None:
+            client = ScriptedModelClient([make_text_reply("Done.")])
+            gate = PreExitGateBridge()
+            gate.snapshot = AsyncMock(return_value={})
+            gate.inspect = AsyncMock(return_value=(True, [], None, {}))
+            server, url = await _run_server(
+                client, gate=gate, env={"HARNESS_SURGICAL_TOOLS": "ON"}
+            )
+            try:
+                result = await MockEvaluator().run_task(url, "Check available tools")
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(
+                    [t["function"]["name"] for t in client.requests[0]["tools"]],
+                    ["bash", "read_file", "write_file"],
+                )
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(scenario())
+
 
 class ContextElisionTests(unittest.TestCase):
     def test_proactive_stage_thresholds_and_error_detection(self) -> None:
@@ -427,11 +443,10 @@ class ContextElisionTests(unittest.TestCase):
         tool_contents_1 = [m["content"] for m in stage1_msgs if m["role"] == "tool"]
         # Turn 0 (newest error) preserved
         self.assertNotIn(ELIDED_MARKER, tool_contents_1[0])
-        # Turn 1 (write_file > 500 chars, older than last 4) elided with tool name, path hint, orig_chars, and marker
+        # Turn 1 (write_file > 500 chars, older than last 4) loses its body and path hint
         self.assertIn(ELIDED_MARKER, tool_contents_1[1])
         self.assertIn("tool=write_file", tool_contents_1[1])
-        self.assertIn("path=/app/model.py", tool_contents_1[1])
-        self.assertIn("orig_chars=", tool_contents_1[1])
+        self.assertNotIn("/app/model.py", tool_contents_1[1])
         self.assertNotIn("spoof", tool_contents_1[1])
         # Turn 2 (short < 500 chars) preserved at Stage 1
         self.assertNotIn(ELIDED_MARKER, tool_contents_1[2])
@@ -458,7 +473,7 @@ class ContextElisionTests(unittest.TestCase):
         self.assertIn(ELIDED_MARKER, tool_contents_2[1])
         self.assertIn(ELIDED_MARKER, tool_contents_2[3])
         self.assertIn("tool=edit_file", tool_contents_2[3])
-        self.assertIn("path=/app/result.json", tool_contents_2[3])
+        self.assertNotIn("/app/result.json", tool_contents_2[3])
         self.assertIn(ELIDED_MARKER, tool_contents_2[4])
         self.assertNotIn(ELIDED_MARKER, tool_contents_2[5])
         self.assertNotIn(ELIDED_MARKER, tool_contents_2[6])
@@ -566,7 +581,7 @@ class ContextElisionTests(unittest.TestCase):
             gate.inspect = AsyncMock(return_value=(True, [], None, {}))
             server, url = await _run_server(
                 client, gate=gate,
-                env={**_OVERFLOW_ENV, "HARNESS_SURGICAL_TOOLS": "1", "HARNESS_TIME_PACING": "yes"},
+                env={**_OVERFLOW_ENV, "HARNESS_SURGICAL_TOOLS": "true", "HARNESS_TIME_PACING": "true"},
             )
             try:
                 ev = MockEvaluator(
@@ -784,7 +799,15 @@ class ContextElisionTests(unittest.TestCase):
                     for m in client.requests[7]["messages"]
                     if m["role"] == "tool"
                 }
-                self.assertIn(ELIDED_MARKER, req7_tools["p_old"])
+                compacted = req7_tools["p_old"]
+                original = next(
+                    m["content"]
+                    for m in client.requests[6]["messages"]
+                    if m.get("tool_call_id") == "p_old"
+                )
+                self.assertIn(ELIDED_MARKER, compacted)
+                self.assertNotIn("echo old_big_output", compacted)
+                self.assertNotIn(str(len(original)), compacted)
                 self.assertNotIn(ELIDED_MARKER, req7_tools["p1"])  # error preserved!
                 self.assertNotIn(ELIDED_MARKER, req7_tools["p5"])
 
@@ -1146,7 +1169,7 @@ class SurgicalToolsTests(unittest.TestCase):
             gate.inspect = AsyncMock(return_value=(True, [], None, {}))
             server, url = await _run_server(
                 client, gate=gate,
-                env={"HARNESS_SURGICAL_TOOLS": "ON", "HARNESS_TIME_PACING": "true"},
+                env={"HARNESS_SURGICAL_TOOLS": "true", "HARNESS_TIME_PACING": "true"},
             )
             try:
                 ev = MockEvaluator(

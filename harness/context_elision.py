@@ -39,7 +39,6 @@ STAGE_1_SHORT_CHARS = 500
 STAGE_1_KEEP_ERRORS = 2
 STAGE_2_KEEP_ERRORS = 1
 
-MAX_HINT_CHARS = 80
 MAX_KNOWN_FILES_CHARS = 512
 ELIDED_MARKER = "elided; re-read with read_file if needed"
 KNOWN_FILES_MARKER = "[known_files:"
@@ -87,7 +86,6 @@ class ElisionState:
 @dataclass(frozen=True)
 class _ToolCallMeta:
     tool_name: str
-    hint: str
     turn_index: int
 
 
@@ -152,49 +150,6 @@ def is_error_tool_output(content: Any) -> bool:
     return False
 
 
-def _parse_call_args(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return {}
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
-
-
-def _extract_hint(tool_name: str, args: dict[str, Any]) -> str:
-    if tool_name in ("read_file", "write_file", "edit_file"):
-        path = args.get("path")
-        if isinstance(path, str) and path.strip():
-            cleaned = path.strip()
-            if len(cleaned) > MAX_HINT_CHARS:
-                cleaned = cleaned[: MAX_HINT_CHARS - 3] + "..."
-            return f"path={cleaned}"
-    elif tool_name == "bash":
-        cmd = args.get("command")
-        if isinstance(cmd, str) and cmd.strip():
-            first = " ".join(cmd.strip().splitlines()[0].split())
-            if len(first) > MAX_HINT_CHARS:
-                first = first[: MAX_HINT_CHARS - 3] + "..."
-            return f"cmd={first}"
-    return ""
-
-
-def _build_placeholder(
-    tool_name: str,
-    hint: str,
-    orig_chars: int,
-) -> str:
-    parts = [f"tool={tool_name}"]
-    if hint:
-        parts.append(hint)
-    parts.append(f"orig_chars={orig_chars}")
-    return f"[{' '.join(parts)}; {ELIDED_MARKER}]"
-
-
 def _scan_history(
     messages: list[dict[str, Any]],
 ) -> list[tuple[int, _ToolCallMeta]]:
@@ -220,12 +175,9 @@ def _scan_history(
                     if not isinstance(fn, dict):
                         continue
                     tool_name = str(fn.get("name") or "unknown")
-                    args = _parse_call_args(fn.get("arguments"))
-                    hint = _extract_hint(tool_name, args)
                     if call_id:
                         call_meta[call_id] = _ToolCallMeta(
                             tool_name=tool_name,
-                            hint=hint,
                             turn_index=turn_idx,
                         )
         elif role == "tool":
@@ -280,7 +232,7 @@ def elide_messages_in_place(
         if msg_idx not in state.elided_indices:
             if stage == 1 and len(content) < STAGE_1_SHORT_CHARS:
                 continue
-            placeholder = _build_placeholder(meta.tool_name, meta.hint, len(content))
+            placeholder = f"[tool={meta.tool_name}; {ELIDED_MARKER}]"
             if len(placeholder) >= len(content):
                 if stage == 1:
                     continue
