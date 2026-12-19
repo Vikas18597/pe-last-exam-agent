@@ -87,6 +87,53 @@ BASE_TOOLS: tuple[dict[str, Any], ...] = (
     ),
 )
 
+SURGICAL_BASE_TOOLS: tuple[dict[str, Any], ...] = (
+    BASE_TOOLS[0],
+    _tool(
+        "read_file",
+        "Read a text file, optionally specifying an inclusive 1-indexed line"
+        " range (start_line, end_line).",
+        {
+            "path": {"type": "string"},
+            "start_line": {
+                "type": "integer",
+                "description": "Optional 1-indexed inclusive start line.",
+            },
+            "end_line": {
+                "type": "integer",
+                "description": "Optional 1-indexed inclusive end line.",
+            },
+        },
+        ["path"],
+    ),
+    BASE_TOOLS[2],
+    _tool(
+        "edit_file",
+        "Apply an exact-match text replacement to an existing file without"
+        " rewriting the whole file. Fails without modifying the file if the"
+        " actual match count does not satisfy expected_count.",
+        {
+            "path": {"type": "string"},
+            "old_str": {
+                "type": "string",
+                "description": "Non-empty exact substring to replace.",
+            },
+            "new_str": {
+                "type": "string",
+                "description": "Replacement text.",
+            },
+            "expected_count": {
+                "type": "integer",
+                "description": (
+                    "Exact expected match count (default 1; 0 replaces all"
+                    " occurrences and requires at least 1 match)."
+                ),
+            },
+        },
+        ["path", "old_str", "new_str"],
+    ),
+)
+
 MCP_TOOLS: tuple[dict[str, Any], ...] = (
     _tool(
         "mcp_list_tools",
@@ -131,15 +178,22 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
 class ToolRunner:
     """Executes tool calls against a `taskbridge.Session` with stable schemas."""
 
-    def __init__(self, session: Any, exec_timeout_sec: int = 120):
+    def __init__(
+        self,
+        session: Any,
+        exec_timeout_sec: int = 120,
+        enable_surgical_tools: bool = False,
+    ):
         self.session = session
         self.exec_timeout_sec = exec_timeout_sec
+        self.enable_surgical_tools = bool(enable_surgical_tools)
         self._mcp: dict[str, taskbridge.MCPClient] = {}
         self._schemas = self._build_schemas()
 
     def _build_schemas(self) -> list[dict[str, Any]]:
         servers = getattr(self.session, "mcp_servers", None) or []
-        tools = [copy.deepcopy(t) for t in BASE_TOOLS]
+        base = SURGICAL_BASE_TOOLS if self.enable_surgical_tools else BASE_TOOLS
+        tools = [copy.deepcopy(t) for t in base]
         if servers:
             # Sort server names deterministically so tool definitions stay
             # byte-identical across turns for prompt-prefix caching.
@@ -219,12 +273,69 @@ class ToolRunner:
                 head += f" (timed out after {timeout} s)"
             if result.get("truncated"):
                 head += " (output truncated by the evaluator)"
-            return clip(f"{head}\n{result.get('output', '')}", MAX_BASH_CHARS)
+            body = result.get("output", "")
+            full = f"{head}\n{body}"
+            if not self.enable_surgical_tools:
+                return clip(full, MAX_BASH_CHARS)
+            if len(full) > MAX_BASH_CHARS:
+                notice = (
+                    f"[bash truncated=true total_chars={len(full)} "
+                    f"limit_chars={MAX_BASH_CHARS}]"
+                )
+                prefix = f"{head}\n{notice}\n"
+                body_limit = max(1000, MAX_BASH_CHARS - len(prefix) - 128)
+                return prefix + clip(body, body_limit)
+            if result.get("truncated"):
+                notice = f"[bash truncated=true total_chars={len(full)}]"
+                return f"{head}\n{notice}\n{body}"
+            return full
         if name == "read_file":
-            data = await self.session.read_file(
-                self.resolve(self._text(args, "path"))
+            resolved = self.resolve(self._text(args, "path"))
+            if not self.enable_surgical_tools:
+                data = await self.session.read_file(resolved)
+                return clip(data.decode("utf-8", "replace"), MAX_READ_CHARS)
+            start_line, end_line = _parse_read_range_args(args)
+            data = await self.session.read_file(resolved)
+            return _format_read_file_surgical(
+                resolved,
+                data.decode("utf-8", "replace"),
+                start_line=start_line,
+                end_line=end_line,
             )
-            return clip(data.decode("utf-8", "replace"), MAX_READ_CHARS)
+        if name == "edit_file" and self.enable_surgical_tools:
+            resolved = self.resolve(self._text(args, "path"))
+            old_str = self._text(args, "old_str")
+            if not old_str:
+                raise ValueError("old_str must be non-empty")
+            new_str = self._text(args, "new_str")
+            expected_count = _parse_expected_count(args.get("expected_count"))
+            data = await self.session.read_file(resolved)
+            text = data.decode("utf-8", "replace")
+            actual = text.count(old_str)
+            if expected_count == 0:
+                if actual == 0:
+                    return (
+                        f"error: edit_file found 0 occurrences of old_str in"
+                        f" {resolved} (file unchanged)"
+                    )
+            elif actual != expected_count:
+                return (
+                    f"error: edit_file found {actual} occurrences of old_str in"
+                    f" {resolved}, expected {expected_count} (file unchanged)"
+                )
+            updated = text.replace(old_str, new_str)
+            old_lines = len(text.splitlines())
+            new_lines = len(updated.splitlines())
+            size = await self.session.write_file(resolved, updated)
+            return json.dumps(
+                {
+                    "path": resolved,
+                    "replacements": actual,
+                    "old_lines": old_lines,
+                    "new_lines": new_lines,
+                    "bytes": size,
+                }
+            )
         if name == "write_file":
             path = self.resolve(self._text(args, "path"))
             content = self._text(args, "content")
@@ -262,6 +373,84 @@ class ToolRunner:
                 self._mcp[server] = client
                 return client
         raise ValueError(f"no MCP server named {server!r}")
+
+
+def _parse_optional_line_num(raw: Any, key: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError(f"{key} must be an integer")
+    if raw < 1:
+        raise ValueError(f"{key} must be >= 1")
+    return raw
+
+
+def _parse_read_range_args(
+    args: dict[str, Any],
+) -> tuple[int | None, int | None]:
+    start_line = _parse_optional_line_num(args.get("start_line"), "start_line")
+    end_line = _parse_optional_line_num(args.get("end_line"), "end_line")
+    if start_line is not None and end_line is not None and end_line < start_line:
+        raise ValueError("end_line must be >= start_line")
+    return start_line, end_line
+
+
+def _parse_expected_count(raw: Any) -> int:
+    if raw is None:
+        return 1
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError("expected_count must be an integer")
+    if raw < 0:
+        raise ValueError("expected_count must be >= 0")
+    return raw
+
+
+def _format_read_file_surgical(
+    path: str,
+    text: str,
+    *,
+    start_line: int | None,
+    end_line: int | None,
+) -> str:
+    lines = text.splitlines(keepends=True)
+    total_lines = len(lines)
+
+    if start_line is not None or end_line is not None:
+        if total_lines == 0:
+            return f"[read_file path={path} lines 0-0 of 0 truncated=false]\n"
+        start = 1 if start_line is None else start_line
+        end = total_lines if end_line is None else min(end_line, total_lines)
+        if start > total_lines:
+            return (
+                f"[read_file path={path} lines {start}-{start - 1} of"
+                f" {total_lines} truncated=false (start_line beyond EOF)]\n"
+            )
+        selected = "".join(lines[start - 1 : end])
+        if len(selected) <= MAX_READ_CHARS:
+            header = (
+                f"[read_file path={path} lines {start}-{end} of"
+                f" {total_lines} truncated=false]\n"
+            )
+            return header + selected
+        header = (
+            f"[read_file path={path} lines {start}-{end} of {total_lines}"
+            f" total_chars={len(selected)} truncated=true;"
+            f" inspect smaller slices with"
+            f" read_file(path={path!r}, start_line=..., end_line=...)]\n"
+        )
+        body_limit = max(1000, MAX_READ_CHARS - len(header) - 128)
+        return header + clip(selected, body_limit)
+
+    if len(text) <= MAX_READ_CHARS:
+        return text
+
+    notice = (
+        f"[read_file truncated=true path={path} total_lines={total_lines}"
+        f" total_chars={len(text)}; inspect omitted sections with"
+        f" read_file(path={path!r}, start_line=..., end_line=...)]\n"
+    )
+    body_limit = max(1000, MAX_READ_CHARS - len(notice) - 128)
+    return notice + clip(text, body_limit)
 
 
 def _parse_mcp_list_args(
