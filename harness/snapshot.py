@@ -1,30 +1,24 @@
 """Deterministic, symlink-safe, root-bounded deliverable snapshot and rollback.
 
-Pure Python 3.12 stdlib module providing:
-- Filesystem API (``capture_snapshot`` / ``restore_snapshot``) for local tests,
-  container scripts, and ACP workflows.
-- Protocol/Session API (``snapshot_via_session`` / ``rollback_via_session``) for
-  Stage-2 ``serve.py`` / ``harness/agent.py`` over ``taskbridge.Session``.
+Shared filesystem primitives for ACP and the Stage-2 Session rollback API.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import base64
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 import hashlib
 import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
-import re
 import shlex
-import shutil
 import stat
-import tempfile
 from typing import Any
-
-SNAPSHOT_SCHEMA_VERSION = "devg-snapshot-1.0.0"
+import uuid
 
 MAX_SNAPSHOT_FILE_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_TOTAL_BYTES = 128 * 1024 * 1024
@@ -33,7 +27,7 @@ MAX_SESSION_SNAPSHOT_TOTAL_BYTES = 64 * 1024 * 1024
 HASH_CHUNK_BYTES = 65536
 RELAY_MAX_ARG_BYTES = 100_000
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SESSION_CHUNK_BYTES = 24_000
 
 
 def _stat_kind(st: os.stat_result) -> str:
@@ -68,20 +62,50 @@ def _check_regular(path: Path) -> os.stat_result:
     return st
 
 
-def _open_regular(path: Path):
-    before = _check_regular(path)
+@contextmanager
+def _parent_directory(path: Path, anchor_fd=None):
+    if ".." in path.parts or (anchor_fd is None) != path.is_absolute() or not path.name:
+        raise ValueError("invalid workspace path")
+    if os.name == "nt":
+        _check_parents(path)
+        yield path, None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags) if anchor_fd is None else os.dup(anchor_fd)
+    try:
+        for part in path.parent.parts[int(anchor_fd is None):]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield path.name, fd
+    finally:
+        os.close(fd)
+
+
+def _open_leaf(name, fd, *, writable=False):
+    before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if _stat_kind(before) != "file" or (writable and before.st_nlink != 1):
+        raise ValueError("workspace entry is not a regular file")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NONBLOCK", 0)
-    handle = os.fdopen(os.open(path, flags), "rb")
+    if writable:
+        flags |= os.O_WRONLY
+    handle = os.fdopen(os.open(name, flags, dir_fd=fd), "wb" if writable else "rb")
     current = os.fstat(handle.fileno())
-    if not stat.S_ISREG(current.st_mode) or not os.path.samestat(before, current):
+    if (_stat_kind(current) != "file" or not os.path.samestat(before, current)
+            or (writable and current.st_nlink != 1)):
         handle.close()
         raise ValueError("workspace file changed during open")
     return handle
 
 
-def _read_regular_bounded(path: Path, limit: int) -> bytes:
-    with _open_regular(path) as handle:
+def _open_regular(path: Path, anchor_fd=None):
+    with _parent_directory(path, anchor_fd) as (name, fd):
+        return _open_leaf(name, fd)
+
+
+def _read_regular_bounded(path: Path, limit: int, anchor_fd=None) -> bytes:
+    with _open_regular(path, anchor_fd) as handle:
         if os.fstat(handle.fileno()).st_size > limit:
             raise ValueError("file exceeds read bound")
         raw = handle.read(limit + 1)
@@ -90,9 +114,72 @@ def _read_regular_bounded(path: Path, limit: int) -> bytes:
         return raw
 
 
-_PATH_SCRIPT = "import os, stat\nfrom pathlib import Path\n" + "\n".join(
+def _ensure_directory(path: Path, anchor_fd=None):
+    with _parent_directory(path, anchor_fd) as (name, fd):
+        try:
+            os.mkdir(name, dir_fd=fd)
+        except FileExistsError:
+            if _stat_kind(os.stat(name, dir_fd=fd, follow_symlinks=False)) != "directory":
+                raise ValueError("invalid restore directory")
+
+
+def _remove_entry(path: Path, kind: str):
+    with _parent_directory(path) as (name, fd):
+        try:
+            if _stat_kind(os.stat(name, dir_fd=fd, follow_symlinks=False)) != kind:
+                raise ValueError("workspace entry kind changed")
+            if kind in ("directory", "junction"):
+                os.rmdir(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+def _create_regular(name, fd):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    return os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb")
+
+
+def _replace_leaf(pending, name, fd, expected_sha, expected_size, identity=None):
+    with _open_leaf(pending, fd) as handle:
+        st = os.fstat(handle.fileno())
+        if identity is not None and identity != [st.st_dev, st.st_ino]:
+            raise ValueError("restore staging file changed")
+        if st.st_size != expected_size or hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha:
+            raise ValueError("restore bytes do not match snapshot")
+    if not os.path.samestat(st, os.stat(pending, dir_fd=fd, follow_symlinks=False)):
+        raise ValueError("restore staging file changed")
+    os.replace(pending, name, src_dir_fd=fd, dst_dir_fd=fd)
+    with _open_leaf(name, fd) as handle:
+        if os.fstat(handle.fileno()).st_size != expected_size:
+            raise ValueError("restored file size changed")
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _pending_name(path: Path, token: str, fd):
+    name = ".devg-restore-" + uuid.UUID(hex=token).hex
+    return name if fd is not None else path.with_name(name)
+
+
+def _restore_regular(path: Path, data: bytes, expected_sha: str) -> str:
+    with _parent_directory(path) as (name, fd):
+        pending = _pending_name(path, uuid.uuid4().hex, fd)
+        handle = _create_regular(pending, fd)
+        try:
+            with handle:
+                handle.write(data)
+            return _replace_leaf(pending, name, fd, expected_sha, len(data))
+        finally:
+            try:
+                os.unlink(pending, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+
+_PATH_SCRIPT = "import os, stat\nfrom pathlib import Path\nfrom contextlib import contextmanager\n" + "\n".join(
     inspect.getsource(fn)
-    for fn in (_stat_kind, _entry_kind, _check_parents, _check_regular, _open_regular)
+    for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf, _open_regular)
 )
 
 
@@ -126,27 +213,6 @@ def _normalize_roots(roots: Sequence[str | Path]) -> list[Path]:
             canonical.append(p)
     canonical.sort(key=str)
     return canonical
-
-
-def _validate_snapshot_dir(
-    roots: Sequence[Path], snapshot_dir: str | Path
-) -> Path:
-    raw_str = str(snapshot_dir)
-    if not raw_str or "\0" in raw_str:
-        raise ValueError("Invalid snapshot_dir")
-    location = Path(os.path.abspath(raw_str))
-    snap_root = location
-    for root in roots:
-        if (
-            snap_root == root
-            or snap_root in root.parents
-            or root in snap_root.parents
-        ):
-            raise ValueError(
-                f"snapshot_dir {snap_root} must be outside root {root}"
-            )
-    _check_parents(snap_root)
-    return snap_root
 
 
 def _validate_relative_posix(relpath: Any) -> Path:
@@ -210,41 +276,10 @@ def _walk_inventory(root: Path) -> dict[str, str]:
     return dict(sorted(records.items()))
 
 
-def _copy_and_hash_regular(src: Path, dst: Path, max_bytes: int) -> tuple[str, int, int]:
-    """Copies regular file bytes without following symlinks, returning (sha256, size, mode)."""
-    before = src.lstat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"Not a regular file: {src}")
-    if before.st_size > max_bytes:
-        raise ValueError(
-            f"File exceeds per-file snapshot limit ({before.st_size} > {max_bytes}): {src}"
-        )
-
-    hasher = hashlib.sha256()
-    copied = 0
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    with _open_regular(src) as in_fh:
-        cur = os.fstat(in_fh.fileno())
-        if not os.path.samestat(before, cur):
-            raise ValueError(f"File changed or replaced during snapshot: {src}")
-        _check_parents(dst)
-        with dst.open("xb") as out_fh:
-            while chunk := in_fh.read(HASH_CHUNK_BYTES):
-                copied += len(chunk)
-                if copied > max_bytes:
-                    raise ValueError(f"File exceeded snapshot limit during read: {src}")
-                hasher.update(chunk)
-                out_fh.write(chunk)
-        final = os.fstat(in_fh.fileno())
-        if (cur.st_size, cur.st_mtime_ns) != (copied, final.st_mtime_ns):
-            raise ValueError(f"File changed during snapshot: {src}")
-    return hasher.hexdigest(), copied, stat.S_IMODE(cur.st_mode)
-
-
-def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES) -> tuple[str, int]:
+def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES, anchor_fd=None) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
-    with _open_regular(path) as fh:
+    with _open_regular(path, anchor_fd) as fh:
         if os.fstat(fh.fileno()).st_size > limit:
             raise ValueError("file exceeds verification limit")
         while True:
@@ -256,306 +291,6 @@ def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES) -> tuple[s
                 raise ValueError("file exceeds verification limit")
             hasher.update(chunk)
     return hasher.hexdigest(), total
-
-
-def capture_snapshot(
-    roots: Sequence[str | Path],
-    candidate_paths: Sequence[str | Path],
-    snapshot_dir: str | Path | None = None,
-    *,
-    max_file_bytes: int = MAX_SNAPSHOT_FILE_BYTES,
-    max_total_bytes: int = MAX_SNAPSHOT_TOTAL_BYTES,
-) -> dict[str, Any]:
-    """Validates nominated deliverables and captures the entire regular-file inventory."""
-    if max_file_bytes <= 0 or max_total_bytes <= 0:
-        raise ValueError("Snapshot byte limits must be positive")
-    canonical_roots = _normalize_roots(roots)
-    if not canonical_roots:
-        raise ValueError("At least one existing root directory is required")
-    root_indices = {root: idx for idx, root in enumerate(canonical_roots)}
-    pre_repair_inventory = {
-        str(root): _walk_inventory(root) for root in canonical_roots
-    }
-
-    for raw_path in candidate_paths:
-        root, rel, _ = _match_root_and_check_regular(canonical_roots, raw_path)
-        if pre_repair_inventory[str(root)].get(rel.as_posix()) != "file":
-            raise ValueError("candidate is outside the snapshot inventory")
-    validated = sorted({
-        _match_root_and_check_regular(canonical_roots, root / _validate_relative_posix(rel))
-        for root in canonical_roots
-        for rel, kind in pre_repair_inventory[str(root)].items()
-        if kind == "file"
-    })
-    if snapshot_dir is None:
-        parent = Path(tempfile.gettempdir()).resolve(strict=True)
-        _validate_snapshot_dir(canonical_roots, parent / "ple_devg_snapshot")
-        snap_root = Path(tempfile.mkdtemp(prefix="ple_devg_snap_", dir=parent))
-    else:
-        snap_root = _validate_snapshot_dir(canonical_roots, snapshot_dir)
-        snap_root.mkdir(mode=0o700)
-    identity = snap_root.lstat()
-    try:
-        files_dir = snap_root / "files"
-        files_dir.mkdir()
-        entries: list[dict[str, Any]] = []
-        total_bytes = 0
-        for matched_root, rel, leaf in validated:
-            root_idx = root_indices[matched_root]
-            blob_rel = f"r{root_idx}/{rel.as_posix()}"
-            blob_dst = files_dir / f"r{root_idx}" / rel
-            digest, size_bytes, mode = _copy_and_hash_regular(
-                leaf, blob_dst, min(max_file_bytes, max_total_bytes - total_bytes)
-            )
-            total_bytes += size_bytes
-            entries.append({
-                "root": str(matched_root),
-                "relpath": rel.as_posix(),
-                "path": str(leaf),
-                "blob_relpath": blob_rel,
-                "size_bytes": size_bytes,
-                "mode": mode,
-                "sha256": digest,
-            })
-        manifest: dict[str, Any] = {
-            "schema_version": SNAPSHOT_SCHEMA_VERSION,
-            "snapshot_dir": str(snap_root),
-            "roots": [str(r) for r in canonical_roots],
-            "total_bytes": total_bytes,
-            "pre_repair_inventory": pre_repair_inventory,
-            "files": entries,
-        }
-        manifest_path = snap_root / "manifest.json"
-        _check_parents(manifest_path)
-        with manifest_path.open("x", encoding="utf-8") as file:
-            file.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        return manifest
-    except Exception:
-        _check_parents(snap_root)
-        if os.path.samestat(identity, snap_root.lstat()):
-            shutil.rmtree(snap_root)
-        raise
-
-
-def restore_snapshot(
-    manifest: dict[str, Any],
-    roots: Sequence[str | Path],
-    current_paths: Sequence[str | Path] | None = None,
-) -> dict[str, Any]:
-    """Restores exact pre-repair bytes, deletes new regular files, and verifies SHA-256."""
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("schema_version") != SNAPSHOT_SCHEMA_VERSION
-    ):
-        raise ValueError("Invalid snapshot manifest schema")
-
-    canonical_roots = _normalize_roots(roots)
-    canonical_root_map = {str(r): r for r in canonical_roots}
-    manifest_roots = manifest.get("roots")
-    if (
-        not isinstance(manifest_roots, list)
-        or not manifest_roots
-        or set(manifest_roots) != set(canonical_root_map.keys())
-    ):
-        raise ValueError("Snapshot roots do not match target roots")
-
-    snap_dir_raw = manifest.get("snapshot_dir")
-    if not isinstance(snap_dir_raw, str) or not snap_dir_raw:
-        raise ValueError("Missing snapshot_dir in manifest")
-    snap_root = _validate_snapshot_dir(canonical_roots, snap_dir_raw)
-    files_dir = snap_root / "files"
-    if _entry_kind(snap_root) != "directory" or _entry_kind(files_dir) != "directory":
-        raise ValueError("Snapshot files directory is missing or invalid")
-
-    pre_inv = manifest.get("pre_repair_inventory")
-    raw_entries = manifest.get("files")
-    if not isinstance(pre_inv, dict) or not isinstance(raw_entries, list):
-        raise ValueError("Invalid snapshot manifest structure")
-
-    # Verify all snapshot blobs before mutating any workspace file.
-    verified_blobs: list[tuple[Path, Path, Path, str, int, int]] = []
-    for item in raw_entries:
-        if not isinstance(item, dict):
-            raise ValueError("Invalid snapshot file entry")
-        root_key = item.get("root")
-        rel_str = item.get("relpath")
-        blob_rel_str = item.get("blob_relpath")
-        expected_sha = item.get("sha256")
-        expected_size = item.get("size_bytes")
-        mode = item.get("mode", 0o644)
-        if (
-            root_key not in canonical_root_map
-            or not isinstance(expected_sha, str)
-            or not _SHA256_RE.match(expected_sha)
-            or type(expected_size) is not int
-            or expected_size < 0
-            or type(mode) is not int
-        ):
-            raise ValueError("Invalid snapshot file metadata")
-        rel = _validate_relative_posix(rel_str)
-        blob_rel = _validate_relative_posix(blob_rel_str)
-        blob_path = files_dir / blob_rel
-        # Ensure no symlink along blob path.
-        cur = files_dir
-        for part in blob_rel.parts[:-1]:
-            cur = cur / part
-            if _entry_kind(cur) != "directory":
-                raise ValueError("Snapshot blob path traverses non-directory")
-        actual_sha, actual_size = _sha256_regular(blob_path, expected_size)
-        if actual_sha != expected_sha or actual_size != expected_size:
-            raise ValueError(f"Snapshot blob integrity mismatch for {rel_str}")
-        verified_blobs.append(
-            (canonical_root_map[root_key], rel, blob_path, expected_sha, expected_size, mode)
-        )
-
-    failures: list[str] = []
-    deleted_new_files: list[str] = []
-
-    # Collect newly created files under allowed roots (walk + explicit current_paths).
-    new_targets: list[tuple[Path, str, Path, str]] = []
-    seen_deletes: set[str] = set()
-    for root_str, root in sorted(canonical_root_map.items()):
-        root_pre = pre_inv.get(root_str)
-        if not isinstance(root_pre, dict):
-            raise ValueError(f"Missing pre_repair_inventory for root {root_str}")
-        now_inv = _walk_inventory(root)
-        # Reverse order so files inside newly created directories unlink before dirs.
-        for rel_str, kind in sorted(now_inv.items(), reverse=True):
-            if rel_str not in root_pre or (root_pre[rel_str] == "directory" and kind != "directory"):
-                rel = _validate_relative_posix(rel_str)
-                target = root / rel
-                key = str(target)
-                if key not in seen_deletes:
-                    seen_deletes.add(key)
-                    new_targets.append((root, rel_str, target, kind))
-
-    if current_paths:
-        for raw_cp in current_paths:
-            cp_str = str(raw_cp)
-            if not cp_str or "\0" in cp_str or ".." in Path(cp_str).parts:
-                failures.append(cp_str)
-                continue
-            abs_cp = os.path.abspath(cp_str)
-            matched_root: Path | None = None
-            for root in canonical_roots:
-                rs = str(root)
-                if abs_cp != rs and _is_within_root(rs, abs_cp):
-                    if matched_root is None or len(rs) > len(str(matched_root)):
-                        matched_root = root
-            if matched_root is None:
-                failures.append(cp_str)
-                continue
-            rel = Path(abs_cp).relative_to(matched_root)
-            rel_str = rel.as_posix()
-            root_pre = pre_inv.get(str(matched_root), {})
-            if rel_str in root_pre or any(os.path.normcase(p) == ".git" for p in rel.parts):
-                continue
-            target = matched_root / rel
-            key = str(target)
-            if key not in seen_deletes:
-                try:
-                    _check_parents(target)
-                    kind = _entry_kind(target)
-                except FileNotFoundError:
-                    continue
-                except (OSError, ValueError):
-                    failures.append(cp_str)
-                    continue
-                seen_deletes.add(key)
-                new_targets.append((matched_root, rel_str, target, kind))
-
-    for _root, _rel_str, target, kind in new_targets:
-        try:
-            _check_parents(target)
-            if _entry_kind(target) in ("directory", "junction"):
-                target.rmdir()
-            else:
-                target.unlink()
-            if os.path.lexists(target):
-                raise ValueError("workspace entry survived rollback")
-            if kind != "directory":
-                deleted_new_files.append(str(target))
-        except (OSError, ValueError):
-            failures.append(str(target))
-
-    # Atomically restore every snapshotted regular file and verify post-restore SHA-256.
-    restored_files: list[dict[str, Any]] = []
-    for root, rel, blob_path, expected_sha, expected_size, mode in verified_blobs:
-        dst = root / rel
-        pending: Path | None = None
-        actual_sha: str | None = None
-        try:
-            # Verify parent chain has no symlinks/non-directories.
-            cur = root
-            _check_parents(root)
-            if _entry_kind(root) != "directory":
-                raise ValueError("workspace root replaced")
-            for part in rel.parts[:-1]:
-                cur = cur / part
-                if os.path.lexists(cur):
-                    if _entry_kind(cur) != "directory":
-                        raise ValueError(f"Non-directory parent blocks restore: {cur}")
-                else:
-                    cur.mkdir()
-
-            if os.path.lexists(dst) and _entry_kind(dst) in ("directory", "junction"):
-                dst.rmdir()
-
-            with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as tmp_fh:
-                pending = Path(tmp_fh.name)
-            with _open_regular(blob_path) as source, pending.open("wb") as dest:
-                shutil.copyfileobj(source, dest, length=HASH_CHUNK_BYTES)
-            if os.name != "nt":
-                try:
-                    os.chmod(pending, mode)
-                except OSError:
-                    pass
-            os.replace(pending, dst)
-            pending = None
-
-            post_sha, post_size = _sha256_regular(dst, expected_size)
-            if post_sha == expected_sha and post_size == expected_size:
-                actual_sha = post_sha
-            else:
-                actual_sha = post_sha
-                failures.append(str(dst))
-        except (OSError, ValueError):
-            failures.append(str(dst))
-        finally:
-            if pending is not None:
-                try:
-                    pending.unlink(missing_ok=True)
-                except OSError:
-                    failures.append(str(dst))
-
-        restored_files.append(
-            {
-                "path": str(dst),
-                "relpath": rel.as_posix(),
-                "expected_sha256": expected_sha,
-                "restored_sha256": actual_sha,
-                "sha256_match": actual_sha == expected_sha,
-            }
-        )
-
-    for root in canonical_roots:
-        try:
-            before = pre_inv[str(root)]
-            final = _walk_inventory(root)
-            failures.extend(str(root / rel) for rel in before.keys() | final.keys()
-                            if before.get(rel) != final.get(rel))
-        except (OSError, ValueError):
-            failures.append("post_rollback_inventory_unavailable")
-    all_hashes_verified = all(item["sha256_match"] for item in restored_files)
-    unique_failures = sorted(set(failures))
-    return {
-        "schema_version": SNAPSHOT_SCHEMA_VERSION,
-        "restored_files": restored_files,
-        "deleted_new_files": sorted(set(deleted_new_files)),
-        "failures": unique_failures,
-        "all_hashes_verified": all_hashes_verified,
-        "rollback_complete": all_hashes_verified and not unique_failures,
-    }
 
 
 def _validate_posix_session_path(path: str, allowed_roots: Sequence[str]) -> str:
@@ -590,7 +325,7 @@ async def snapshot_via_session(
     max_file_bytes: int = MAX_SESSION_SNAPSHOT_FILE_BYTES,
     max_total_bytes: int = MAX_SESSION_SNAPSHOT_TOTAL_BYTES,
     allowed_roots: Sequence[str],
-    pre_repair_inventory: Sequence[str],
+    pre_repair_inventory: Mapping[str, str],
 ) -> dict[str, Any]:
     """Captures exact raw bytes + SHA-256 of deliverable files over a PLE Session.
 
@@ -601,8 +336,9 @@ async def snapshot_via_session(
     total_bytes = 0
     try:
         normalized_paths = {_validate_posix_session_path(p, allowed_roots) for p in paths}
-        inventory = {_validate_posix_session_path(p, allowed_roots) for p in pre_repair_inventory}
-        if not normalized_paths <= inventory:
+        inventory = {_validate_posix_session_path(p, allowed_roots): kind
+                     for p, kind in pre_repair_inventory.items()}
+        if normalized_paths != {p for p, kind in inventory.items() if kind == "file"}:
             raise ValueError("snapshot inventory is incomplete")
         for fp in sorted(normalized_paths):
             data = await _session_read(session, fp, min(max_file_bytes, max_total_bytes - total_bytes))
@@ -621,59 +357,68 @@ async def snapshot_via_session(
         "ok": True,
         "error": None,
         "files": files,
-        "pre_repair_inventory": sorted(inventory),
+        "pre_repair_inventory": inventory,
         "total_bytes": total_bytes,
     }
 
 
-_SESSION_FILES = _PATH_SCRIPT + """
-import json, sys
+_SESSION_FILES = _PATH_SCRIPT + "\nimport base64, hashlib, json, sys, uuid\n" + "\n".join(
+    inspect.getsource(fn)
+    for fn in (_ensure_directory, _remove_entry, _create_regular, _replace_leaf, _pending_name)
+) + """
 req = json.loads(sys.argv[1])
 if req["op"] == "unlink":
     removed = []
-    for raw in req["paths"]:
-        path = Path(raw)
+    for raw, kind in req["entries"].items():
         try:
-            _check_parents(path)
-            if _entry_kind(path) == "directory":
-                continue
-            path.unlink()
-            path.lstat()
-        except FileNotFoundError:
-            removed.append(raw)
+            _remove_entry(Path(raw), kind)
         except (OSError, ValueError):
             continue
+        removed.append(raw)
     print(json.dumps({"removed": removed}))
 else:
     path = Path(req["path"])
-    if req["op"] == "prepare":
-        root = Path(req["root"])
-        _check_parents(root)
-        if _entry_kind(root) != "directory" or root not in path.parents:
-            raise ValueError("invalid restore root")
-        for parent in (p for p in reversed(path.parents) if root in p.parents):
-            try:
-                kind = _entry_kind(parent)
-            except FileNotFoundError:
-                parent.mkdir()
-            else:
-                if kind != "directory":
-                    raise ValueError("invalid restore parent")
-        _check_parents(path)
-        try:
-            kind = _entry_kind(path)
-        except FileNotFoundError:
-            pass
-        else:
-            if kind in ("directory", "junction"):
-                path.rmdir()
-            elif kind != "file" or path.lstat().st_nlink != 1:
-                path.unlink()
-        print(json.dumps({"prepared": True}))
+    if req["op"] == "mkdir":
+        _ensure_directory(path)
+        print("{}")
+    elif req["op"] == "read":
+        with _open_regular(path) as handle:
+            st = os.fstat(handle.fileno())
+            if st.st_size > req["limit"]:
+                raise ValueError("file exceeds snapshot limit")
+            handle.seek(req["offset"])
+            raw = handle.read(req["length"])
+            current = os.fstat(handle.fileno())
+            identity = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino]
+            if identity != [current.st_size, current.st_mtime_ns, current.st_ctime_ns,
+                            current.st_dev, current.st_ino]:
+                raise ValueError("file changed during read")
+            print(json.dumps({"identity": identity, "data": base64.b64encode(raw).decode("ascii")}))
     else:
-        st = _check_regular(path)
-        print(json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                          "identity": [st.st_dev, st.st_ino]}))
+        with _parent_directory(path) as (name, fd):
+            pending = _pending_name(path, req["token"], fd)
+            if req["op"] == "write":
+                offset = req["offset"]
+                handle = _open_leaf(pending, fd, writable=True) if offset else _create_regular(pending, fd)
+                with handle:
+                    st = os.fstat(handle.fileno())
+                    identity = [st.st_dev, st.st_ino]
+                    if st.st_size != offset or (offset and req["identity"] != identity):
+                        raise ValueError("restore staging size changed")
+                    handle.seek(offset)
+                    handle.write(base64.b64decode(req["data"], validate=True))
+                print(json.dumps({"identity": identity}))
+            elif req["op"] == "finish":
+                actual = _replace_leaf(pending, name, fd, req["sha256"], req["size"], req["identity"])
+                print(json.dumps({"sha256": actual}))
+            elif req["op"] == "discard":
+                try:
+                    os.unlink(pending, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                print("{}")
+            else:
+                raise ValueError("invalid snapshot command")
 """
 
 
@@ -695,16 +440,24 @@ async def _session_file_command(session: Any, request: dict[str, Any]) -> dict[s
 
 
 async def _session_read(session: Any, path: str, limit: int) -> bytes:
-    request = {"op": "stat", "path": path}
-    before = await _session_file_command(session, request)
-    size = before["size"]
-    if type(size) is not int or not 0 <= size <= limit:
-        raise ValueError("file exceeds snapshot limit")
-    data = await session.read_file(path)
-    if (not isinstance(data, bytes) or len(data) != size
-            or await _session_file_command(session, request) != before):
-        raise ValueError("file changed during snapshot read")
-    return data
+    identity = None
+    data = bytearray()
+    while True:
+        receipt = await _session_file_command(session, {
+            "op": "read", "path": path, "limit": limit, "offset": len(data),
+            "length": _SESSION_CHUNK_BYTES,
+        })
+        current = receipt["identity"]
+        size = current[0]
+        if type(size) is not int or not 0 <= size <= limit or (identity is not None and identity != current):
+            raise ValueError("file changed during snapshot read")
+        identity = current
+        chunk = base64.b64decode(receipt["data"], validate=True)
+        if len(chunk) != min(_SESSION_CHUNK_BYTES, size - len(data)):
+            raise ValueError("incomplete snapshot read")
+        data.extend(chunk)
+        if len(data) == size:
+            return bytes(data)
 
 
 async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bool:
@@ -723,11 +476,11 @@ async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bo
 async def rollback_via_session(
     session: Any,
     snapshot_record: dict[str, Any],
-    post_repair_paths: Sequence[str] | None,
+    post_repair_paths: Mapping[str, str] | None,
     *,
     allowed_roots: Sequence[str],
 ) -> dict[str, Any]:
-    """Restores exact pre-repair bytes via session.write_file and deletes new files."""
+    """Restores exact pre-repair bytes and workspace directory shapes."""
     if (
         not isinstance(snapshot_record, dict)
         or snapshot_record.get("ok") is not True
@@ -742,51 +495,58 @@ async def rollback_via_session(
         }
 
     snap_files: dict[str, dict[str, Any]] = snapshot_record["files"]
-    pre_inventory = set(snapshot_record["pre_repair_inventory"])
+    pre_inventory = snapshot_record["pre_repair_inventory"]
 
     failures: list[str] = []
     if post_repair_paths is None:
         failures.append("post_repair_inventory_unavailable")
     deleted_new_files: list[str] = []
 
-    # Identify newly created post-repair files to remove.
-    new_paths: list[str] = []
-    seen_new: set[str] = set()
-    for raw_p in post_repair_paths or ():
+    new_paths = {}
+    for raw_p, kind in (post_repair_paths or {}).items():
         try:
             norm = _validate_posix_session_path(raw_p, allowed_roots=allowed_roots)
         except ValueError:
             failures.append(str(raw_p))
             continue
-        if norm not in pre_inventory and norm not in seen_new:
-            seen_new.add(norm)
-            new_paths.append(norm)
-    new_paths.sort()
+        old_kind = pre_inventory.get(norm)
+        if old_kind is None or (old_kind in ("directory", "file") and kind != old_kind):
+            new_paths[norm] = kind
 
-    batches: list[list[str]] = []
-    batch: list[str] = []
+    batches: list[dict[str, str]] = []
+    batch: dict[str, str] = {}
     size = 0
-    for path in new_paths:
-        encoded = len(shlex.quote(shlex.quote(json.dumps(path))).encode("utf-8")) + 2
+    for path in sorted(new_paths, reverse=True):
+        encoded = len(shlex.quote(shlex.quote(json.dumps(path))).encode("utf-8")) + 28
         if size + encoded > RELAY_MAX_ARG_BYTES // 4 and batch:
             batches.append(batch)
-            batch, size = [], 0
-        batch.append(path)
+            batch, size = {}, 0
+        batch[path] = new_paths[path]
         size += encoded
     if batch:
         batches.append(batch)
     for batch in batches:
         try:
-            receipt = await _session_file_command(session, {"op": "unlink", "paths": batch})
+            receipt = await _session_file_command(session, {"op": "unlink", "entries": batch})
             removed = receipt["removed"]
             if not isinstance(removed, list) or not set(removed) <= set(batch):
                 raise ValueError("invalid cleanup receipt")
-            deleted_new_files.extend(removed)
+            deleted_new_files.extend(p for p in removed if new_paths[p] != "directory")
             failures.extend(set(batch) - set(removed))
         except Exception as exc:
             if _is_cancelled_exc(exc):
                 raise
             failures.extend(batch)
+
+    for path, kind in sorted(pre_inventory.items()):
+        if kind == "directory" and (post_repair_paths or {}).get(path) != kind:
+            try:
+                _validate_posix_session_path(path, allowed_roots)
+                await _session_file_command(session, {"op": "mkdir", "path": path})
+            except Exception as exc:
+                if _is_cancelled_exc(exc):
+                    raise
+                failures.append(path)
 
     restored_files: list[dict[str, Any]] = []
     for fp in sorted(snap_files.keys()):
@@ -795,22 +555,36 @@ async def rollback_via_session(
         expected_size = int(entry["size_bytes"])
         raw_bytes = bytes(entry["data"])
         actual_sha: str | None = None
+        token = uuid.uuid4().hex
+        request = {"path": fp, "token": token}
+        pending = False
         try:
             _validate_posix_session_path(fp, allowed_roots)
-            root = max((r for r in allowed_roots if fp.startswith(r.rstrip("/") + "/")), key=len)
-            if await _session_file_command(
-                session, {"op": "prepare", "path": fp, "root": root}
-            ) != {"prepared": True}:
-                raise ValueError("restore path was not prepared")
-            await session.write_file(fp, raw_bytes)
-            read_back = await _session_read(session, fp, expected_size)
-            actual_sha = hashlib.sha256(read_back).hexdigest()
-            if actual_sha != expected_sha or len(read_back) != expected_size:
+            for offset in range(0, max(1, len(raw_bytes)), _SESSION_CHUNK_BYTES):
+                pending = True
+                written = await _session_file_command(session, {
+                    **request, "op": "write", "offset": offset,
+                    "data": base64.b64encode(raw_bytes[offset:offset + _SESSION_CHUNK_BYTES]).decode("ascii"),
+                })
+                request["identity"] = written["identity"]
+            receipt = await _session_file_command(session, {
+                **request, "op": "finish", "sha256": expected_sha, "size": expected_size,
+            })
+            pending = False
+            actual_sha = receipt["sha256"]
+            if actual_sha != expected_sha:
                 failures.append(fp)
         except Exception as exc:
             if _is_cancelled_exc(exc):
                 raise
             failures.append(fp)
+            if pending:
+                try:
+                    await _session_file_command(session, {**request, "op": "discard"})
+                except Exception as cleanup_exc:
+                    if _is_cancelled_exc(cleanup_exc):
+                        raise
+                    failures.append("restore_staging_cleanup_failed")
 
         restored_files.append(
             {

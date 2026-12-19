@@ -55,6 +55,8 @@ post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
 atomically replaces missing or changed files without writing through symlinks.
 Checks use `python3 -I` and freshly staged backup files rather than importing
 from the public `/tmp` paths. Backup bytes are not included in receipts.
+D-EVG's input-template metadata is staged privately only, and its manifests
+leave workbook parsing to the bounded shared verifier.
 
 ### Snapshot and rollback
 
@@ -65,7 +67,8 @@ stopped, rollback restores file contents without copying the snapshot's
 read-only modes. Legacy rollback covers only the manifest's visible workspace
 scope. D-EVG captures all regular workspace files, including hidden entries,
 except `.git`; the harness helpers and manifests are staged outside the
-workspace. Repair is skipped if the bounded snapshot fails, and any change
+workspace. Its rollback also reconciles replaced files and directories.
+Repair is skipped if the bounded snapshot fails, and any change
 to a pre-repair input rejects the repair. Blocked files do not prevent
 unrelated restores.
 

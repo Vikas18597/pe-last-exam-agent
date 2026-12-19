@@ -371,11 +371,13 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   snapshots all regular workspace files, including hidden files outside `.git`.
   It skips repair if capture fails or leaves too little time. It keeps at most
   one repair, and only if defects strictly decrease without regressing clean
-  deliverables, removing or emptying deliverables, leaving a workbook
+  deliverables or ZIP members, corrupting readable artifacts, removing or
+  emptying deliverables, leaving a workbook
   unverified, or changing pre-repair inputs. The comparison uses full defect
   attribution, independent of the prompt display limit. On rejection it
-  restores captured bytes and verifies deletion of new files against a
-  complete inventory. If evaluator cancellation prevents further file RPCs,
+  restores captured bytes and directory shapes without following workspace
+  symlinks in container file operations, then compares complete inventories.
+  If evaluator cancellation prevents further file RPCs,
   Stage-2 returns the pre-repair summary and logs `rollback=unattempted_cancelled`
   instead of claiming restoration. D-EVG logs use reason codes and counts.
 

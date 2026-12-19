@@ -2,7 +2,7 @@
 
 Covers:
 1. Default-OFF HARNESS_D_EVG config flag (exact PR-2 lowercase "true" convention).
-2. harness/snapshot.py filesystem API & Stage-2 Session API (byte-exact restore,
+2. ACP filesystem rollback & Stage-2 Session API (byte-exact restore,
    SHA-256 verification, deletion of newly created files, symlink/traversal guards,
    failure reporting).
 3. harness/d_evg.py pure-stdlib .xlsx integrity & formula-error checks (valid,
@@ -44,8 +44,6 @@ from harness.agent import make_handler
 from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge
 from harness.snapshot import (
-    capture_snapshot,
-    restore_snapshot,
     rollback_via_session,
     snapshot_via_session,
 )
@@ -270,8 +268,9 @@ def _run_gate_command_in_workspace(cmd: str, cwd: Path) -> dict[str, Any]:
         if "root" in request:
             request["root"] = local(request["root"])
     else:
-        paths = {local(path): path for path in request["paths"]}
-        request["paths"] = list(paths)
+        paths = {local(path): path for path in request["entries"]}
+        request["entries"] = {mapped: request["entries"][original]
+                              for mapped, original in paths.items()}
 
     runner = """
 import os, sys
@@ -284,13 +283,15 @@ def audit(event, args):
         raise RuntimeError("gate attempted a mutating operation")
 if sys.argv.pop(1) == "readonly":
     sys.addaudithook(audit)
-program = sys.argv.pop(1)
+import json
+program, request = json.load(sys.stdin)
+sys.argv.append(request)
 exec(compile(program, "<container-probe>", "exec"))
 """
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-c", runner,
-         "mutating" if request.get("op") in ("prepare", "unlink") else "readonly",
-         argv[-2], json.dumps(request)],
+         "mutating" if request.get("op") in ("mkdir", "unlink", "write", "finish", "discard") else "readonly"],
+        input=json.dumps([argv[-2], json.dumps(request)]).encode("utf-8"),
         capture_output=True,
         cwd=str(resolved_cwd),
         timeout=15,
@@ -444,289 +445,146 @@ class ConfigDEvgFlagTests(unittest.TestCase):
         )
 
 
-class SnapshotFilesystemTests(unittest.TestCase):
-    def test_capture_and_restore_byte_exact_and_deletes_new_files(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "work"
-            snap_dir = Path(tmp) / "snap"
-            root.mkdir()
+class _DiskSession:
+    workdir = "/app"
 
-            input_file = root / "input.csv"
-            input_bytes = b"x,y\n1,2\n"
-            input_file.write_bytes(input_bytes)
-
-            summary_file = root / "summary.json"
-            summary_bytes = b'{"status":"ok","score":42}\n'
-            summary_file.write_bytes(summary_bytes)
-
-            calc_file = root / "sub" / "calc.xlsx"
-            calc_file.parent.mkdir()
-            calc_bytes = _div0_xlsx_bytes()
-            calc_file.write_bytes(calc_bytes)
-
-            manifest = capture_snapshot(
-                [root], [summary_file, calc_file], snapshot_dir=snap_dir
-            )
-            # Manifest must be strictly JSON-serializable.
-            roundtrip = json.loads(json.dumps(manifest))
-            self.assertEqual(len(roundtrip["files"]), 3)
-
-            # Simulate destructive repair: overwrite summary, delete calc, drop junk.
-            summary_file.write_bytes(b"{corrupt")
-            calc_file.unlink()
-            input_file.unlink()
-            junk_file = root / ".bad_extra.csv"
-            junk_file.write_bytes(b"junk\n")
-            nested_junk = root / "extra_dir" / "temp.txt"
-            nested_junk.parent.mkdir()
-            nested_junk.write_bytes(b"tmp")
-
-            receipt = restore_snapshot(
-                roundtrip, [root], current_paths=[junk_file, nested_junk]
-            )
-            self.assertTrue(receipt["rollback_complete"])
-            self.assertTrue(receipt["all_hashes_verified"])
-            self.assertEqual(receipt["failures"], [])
-            self.assertEqual(summary_file.read_bytes(), summary_bytes)
-            self.assertEqual(calc_file.read_bytes(), calc_bytes)
-            self.assertEqual(input_file.read_bytes(), input_bytes)
-            self.assertFalse(junk_file.exists())
-            self.assertFalse(nested_junk.exists())
-            self.assertEqual(
-                hashlib.sha256(summary_file.read_bytes()).hexdigest(),
-                hashlib.sha256(summary_bytes).hexdigest(),
-            )
-            self.assertEqual(
-                hashlib.sha256(calc_file.read_bytes()).hexdigest(),
-                hashlib.sha256(calc_bytes).hexdigest(),
-            )
-
-    def test_capture_rejects_traversal_escape_and_symlink(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "work"
-            outside = Path(tmp) / "outside.txt"
-            snap_dir = Path(tmp) / "snap"
-            root.mkdir()
-            outside.write_bytes(b"secret")
-
-            with self.assertRaises(ValueError):
-                capture_snapshot([root], [outside], snapshot_dir=snap_dir)
-            with self.assertRaises(ValueError):
-                capture_snapshot(
-                    [root], [str(root / ".." / "outside.txt")], snapshot_dir=snap_dir
-                )
-            with self.assertRaises(ValueError):
-                capture_snapshot([root], [], snapshot_dir=root / "inside_snap")
-
-            link_path = root / "link.txt"
-            try:
-                os.symlink(outside, link_path)
-            except OSError as exc:
-                self.skipTest(f"cannot create symbolic link: {exc.winerror if os.name == 'nt' else exc.errno}")
-            else:
-                with self.assertRaises(ValueError):
-                    capture_snapshot([root], [link_path], snapshot_dir=snap_dir)
-
-    def test_capture_enforces_size_limits_and_restore_detects_tamper_and_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "work"
-            snap_dir = Path(tmp) / "snap"
-            root.mkdir()
-            f1 = root / "a.bin"
-            f2 = root / "b.bin"
-            f1.write_bytes(b"A" * 100)
-            f2.write_bytes(b"B" * 100)
-
-            with self.assertRaises(ValueError):
-                capture_snapshot([root], [f1], snapshot_dir=Path(tmp) / "file-limit", max_file_bytes=50)
-            with self.assertRaises(ValueError):
-                capture_snapshot(
-                    [root], [f1, f2], snapshot_dir=Path(tmp) / "total-limit", max_total_bytes=150
-                )
-
-            manifest = capture_snapshot([root], [f1], snapshot_dir=snap_dir)
-            with self.assertRaises(FileExistsError):
-                capture_snapshot([root], [f1], snapshot_dir=snap_dir)
-            # Tamper snapshot blob -> restore must fail closed before touching workspace.
-            blob = snap_dir / "files" / manifest["files"][0]["blob_relpath"]
-            orig_blob = blob.read_bytes()
-            blob.write_bytes(b"X" * 100)
-            f1.write_bytes(b"modified")
-            with self.assertRaises(ValueError):
-                restore_snapshot(manifest, [root])
-            self.assertEqual(f1.read_bytes(), b"modified")
-
-            # Replace a directory with a regular file and confirm recovery.
-            blob.write_bytes(orig_blob)
-            nested = root / "dir" / "out.json"
-            nested.parent.mkdir()
-            nested.write_bytes(b"{}")
-            m2 = capture_snapshot([root], [nested], snapshot_dir=Path(tmp) / "snap2")
-            nested.unlink()
-            nested.parent.rmdir()
-            (root / "dir").write_bytes(b"blocking_file")
-            receipt = restore_snapshot(m2, [root])
-            self.assertTrue(receipt["rollback_complete"])
-            self.assertEqual(nested.read_bytes(), b"{}")
-
-    def test_explicit_cleanup_never_unlinks_through_replaced_parent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            workspace, outside = root / "work", root / "outside"
-            workspace.mkdir()
-            outside.mkdir()
-            protected = outside / "untouched.txt"
-            protected.write_bytes(b"untouched")
-            directory = workspace / "nested"
-            directory.mkdir()
-            input_path = directory / "input.txt"
-            input_path.write_bytes(b"original")
-            snap = capture_snapshot([workspace], [], root / "snap")
-            input_path.unlink()
-            directory.rmdir()
-            try:
-                directory.symlink_to(outside, target_is_directory=True)
-            except OSError:
-                self.skipTest("directory symlinks are unavailable")
-            receipt = restore_snapshot(snap, [workspace], current_paths=[directory / protected.name])
-            self.assertFalse(receipt["rollback_complete"])
-            self.assertEqual(protected.read_bytes(), b"untouched")
-            self.assertEqual(input_path.read_bytes(), b"original")
-
-
-class _StubSession:
-    def __init__(self, files: dict[str, bytes]):
-        self.files = dict(files)
-        self.fail_read: set[str] = set()
-        self.fail_write: set[str] = set()
-        self.exec_fail = False
-
-    async def read_file(self, path: str) -> bytes:
-        if path in self.fail_read or path not in self.files:
-            raise RuntimeError(f"cannot read {path}")
-        return self.files[path]
-
-    async def write_file(self, path: str, data: bytes | str, append: bool = False) -> int:
-        if path in self.fail_write:
-            raise RuntimeError(f"cannot write {path}")
-        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-        self.files[path] = self.files.get(path, b"") + raw if append else raw
-        return len(self.files[path])
+    def __init__(self, workspace: Path):
+        self.workspace = workspace
 
     async def exec(self, command: str, timeout_sec: int = 30) -> dict[str, Any]:
-        if self.exec_fail:
-            return {"exit_code": 1, "output": "boom", "timed_out": False}
-        argv = shlex.split(command.split(" && ", 1)[1])
-        request = json.loads(argv[-1])
-        if request["op"] == "unlink":
-            for fp in request["paths"]:
-                self.files.pop(fp, None)
-            result = {"removed": request["paths"]}
-        elif request["op"] == "prepare":
-            result = {"prepared": True}
-        else:
-            result = {"size": len(self.files[request["path"]])}
-        return {
-            "exit_code": 0,
-            "output": json.dumps(result),
-            "timed_out": False,
-        }
+        return _run_gate_command_in_workspace(command, self.workspace)
 
 
 class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
-    async def test_snapshot_and_rollback_via_session_preserves_inputs_and_deletes_junk(self) -> None:
-        session = _StubSession(
-            {
-                "/app/input.csv": b"in,1\n",
-                "/app/summary.json": b'{"v":1}\n',
-                "/app/calc.xlsx": _div0_xlsx_bytes(),
-            }
-        )
-        orig_summary = session.files["/app/summary.json"]
-        orig_calc = session.files["/app/calc.xlsx"]
-
-        snap = await snapshot_via_session(
-            session,
-            sorted(session.files),
-            allowed_roots=["/app"],
-            pre_repair_inventory=["/app/input.csv", "/app/summary.json", "/app/calc.xlsx"],
-        )
-        self.assertTrue(snap["ok"])
-
-        # Corrupt existing deliverables and add junk file.
-        session.files["/app/summary.json"] = b"{broken"
-        session.files["/app/calc.xlsx"] = b"not-a-zip"
-        session.files.pop("/app/input.csv")
-        session.files["/app/bad_extra.csv"] = b"junk\n"
-
-        rb = await rollback_via_session(
-            session,
-            snap,
-            ["/app/input.csv", "/app/summary.json", "/app/calc.xlsx", "/app/bad_extra.csv"],
-            allowed_roots=["/app"],
-        )
-        self.assertTrue(rb["rollback_complete"])
-        self.assertEqual(rb["deleted_new_files"], ["/app/bad_extra.csv"])
-        self.assertNotIn("/app/bad_extra.csv", session.files)
-        self.assertEqual(session.files["/app/input.csv"], b"in,1\n")
-        self.assertEqual(session.files["/app/summary.json"], orig_summary)
-        self.assertEqual(session.files["/app/calc.xlsx"], orig_calc)
-
-    async def test_snapshot_via_session_fails_closed_on_read_or_limit_or_traversal(self) -> None:
-        session = _StubSession({"/app/big.bin": b"X" * 200})
-        bad_limit = await snapshot_via_session(
-            session, ["/app/big.bin"], max_file_bytes=100, allowed_roots=["/app"],
-            pre_repair_inventory=["/app/big.bin"]
-        )
-        self.assertFalse(bad_limit["ok"])
-
-        bad_trav = await snapshot_via_session(
-            session, ["/app/../etc/passwd"], allowed_roots=["/app"], pre_repair_inventory=[]
-        )
-        self.assertFalse(bad_trav["ok"])
-
-        session.fail_read.add("/app/big.bin")
-        bad_read = await snapshot_via_session(
-            session, ["/app/big.bin"], allowed_roots=["/app"], pre_repair_inventory=["/app/big.bin"]
-        )
-        self.assertFalse(bad_read["ok"])
-
-    async def test_rollback_via_session_reports_write_failure(self) -> None:
-        session = _StubSession({"/app/a.json": b'{"ok":true}'})
-        snap = await snapshot_via_session(
-            session, ["/app/a.json"], allowed_roots=["/app"], pre_repair_inventory=["/app/a.json"]
-        )
-        self.assertTrue(snap["ok"])
-        session.fail_write.add("/app/a.json")
-        rb = await rollback_via_session(session, snap, ["/app/a.json"], allowed_roots=["/app"])
-        self.assertFalse(rb["rollback_complete"])
-        self.assertIn("/app/a.json", rb["failures"])
-
-    async def test_unknown_or_unconfirmed_cleanup_is_incomplete(self) -> None:
-        session = _StubSession({"/app/a.json": b'{"ok":true}'})
-        snap = await snapshot_via_session(
-            session, sorted(session.files), allowed_roots=["/app"], pre_repair_inventory=sorted(session.files),
-        )
-        session.files["/app/.new"] = b"junk"
-        result = await rollback_via_session(session, snap, None, allowed_roots=["/app"])
-        self.assertFalse(result["rollback_complete"])
-        original_exec = session.exec
-
-        async def unconfirmed(command, timeout_sec):
-            payload = json.loads(shlex.split(command.split(" && ", 1)[1])[-1])
-            if payload["op"] == "unlink":
-                return {"exit_code": 0, "output": '{"removed":[]}'}
-            return await original_exec(command, timeout_sec)
-
-        with patch.object(session, "exec", side_effect=unconfirmed):
-            result = await rollback_via_session(
-                session, snap, sorted(session.files), allowed_roots=["/app"],
+    async def test_rollback_restores_both_directory_shapes_and_exact_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = _DiskSession(root)
+            bridge = PreExitGateBridge()
+            original = bytes(range(256)) * 200
+            (root / "input" / "empty").mkdir(parents=True)
+            (root / "input" / "data").write_bytes(original)
+            (root / "output").write_bytes(b"")
+            before = await bridge.list_workspace_files(session)
+            self.assertEqual(before, {"/app/input": "directory", "/app/input/empty": "directory",
+                                      "/app/input/data": "file", "/app/output": "file"})
+            snap = await snapshot_via_session(
+                session, ["/app/input/data", "/app/output"], allowed_roots=["/app"],
+                pre_repair_inventory=before,
             )
-        self.assertFalse(result["rollback_complete"])
-        self.assertIn("/app/.new", result["failures"])
+            self.assertTrue(snap["ok"])
+            (root / "input" / "data").unlink()
+            (root / "input" / "empty").rmdir()
+            (root / "input").rmdir()
+            (root / "input").write_bytes(b"bad")
+            (root / "output").unlink()
+            (root / "output" / "new").mkdir(parents=True)
+            (root / "output" / "new" / "junk").write_bytes(b"bad")
+            result = await rollback_via_session(
+                session, snap, await bridge.list_workspace_files(session), allowed_roots=["/app"],
+            )
+            self.assertTrue(result["rollback_complete"], result)
+            self.assertEqual(await bridge.list_workspace_files(session), before)
+            self.assertEqual((root / "input" / "data").read_bytes(), original)
+            self.assertEqual((root / "output").read_bytes(), b"")
+
+    async def test_snapshot_fails_closed_on_missing_file_limit_or_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data").write_bytes(b"0123456789")
+            session = _DiskSession(root)
+            for name, bound in (("data", 9), ("missing", 10), ("../outside", 10)):
+                path = f"/app/{name}"
+                with self.subTest(path=path):
+                    snap = await snapshot_via_session(
+                        session, [path], max_file_bytes=bound, allowed_roots=["/app"],
+                        pre_repair_inventory={path: "file"},
+                    )
+                    self.assertFalse(snap["ok"])
+
+    async def test_lost_inventory_or_linked_parent_does_not_claim_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, outside = base / "task", base / "outside"
+            (root / "input").mkdir(parents=True)
+            outside.mkdir()
+            (root / "input" / "data").write_bytes(b"original")
+            (outside / "data").write_bytes(b"protected")
+            session = _DiskSession(root)
+            before = await PreExitGateBridge().list_workspace_files(session)
+            snap = await snapshot_via_session(
+                session, ["/app/input/data"], allowed_roots=["/app"], pre_repair_inventory=before,
+            )
+            self.assertFalse((await rollback_via_session(session, snap, None, allowed_roots=["/app"]))[
+                "rollback_complete"])
+            (root / "input" / "data").unlink()
+            (root / "input").rmdir()
+            try:
+                (root / "input").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            result = await rollback_via_session(session, snap, before, allowed_roots=["/app"])
+            self.assertFalse(result["rollback_complete"])
+            self.assertEqual((outside / "data").read_bytes(), b"protected")
 
 
 class DEvgUnitTests(unittest.TestCase):
+    def test_no_structural_or_member_regression_for_fewer_findings(self) -> None:
+        broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output.xlsx"
+            output.write_bytes(broken)
+            before = d_evg.inspect_deliverables_extended([str(root)])
+            output.write_bytes(b"not a workbook")
+            after = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertLess(after["total_findings"], before["total_findings"])
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                             "deliverable_integrity_regression")
+            output.unlink()
+            bundle = root / "output.zip"
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("broken.xlsx", broken)
+                archive.writestr("clean.xlsx", _valid_xlsx_bytes())
+            before = d_evg.inspect_deliverables_extended([str(root)])
+            for members in (
+                {"broken.xlsx": b"corrupt", "clean.xlsx": _valid_xlsx_bytes()},
+                {"broken.xlsx": _valid_xlsx_bytes()},
+                {"broken.xlsx": _valid_xlsx_bytes(), "clean.xlsx": _valid_xlsx_bytes()},
+            ):
+                with zipfile.ZipFile(bundle, "w") as archive:
+                    for name, content in members.items():
+                        archive.writestr(name, content)
+                after = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertLess(after["total_findings"], before["total_findings"])
+                self.assertEqual(d_evg.compare_repair_outcome(before, after)["accepted"],
+                                 len(members) == 2 and members["broken.xlsx"] != b"corrupt")
+
+    def test_typed_cells_must_match_their_declared_representation(self) -> None:
+        for cell, issue in (
+            ({"t": "b", "v": "2"}, "invalid boolean cell"),
+            ({"t": "unsupported", "v": "1"}, "unknown cell type"),
+            ({"t": "s"}, "invalid sharedStrings index"),
+            ({"t": "d", "v": "not a date"}, "invalid date cell"),
+        ):
+            with self.subTest(cell=cell):
+                raw = _build_xlsx_bytes([("S", [[{"v": "42"}, cell]])])
+                self.assertEqual(d_evg.inspect_xlsx_bytes(raw, "book.xlsx"),
+                                 [f"XLSX_DEFECT: book.xlsx!S!B1 ({issue})"])
+
+    def test_outer_archives_fit_budget_once_across_both_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            budget = 0
+            for name in ("a.zip", "b.zip"):
+                with zipfile.ZipFile(root / name, "w") as archive:
+                    archive.writestr("clean.xlsx", _valid_xlsx_bytes())
+                budget += (root / name).stat().st_size
+            with patch.object(d_evg, "MAX_WORKSPACE_READ_BYTES", budget):
+                result = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(result["findings"], [])
+            self.assertEqual(len(result["checked_files"]), 2)
+
     def test_valid_xlsx_passes_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1448,6 +1306,7 @@ exec(compile(script, '<container-check>', 'exec'),
             root = Path(tmp).resolve()
             workspace = root / "work"
             workspace.mkdir()
+            (workspace / "input.xlsx").write_bytes(_valid_xlsx_bytes())
             rc = self._readiness_fixture(root)
             for enabled in (False, True):
                 with self.subTest(enabled=enabled):
@@ -1462,21 +1321,38 @@ exec(compile(script, '<container-check>', 'exec'),
                             "pre_exit_gate.py", "workspace_manifest.py", "readiness_check_v15a.py",
                             ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
                         }
+                        canonical = {
+                            "workspace_manifest.py": Path(__file__).resolve().parents[1] / "tools" / "acp" / "workspace_manifest.py",
+                        }
+                        (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+                        manifest = acp_driver.run_container_manifest(
+                            "tb", "tc", str(workspace), host_backup=info["_host_backup"],
+                        )
+                        for records in (manifest["inputs"], manifest["outputs"]):
+                            self.assertEqual(len(records), 1)
+                            if enabled:
+                                self.assertEqual(records[0]["metadata"], "unknown")
+                        (workspace / "calc.xlsx").unlink()
                         if enabled:
-                            expected |= {"d_evg.py", "snapshot.py", ".fm_d_evg_initial_snapshot.json"}
+                            expected |= {"d_evg.py", "snapshot.py"}
+                            canonical.update({
+                                name: Path(__file__).resolve().parents[1] / "harness" / name
+                                for name in ("d_evg.py", "snapshot.py")
+                            })
                             (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
                             report = acp_driver.run_container_d_evg(
                                 "tb", "tc", str(workspace), host_backup=info["_host_backup"]
                             )
                             self.assertEqual(report["total_findings"], 1)
                             self.assertIn("#DIV/0!", report["findings"][0])
-                        self.assertEqual(set(info["_host_backup"]), expected)
+                        self.assertEqual(set(info["_host_backup"]),
+                                         expected | ({".fm_d_evg_initial_snapshot.json"} if enabled else set()))
                         self.assertEqual({p.name for p in target.iterdir()}, expected | {".fm_tool_calls"})
                         self.assertEqual(hashlib.sha256((target / "pre_exit_gate.py").read_bytes()).hexdigest(),
                                          _FROZEN_GATE_HASH)
                         self.assertEqual((target / "readiness_check_v15a.py").read_bytes(), rc.read_bytes())
-                        for name, encoded in info["_host_backup"].items():
-                            self.assertEqual((target / name).read_bytes(), base64.b64decode(encoded))
+                        for name, source in canonical.items():
+                            self.assertEqual((target / name).read_bytes(), source.read_bytes())
             tampered = root / "pre_exit_gate.py"
             tampered.write_bytes(b"modified")
             with patch.object(acp_driver, "_resolve_helper_file", return_value=tampered):
@@ -1570,6 +1446,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 rc = self._readiness_fixture(root)
                 input_bytes = b"\x00pre-existing input\r\n"
                 (ws / ".input.bin").write_bytes(input_bytes)
+                (ws / ".input-dir" / "empty").mkdir(parents=True)
 
                 def on_turn(turn):
                     if turn == 1:
@@ -1577,8 +1454,12 @@ exec(compile(script, '<container-check>', 'exec'),
                     else:
                         (ws / "calc.xlsx").write_bytes(partial if scenario == "readiness_failed" else valid)
                         if scenario == "input_changed":
-                            (ws / ".input.bin").write_bytes(b"damaged")
-                            (ws / ".new-file").write_bytes(b"junk")
+                            (ws / ".input.bin").unlink()
+                            (ws / ".input.bin" / "nested").mkdir(parents=True)
+                            (ws / ".input.bin" / "nested" / "junk").write_bytes(b"junk")
+                            (ws / ".input-dir" / "empty").rmdir()
+                            (ws / ".input-dir").rmdir()
+                            (ws / ".input-dir").write_bytes(b"damaged")
                         if scenario == "readiness_failed":
                             (ws / ".readiness-fail").touch()
 
@@ -1618,9 +1499,11 @@ exec(compile(script, '<container-check>', 'exec'),
                 for private in ("PrivateSheet", "#DIV/0!", ".input.bin"):
                     self.assertNotIn(private, saved)
                 self.assertEqual(
-                    {p.name: p.read_bytes() for p in ws.iterdir()},
+                    {p.name: p.read_bytes() for p in ws.iterdir() if p.is_file()},
                     {".input.bin": input_bytes, "calc.xlsx": valid if scenario == "accept" else broken},
                 )
+                self.assertEqual(list((ws / ".input-dir").iterdir()), [ws / ".input-dir" / "empty"])
+                self.assertEqual(set(ws.iterdir()), {ws / n for n in (".input.bin", ".input-dir", "calc.xlsx")})
                 self.assertFalse((root / "rollback").exists())
 
 

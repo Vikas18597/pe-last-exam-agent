@@ -51,7 +51,8 @@ def stat_entry(fp):
             path = Path(fp)
             _check_parents(path)
             st = path.lstat()
-            return [st.st_size, st.st_mtime_ns, fp, _stat_kind(st) == "file"]
+            kind = _stat_kind(st)
+            return [st.st_size, st.st_mtime_ns, fp, kind if full else kind == "file"]
         st = os.stat(fp)
     except (FileNotFoundError, ValueError):
         if full:
@@ -92,8 +93,7 @@ def stream():
                     fp = os.path.join(dp, d)
                     if _entry_kind(Path(fp)) == "directory":
                         kept.append(d)
-                    else:
-                        yield ("w", fp)
+                    yield ("w", fp)
                 dns[:] = kept
             else:
                 dns[:] = sorted(d for d in dns if d not in prune and not d.startswith(".")
@@ -208,40 +208,9 @@ def _apply_memory_limit(limit_bytes):
     except (OSError, ValueError):
         pass
 
-class _BoundedMemberStream:
-    def __init__(self, fh, owner):
-        self._fh = fh
-        self._owner = owner
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self._fh.close()
-        return False
-
-    def read(self, n=-1):
-        chunk = self._fh.read(n)
-        if chunk:
-            self._owner._read_total += len(chunk)
-            if self._owner._read_total > self._owner._max_bytes:
-                raise _GateResourceLimitError(
-                    "zip archive exceeds decompressed byte limit"
-                )
-        return chunk
-
-    def close(self):
-        self._fh.close()
-
 class _BoundedZipFile:
     def __init__(self, raw, mode, max_bytes):
-        if isinstance(raw, io.BytesIO):
-            stream = raw
-        elif isinstance(raw, (bytes, bytearray)):
-            stream = io.BytesIO(raw)
-        else:
-            stream = raw
-        self._zf = zipfile.ZipFile(stream, mode)
+        self._zf = zipfile.ZipFile(io.BytesIO(raw), mode)
         self._max_bytes = max_bytes
         self._read_total = 0
         declared = sum(max(0, zi.file_size) for zi in self._zf.infolist())
@@ -258,15 +227,6 @@ class _BoundedZipFile:
 
     def infolist(self):
         return self._zf.infolist()
-
-    def namelist(self):
-        return self._zf.namelist()
-
-    def getinfo(self, name):
-        return self._zf.getinfo(name)
-
-    def open(self, name, mode="r"):
-        return _BoundedMemberStream(self._zf.open(name, mode), self)
 
     def testzip(self):
         tested = 0
@@ -323,8 +283,7 @@ def main():
         return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
 
     def _zip_open(fp, mode="r"):
-        source = contents[fp] if isinstance(fp, str) else fp
-        return _BoundedZipFile(source, mode, max_decompressed)
+        return _BoundedZipFile(contents[fp], mode, max_decompressed)
 
     gate["os"] = SimpleNamespace(path=paths, stat=_stat)
     gate["_walk"] = lambda _roots: iter(walked)
@@ -461,7 +420,7 @@ def _extract_json(output: str) -> dict[str, Any]:
     return parsed
 
 
-def _is_valid_stat_info(info: Any) -> bool:
+def _is_valid_stat_info(info: Any, full: bool) -> bool:
     return (
         isinstance(info, list)
         and len(info) == 4
@@ -469,7 +428,8 @@ def _is_valid_stat_info(info: Any) -> bool:
         and info[0] >= 0
         and type(info[1]) is int
         and isinstance(info[2], str)
-        and isinstance(info[3], bool)
+        and (info[3] in ("file", "directory", "link", "junction", "special")
+             if full else isinstance(info[3], bool))
     )
 
 
@@ -572,7 +532,7 @@ class PreExitGateBridge:
                     or len(item) != 3
                     or item[0] not in ("w", "c")
                     or not isinstance(item[1], str)
-                    or (item[2] is not None and not _is_valid_stat_info(item[2]))
+                    or (item[2] is not None and not _is_valid_stat_info(item[2], full))
                 ):
                     raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
                 kind, fp, info = item
@@ -837,7 +797,7 @@ class PreExitGateBridge:
         self,
         session: Any,
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
-    ) -> dict[str, list[Any]]:
+    ) -> dict[str, str]:
         """Returns a complete workspace inventory across the allowed roots."""
         roots = list(_roots_for(getattr(session, "workdir", None)))
         deadline = asyncio.get_running_loop().time() + timeout_sec
@@ -846,7 +806,7 @@ class PreExitGateBridge:
         )
         if set(walked) != files.keys():
             raise RuntimeError("workspace inventory is incomplete")
-        return files
+        return {path: info[3] for path, info in files.items()}
 
     async def inspect_d_evg(
         self,

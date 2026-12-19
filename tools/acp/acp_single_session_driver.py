@@ -304,7 +304,6 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         import d_evg as d_evg_mod
         d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
         d_evg_init_bytes = (json.dumps(d_evg_init, sort_keys=True) + '\n').encode('utf-8')
-        install(stage, target / '.fm_d_evg_initial_snapshot.json', d_evg_init_bytes)
         out['d_evg_sha256'] = hashlib.sha256(helpers['d_evg.py']).hexdigest()
         out['d_evg_initial_snapshot_b64'] = base64.b64encode(d_evg_init_bytes).decode('ascii')
     print(json.dumps(out))
@@ -350,7 +349,8 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     for name, encoded in d['helpers'].items():
         expected = base64.b64decode(encoded)
         (stage / name).write_bytes(expected)
-        if action != 'cleanup' and not matches(target / name, expected):
+        if (action != 'cleanup' and name != '.fm_d_evg_initial_snapshot.json'
+                and not matches(target / name, expected)):
             install(stage, target / name, expected)
     sys.path.insert(0, tmp)
     if 'd_evg.py' in d['helpers'] and action != 'cleanup':
@@ -404,7 +404,9 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
                     full_workspace='d_evg.py' in d['helpers'],
                 )
             elif action == 'manifest':
-                receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
+                receipt = wm.build_workspace_manifest(
+                    workdir, initial_snapshot=initial, enrich_xlsx='d_evg.py' not in d['helpers'],
+                )
             else:
                 raise ValueError(f'Unsupported container check: {action}')
             print(json.dumps(receipt))
