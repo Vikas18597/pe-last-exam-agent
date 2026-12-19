@@ -230,8 +230,11 @@ class Agent:
         final: str,
     ) -> str:
         """Runs shared D-EVG with pre-repair snapshot, 1 bounded repair turn, and rollback."""
+        now = asyncio.get_running_loop().time()
+        left = self.session.time_left()
+        deadline = None if left is None else now + left - self.settings.wrap_up_sec
         before = await self.gate_bridge.inspect_d_evg(
-            self.session, input_snapshot, final
+            self.session, input_snapshot, final, deadline=deadline,
         )
         if before.get("gate_error"):
             await self.session.log("d_evg: gate_error=inspection_failed rollback=false")
@@ -261,13 +264,13 @@ class Agent:
 
         roots = list(_roots_for(getattr(self.session, "workdir", None)))
         try:
-            inventory = await self.gate_bridge.list_workspace_files(self.session)
+            inventory = await self.gate_bridge.list_workspace_files(self.session, deadline=deadline)
             regular = {p for p, kind in inventory.items() if kind == "file"}
             if not set(checked_files) <= regular:
                 raise ValueError("deliverable inventory changed before capture")
             snap = await snapshot_via_session(
                 self.session, sorted(regular), allowed_roots=roots,
-                pre_repair_inventory=inventory,
+                pre_repair_inventory=inventory, deadline=deadline,
             )
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
@@ -279,7 +282,8 @@ class Agent:
                 "repair_skipped=true rollback=false"
             )
             return final
-        if self.session.cancelled.is_set() or self._in_wrap_up():
+        if (self.session.cancelled.is_set() or self._in_wrap_up()
+                or (deadline is not None and asyncio.get_running_loop().time() >= deadline)):
             await self.session.log("d_evg: reason=repair_budget_unavailable repair_skipped=true")
             return final
 
@@ -304,7 +308,7 @@ class Agent:
                 repaired_final = await self._work(messages)
                 after = await self.gate_bridge.inspect_d_evg(
                     self.session, input_snapshot,
-                    "\n".join([repaired_final, *before["missing_citations"]]),
+                    "\n".join((final, repaired_final)),
                 )
                 after_count = after["total_findings"]
                 verdict = d_evg.compare_repair_outcome(before, after)

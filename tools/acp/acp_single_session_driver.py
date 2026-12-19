@@ -363,6 +363,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         runpy.run_path(script, run_name='__main__')
     elif action == 'd_evg':
         import d_evg as d_evg_mod
+        import workspace_manifest as wm
         d_evg_init = json.loads((stage / '.fm_d_evg_initial_snapshot.json').read_text(encoding='utf-8'))
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
@@ -376,9 +377,9 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             receipt['inputs_unchanged'] = True
             for record in d['protected_inputs']:
                 try:
-                    rel = snapshot._validate_relative_posix(record['relpath'])
-                    if 'link' in record:
-                        same = snapshot._entry_record(root / rel) == record['link']
+                    rel = wm._relative_path(record['relpath'], full_workspace=True)
+                    if 'entry' in record:
+                        same = snapshot._entry_record(root / rel) == record['entry']
                     else:
                         same = snapshot._regular_matches(
                             root / rel, record['sha256'], record['size_bytes'], record['mode'],
@@ -1596,9 +1597,9 @@ def _run_acp_episode(
                                 if record["relpath"] not in deliverables
                             ]
                             protected_inputs.extend(
-                                {"relpath": path, "link": entry}
+                                {"relpath": path, "entry": entry}
                                 for path, entry in snapshot_meta["pre_turn2_entries"].items()
-                                if entry.startswith("link:")
+                                if entry != "file"
                             )
                         else:
                             covered = required == captured

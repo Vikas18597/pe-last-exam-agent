@@ -371,12 +371,15 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
   snapshots regular file bytes and modes and records symlink targets, including
   hidden workspace entries outside `.git`.
+  Inspection, inventory, and capture share the Stage-2 pre-wrap-up deadline.
   It skips repair if capture fails or leaves too little time. It keeps at most
   one repair, and only if defects strictly decrease without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
-  members or unresolved missing-file citations, emptying populated workbooks,
+  members or corrupting their previously readable bytes, dropping unresolved
+  missing-file citations, emptying populated workbooks,
   leaving a workbook
-  unverified, or changing pre-repair inputs. The comparison uses full defect
+  unverified, or changing pre-repair inputs, including empty directories.
+  Reinspection includes citations from both summaries. The comparison uses full defect
   attribution, independent of the prompt display limit. On rejection it
   leaves matching files in place and restores changed bytes, modes, symlinks,
   and directory shapes without following workspace

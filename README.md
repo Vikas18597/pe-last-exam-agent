@@ -109,7 +109,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)
   in the submission manifest.
 - CC-EVG (cold-context verification); opt-in D-EVG checks are deterministic
-  and reject package regressions or deletion of pre-repair archive members.
+  and reject package regressions, newly unreadable archive members, and loss
+  of pre-repair inputs, including empty directories.
 - Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See

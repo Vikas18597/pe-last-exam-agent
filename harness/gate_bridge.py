@@ -14,7 +14,7 @@ from typing import Any
 import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness import pre_exit_gate
+from harness import d_evg, pre_exit_gate
 from harness.snapshot import _PATH_SCRIPT
 import protocol
 import taskbridge
@@ -105,7 +105,7 @@ def stream():
         raise ValueError("workspace roots are unavailable")
     for fp in req["cited"]:
         if strict and (".git" in Path(fp).parts
-                       or not any(fp.startswith(root.rstrip("/") + "/") for root in req["roots"])):
+                       or not any(Path(root) in Path(fp).parents for root in req["roots"])):
             continue
         yield ("c", fp)
 entries = []
@@ -722,17 +722,13 @@ class PreExitGateBridge:
         session: Any,
         payload: dict[str, Any],
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         is_d_evg = payload["action"] == "inspect_d_evg"
-        cited = list(dict.fromkeys(
-            match.group(1).rstrip(".")
-            for match in pre_exit_gate.CITED_RE.finditer(payload.get("final_reply", ""))
-            if not pre_exit_gate._is_scratch(match.group(1).rstrip("."))
-            and "/.../" not in match.group(1)
-        ))
-        if not is_d_evg:
-            cited.sort()
-        deadline = asyncio.get_running_loop().time() + timeout_sec
+        cited = d_evg.cited_paths(payload.get("final_reply", ""))
+        gate_deadline = asyncio.get_running_loop().time() + timeout_sec
+        deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         strict = payload["action"] == "inspect_d_evg" or payload.get("strict", False)
         walked, files = await self._collect_metadata(
             session,
@@ -753,7 +749,7 @@ class PreExitGateBridge:
             if is_d_evg
             else (".json", ".csv", ".tsv", ".zip")
         )
-        candidates = list(dict.fromkeys([*walked, *cited]))
+        candidates = list(dict.fromkeys([*(sorted(walked) if is_d_evg else walked), *cited]))
         if is_d_evg:
             candidates.sort(key=lambda fp: posixpath.splitext(fp)[1].lower() == ".xlsx")
         for fp in candidates:
@@ -770,6 +766,7 @@ class PreExitGateBridge:
             elif (
                 pre_exit_gate._is_scratch(fp)
                 or ext not in inspect_exts
+                or (is_d_evg and ext in (".json", ".csv", ".tsv") and info[0] > d_evg.MAX_STRUCTURED_BYTES)
                 or (info[2] in previous and previous[info[2]][:2] == info[:2])
             ):
                 continue
@@ -806,10 +803,13 @@ class PreExitGateBridge:
         self,
         session: Any,
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, str]:
         """Returns a complete workspace inventory across the allowed roots."""
         roots = list(_roots_for(getattr(session, "workdir", None)))
-        deadline = asyncio.get_running_loop().time() + timeout_sec
+        gate_deadline = asyncio.get_running_loop().time() + timeout_sec
+        deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         walked, files = await self._collect_metadata(
             session, roots, [], deadline, timeout_sec, strict=True, full=True,
         )
@@ -822,6 +822,8 @@ class PreExitGateBridge:
         session: Any,
         input_snapshot: dict[str, Any] | None,
         final_reply: str,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Runs shared D-EVG (frozen pre_exit_gate + .xlsx checks) in bounded worker."""
         if input_snapshot is None:
@@ -844,6 +846,7 @@ class PreExitGateBridge:
                     "input_snapshot": input_snapshot,
                     "final_reply": final_reply,
                 },
+                deadline=deadline,
             )
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise

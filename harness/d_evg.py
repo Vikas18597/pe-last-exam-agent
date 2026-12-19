@@ -99,14 +99,16 @@ class _BoundedZipFile(zipfile.ZipFile):
         return _read_zip_member_bounded(self, name, MAX_DECOMPRESSED_BYTES, self.budget)
 
     def testzip(self):
+        return next(self.failed_members(), None)
+
+    def failed_members(self):
         for info in self.infolist():
             try:
                 with self.open(info) as handle:
                     while handle.read(_READ_CHUNK_BYTES):
                         pass
-            except (zipfile.BadZipFile, zlib.error):
-                return info.filename
-        return None
+            except (zipfile.BadZipFile, zlib.error, RuntimeError):
+                yield info.filename
 
 
 class _SpreadsheetXML(ET.TreeBuilder):
@@ -175,8 +177,42 @@ def _relationships(root: ET.Element) -> dict[str, ET.Element]:
 
 
 def _rich_text(root: ET.Element, ns: str) -> str:
-    return "".join(elem.text or "" for elem in [*root.findall(ns + "t"),
-                                                *root.findall(f"{ns}r/{ns}t")])
+    def children(element, order, repeated=()):
+        if (element.text or "").strip():
+            raise ValueError("unexpected text in rich string")
+        last = -1
+        for child in element:
+            tag = child.tag.removeprefix(ns)
+            if not child.tag.startswith(ns) or tag not in order:
+                raise ValueError("unexpected rich string child")
+            index = order.index(tag)
+            if index < last or (index == last and tag not in repeated):
+                raise ValueError("unexpected rich string child")
+            if (child.tail or "").strip():
+                raise ValueError("unexpected text after rich string child")
+            last = index
+        return list(element)
+
+    def text(element):
+        if len(element):
+            raise ValueError("unexpected child inside rich string text")
+        return element.text or ""
+
+    parts = []
+    for child in children(root, ("t", "r", "rPh", "phoneticPr"), ("r", "rPh")):
+        if child.tag == ns + "t":
+            parts.append(text(child))
+        elif child.tag in (ns + "r", ns + "rPh"):
+            order = ("rPr", "t") if child.tag == ns + "r" else ("t",)
+            run = children(child, order)
+            if not run or run[-1].tag != ns + "t":
+                raise ValueError("rich string run is missing text")
+            value = text(run[-1])
+            if child.tag == ns + "r":
+                parts.append(value)
+        elif len(child) or (child.text or "").strip():
+            raise ValueError("unexpected phonetic properties content")
+    return "".join(parts)
 
 
 def _classify_cell_value(value: str) -> str | None:
@@ -293,15 +329,23 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                         cell_ref = cell.attrib.get("r") or f"R{row_num}C{col_num}"
                         cell_type = cell.attrib.get("t", "n")
 
-                        formula = cell.findtext(ns + "f", "").strip()
-                        raw_value = cell.findtext(ns + "v", "")
-                        value = raw_value.strip()
-                        issue = None
                         inline = cell.find(ns + "is")
                         cached = cell.find(ns + "v")
-                        if any(len(cell.findall(ns + tag)) > 1 for tag in ("v", "f", "is")):
+                        formula_element = cell.find(ns + "f")
+                        issue = None
+                        malformed = any(elem is not None and len(elem) for elem in (cached, formula_element))
+                        if malformed:
+                            issue = "unexpected child inside value or formula"
+                        elif any(len(cell.findall(ns + tag)) > 1 for tag in ("v", "f", "is")):
                             issue = "duplicate cell element"
-                        elif cell_type not in {"n", "s", "inlineStr", "str", "b", "e", "d"}:
+                        formula = "" if malformed or formula_element is None else (formula_element.text or "").strip()
+                        raw_value = "" if malformed or cached is None else (cached.text or "")
+                        value = raw_value.strip()
+                        if issue:
+                            total_populated_cells += bool(value or formula)
+                            findings.append(f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})")
+                            continue
+                        if cell_type not in {"n", "s", "inlineStr", "str", "b", "e", "d"}:
                             issue = "unknown cell type"
                         elif inline is not None and cell_type != "inlineStr":
                             issue = "unexpected inline string"
@@ -361,6 +405,8 @@ def _inspect_zip_xlsx_members(
     defective_members = set()
     try:
         with _BoundedZipFile(raw) as zf:
+            invalid_members.update(zf.failed_members())
+            defective_members.update(invalid_members)
             members = sorted(
                 (
                     zi
@@ -381,7 +427,10 @@ def _inspect_zip_xlsx_members(
                     continue
                 label = f"{path}::{zi.filename}"
                 try:
-                    issues = inspect_xlsx_bytes(zf.read(zi), label)
+                    issues = (
+                        [f"INVALID_XLSX: {label} (unreadable ZIP member)"]
+                        if zi.filename in invalid_members else inspect_xlsx_bytes(zf.read(zi), label)
+                    )
                 except _BoundedReadError:
                     raise
                 except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
@@ -401,6 +450,11 @@ def _inspect_zip_xlsx_members(
 _ARTIFACT = re.compile(r"(/app/\.devg-[0-9]+/)")
 
 
+def cited_paths(final_reply: str) -> list[str]:
+    paths = {match.group(1).rstrip(".") for match in pre_exit_gate.CITED_RE.finditer(final_reply)}
+    return sorted(path for path in paths if not pre_exit_gate._is_scratch(path) and "/.../" not in path)
+
+
 def _frozen_view(walked, files, read, final_reply=""):
     aliases = {}
     paths = {}
@@ -412,10 +466,8 @@ def _frozen_view(walked, files, read, final_reply=""):
         aliases[alias] = path
         return alias
 
-    virtual_walk = [alias_for(path) for path in walked]
-    reply = pre_exit_gate.CITED_RE.sub(
-        lambda match: alias_for(match.group(1).rstrip(".")), final_reply
-    )
+    virtual_walk = [alias_for(path) for path in sorted(walked)]
+    reply = "\n".join(alias_for(path) for path in cited_paths(final_reply))
 
     def get_stat(alias):
         fp = aliases[alias]
@@ -475,8 +527,7 @@ def _local_view(roots, final_reply):
                           if not name.startswith("."))
     walked = list(dict.fromkeys(walked))
     files = {}
-    cited = (m.group(1).rstrip(".") for m in pre_exit_gate.CITED_RE.finditer(final_reply))
-    for path in dict.fromkeys([*walked, *cited]):
+    for path in dict.fromkeys([*walked, *cited_paths(final_reply)]):
         if ".git" in Path(path).parts:
             continue
         try:
@@ -559,7 +610,6 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     checked_aliases = {aliases[alias]: alias for alias in base["checked_files"]}
     by_artifact: dict[str, set[str]] = {}
     global_findings = set()
-    missing_citations = set()
     for finding in base["findings"]:
         code, _, detail = finding.partition(": ")
         match = _ARTIFACT.match(detail)
@@ -567,8 +617,6 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
             global_findings.add(finding)
             continue
         path = paths[match[0]]
-        if code == "MISSING_OR_EMPTY" and path not in files:
-            missing_citations.add(path)
         alias = match[0] + path.replace("\\", "/").lstrip("/")
         text = f"{code}: {path}{detail[len(alias):]}"
         by_artifact.setdefault(path, set()).add(text)
@@ -641,7 +689,6 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "archive_members": archive_members,
         "empty_workbooks": empty_workbooks,
         "populated_workbooks": populated_workbooks,
-        "missing_citations": sorted(missing_citations),
         "invalid_archive_members": invalid_archive_members,
         "clean_archive_members": clean_archive_members,
         "inspection_incomplete": incomplete,
@@ -681,7 +728,7 @@ def compare_repair_outcome(
     after_clean = after_result.get("clean_archive_members", {})
     member_regressions = any(
         set(members) - set(after_members.get(path, ()))
-        or (set(members) - set(before_invalid.get(path, ()))) & set(after_invalid.get(path, ()))
+        or set(after_invalid.get(path, ())) - set(before_invalid.get(path, ()))
         or set(before_clean.get(path, ())) - set(after_clean.get(path, ()))
         for path, members in before_members.items()
     )

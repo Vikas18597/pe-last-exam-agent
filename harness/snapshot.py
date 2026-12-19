@@ -267,17 +267,6 @@ def _normalize_roots(roots: Sequence[str | Path]) -> list[Path]:
     return canonical
 
 
-def _validate_relative_posix(relpath: Any) -> Path:
-    if not isinstance(relpath, str) or not relpath or "\0" in relpath:
-        raise ValueError(f"Invalid relative snapshot path: {relpath!r}")
-    if os.name == "nt" and ("\\" in relpath or ":" in relpath):
-        raise ValueError(f"Invalid relative snapshot path: {relpath!r}")
-    parts = relpath.split("/")
-    if any(not part or part in (".", "..") for part in parts):
-        raise ValueError(f"Path traversal in snapshot path: {relpath!r}")
-    return Path(*parts)
-
-
 def _match_root_and_check_regular(
     roots: Sequence[Path], raw_path: str | Path
 ) -> tuple[Path, Path, Path]:
@@ -378,6 +367,7 @@ async def snapshot_via_session(
     max_total_bytes: int = MAX_SESSION_SNAPSHOT_TOTAL_BYTES,
     allowed_roots: Sequence[str],
     pre_repair_inventory: Mapping[str, str],
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Captures exact raw bytes + SHA-256 of deliverable files over a PLE Session.
 
@@ -396,7 +386,9 @@ async def snapshot_via_session(
         if normalized_paths != {p for p, kind in inventory.items() if kind == "file"}:
             raise ValueError("snapshot inventory is incomplete")
         for fp in sorted(normalized_paths):
-            data, mode = await _session_read(session, fp, min(max_file_bytes, max_total_bytes - total_bytes))
+            data, mode = await _session_read(
+                session, fp, min(max_file_bytes, max_total_bytes - total_bytes), deadline,
+            )
             total_bytes += len(data)
             files[fp] = {
                 "data": data,
@@ -438,7 +430,7 @@ else:
     if req["op"] == "mkdir":
         _ensure_directory(path)
         print("{}")
-    elif req["op"] == "link":
+    elif req["op"] == "entry":
         print(json.dumps({"entry": _entry_record(path)}))
     elif req["op"] == "restore_link":
         _restore_link(path, req["entry"])
@@ -486,7 +478,10 @@ else:
 """
 
 
-async def _session_file_command(session: Any, request: dict[str, Any]) -> dict[str, Any]:
+async def _session_file_command(
+    session: Any, request: dict[str, Any], *, deadline: float | None = None,
+    on_dispatch: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     cmd = (
         "PY=$(command -v python3 || command -v python) && "
         f'"$PY" -I -B -c {shlex.quote(_SESSION_FILES)} '
@@ -494,7 +489,15 @@ async def _session_file_command(session: Any, request: dict[str, Any]) -> dict[s
     )
     if len(shlex.quote(cmd).encode("utf-8")) >= RELAY_MAX_ARG_BYTES // 2:
         raise RuntimeError("snapshot command exceeds relay argument limit")
-    res = await session.exec(cmd, timeout_sec=30)
+    timeout = 30.0 if deadline is None else min(30.0, deadline - asyncio.get_running_loop().time())
+    if timeout <= 0:
+        raise TimeoutError("snapshot deadline expired")
+    if on_dispatch is not None:
+        on_dispatch()
+    async with asyncio.timeout(timeout if deadline is not None else None):
+        res = await session.exec(cmd, timeout_sec=max(1, int(timeout)))
+    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError("snapshot deadline expired")
     if res.get("timed_out") or res.get("truncated") or res.get("exit_code") != 0:
         raise RuntimeError("snapshot command failed")
     result = json.loads(res["output"])
@@ -503,14 +506,16 @@ async def _session_file_command(session: Any, request: dict[str, Any]) -> dict[s
     return result
 
 
-async def _session_read(session: Any, path: str, limit: int) -> tuple[bytes, int]:
+async def _session_read(
+    session: Any, path: str, limit: int, deadline: float | None,
+) -> tuple[bytes, int]:
     identity = None
     data = bytearray()
     while True:
         receipt = await _session_file_command(session, {
             "op": "read", "path": path, "limit": limit, "offset": len(data),
             "length": _SESSION_CHUNK_BYTES,
-        })
+        }, deadline=deadline)
         current = receipt["identity"]
         size = current[0]
         if type(size) is not int or not 0 <= size <= limit or (identity is not None and identity != current):
@@ -535,8 +540,8 @@ async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bo
             if match["matches"] is not True:
                 return False
         for path, entry in snapshot_record["pre_repair_inventory"].items():
-            if entry.startswith("link:") and (
-                await _session_file_command(session, {"op": "link", "path": path})
+            if entry != "file" and (
+                await _session_file_command(session, {"op": "entry", "path": path})
             )["entry"] != entry:
                 return False
     except Exception as exc:
@@ -571,11 +576,6 @@ async def rollback_via_session(
     snap_files: dict[str, dict[str, Any]] = snapshot_record["files"]
     pre_inventory = snapshot_record["pre_repair_inventory"]
 
-    async def mutate(request):
-        if on_mutation is not None:
-            on_mutation()
-        return await _session_file_command(session, request)
-
     failures: list[str] = []
     if post_repair_paths is None:
         failures.append("post_repair_inventory_unavailable")
@@ -590,7 +590,7 @@ async def rollback_via_session(
             continue
         old_kind = pre_inventory.get(norm)
         if old_kind is None or kind.partition(":")[0] != old_kind.partition(":")[0]:
-            new_paths[norm] = kind
+            new_paths[norm] = kind.partition(":")[0]
 
     batches: list[dict[str, str]] = []
     batch: dict[str, str] = {}
@@ -606,7 +606,9 @@ async def rollback_via_session(
         batches.append(batch)
     for batch in batches:
         try:
-            receipt = await mutate({"op": "unlink", "entries": batch})
+            receipt = await _session_file_command(
+                session, {"op": "unlink", "entries": batch}, on_dispatch=on_mutation,
+            )
             removed = receipt["removed"]
             if not isinstance(removed, list) or not set(removed) <= set(batch):
                 raise ValueError("invalid cleanup receipt")
@@ -621,7 +623,9 @@ async def rollback_via_session(
         if kind == "directory" and (post_repair_paths or {}).get(path) != kind:
             try:
                 _validate_posix_session_path(path, allowed_roots)
-                await mutate({"op": "mkdir", "path": path})
+                await _session_file_command(
+                    session, {"op": "mkdir", "path": path}, on_dispatch=on_mutation,
+                )
             except Exception as exc:
                 if _is_cancelled_exc(exc):
                     raise
@@ -631,7 +635,10 @@ async def rollback_via_session(
         if entry.startswith("link:") and (post_repair_paths or {}).get(path) != entry:
             try:
                 _validate_posix_session_path(path, allowed_roots)
-                await mutate({"op": "restore_link", "path": path, "entry": entry})
+                await _session_file_command(
+                    session, {"op": "restore_link", "path": path, "entry": entry},
+                    on_dispatch=on_mutation,
+                )
             except Exception as exc:
                 if _is_cancelled_exc(exc):
                     raise
@@ -647,6 +654,13 @@ async def rollback_via_session(
         token = uuid.uuid4().hex
         request = {"path": fp, "token": token}
         pending = False
+
+        def mark_write_dispatch():
+            nonlocal pending
+            if on_mutation is not None:
+                on_mutation()
+            pending = True
+
         try:
             _validate_posix_session_path(fp, allowed_roots)
             expected = {"sha256": expected_sha, "size": expected_size, "mode": entry["mode"]}
@@ -657,13 +671,14 @@ async def rollback_via_session(
                 actual_sha = expected_sha
             else:
                 for offset in range(0, max(1, len(raw_bytes)), _SESSION_CHUNK_BYTES):
-                    pending = True
-                    written = await mutate({
+                    written = await _session_file_command(session, {
                         **request, "op": "write", "offset": offset,
                         "data": base64.b64encode(raw_bytes[offset:offset + _SESSION_CHUNK_BYTES]).decode("ascii"),
-                    })
+                    }, on_dispatch=mark_write_dispatch)
                     request["identity"] = written["identity"]
-                receipt = await mutate({**request, **expected, "op": "finish"})
+                receipt = await _session_file_command(
+                    session, {**request, **expected, "op": "finish"}, on_dispatch=on_mutation,
+                )
                 pending = False
                 actual_sha = receipt["sha256"]
             if actual_sha != expected_sha:
@@ -674,7 +689,9 @@ async def rollback_via_session(
             failures.append(fp)
             if pending:
                 try:
-                    await mutate({**request, "op": "discard"})
+                    await _session_file_command(
+                        session, {**request, "op": "discard"}, on_dispatch=on_mutation,
+                    )
                 except Exception as cleanup_exc:
                     if _is_cancelled_exc(cleanup_exc):
                         raise
