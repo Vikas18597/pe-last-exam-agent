@@ -104,6 +104,11 @@ def _open_regular(path: Path, anchor_fd=None):
         return _open_leaf(name, fd)
 
 
+def _file_version(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev,
+            st.st_ino, stat.S_IMODE(st.st_mode))
+
+
 def _read_regular_bounded(path: Path, limit: int, anchor_fd=None) -> bytes:
     return _capture_regular(path, limit, anchor_fd)[0]
 
@@ -113,9 +118,9 @@ def _capture_regular(path: Path, limit: int, anchor_fd=None) -> tuple[bytes, int
         st = os.fstat(handle.fileno())
         if st.st_size > limit:
             raise ValueError("file exceeds read bound")
-        raw = handle.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError("file exceeds read bound")
+        raw = handle.read(st.st_size + 1)
+        if len(raw) != st.st_size or _file_version(st) != _file_version(os.fstat(handle.fileno())):
+            raise OSError("file changed during read")
         return raw, stat.S_IMODE(st.st_mode)
 
 
@@ -177,6 +182,8 @@ def _replace_leaf(pending, name, fd, expected_sha, expected_size, mode, identity
             raise ValueError("restore staging file changed")
         if st.st_size != expected_size or hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha:
             raise ValueError("restore bytes do not match snapshot")
+        if _file_version(st) != _file_version(os.fstat(handle.fileno())):
+            raise ValueError("restore staging file changed")
         if os.name != "nt":
             os.fchmod(handle.fileno(), mode)
     if not os.path.samestat(st, os.stat(pending, dir_fd=fd, follow_symlinks=False)):
@@ -188,7 +195,10 @@ def _replace_leaf(pending, name, fd, expected_sha, expected_size, mode, identity
         st = os.fstat(handle.fileno())
         if st.st_size != expected_size or stat.S_IMODE(st.st_mode) != mode:
             raise ValueError("restored file size or mode changed")
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        if _file_version(st) != _file_version(os.fstat(handle.fileno())):
+            raise ValueError("restored file changed during verification")
+        return digest
 
 
 def _pending_name(path: Path, token: str, fd):
@@ -209,7 +219,8 @@ def _regular_matches(path: Path, expected_sha: str, size: int, mode: int) -> boo
                 if remaining < 0:
                     return False
                 digest.update(chunk)
-            return remaining == 0 and digest.hexdigest() == expected_sha
+            return (remaining == 0 and digest.hexdigest() == expected_sha
+                    and _file_version(st) == _file_version(os.fstat(handle.fileno())))
     except (FileNotFoundError, ValueError):
         return False
 
@@ -231,7 +242,8 @@ def _restore_regular(path: Path, data: bytes, expected_sha: str, mode: int) -> s
 
 _PATH_SCRIPT = "import os, stat\nfrom pathlib import Path\nfrom contextlib import contextmanager\n" + "\n".join(
     inspect.getsource(fn)
-    for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf, _open_regular, _entry_record)
+    for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf,
+               _open_regular, _entry_record, _file_version)
 )
 
 
@@ -321,7 +333,8 @@ def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES, anchor_fd=
     hasher = hashlib.sha256()
     total = 0
     with _open_regular(path, anchor_fd) as fh:
-        if os.fstat(fh.fileno()).st_size > limit:
+        st = os.fstat(fh.fileno())
+        if st.st_size > limit:
             raise ValueError("file exceeds verification limit")
         while True:
             chunk = fh.read(HASH_CHUNK_BYTES)
@@ -331,6 +344,8 @@ def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES, anchor_fd=
             if total > limit:
                 raise ValueError("file exceeds verification limit")
             hasher.update(chunk)
+        if total != st.st_size or _file_version(st) != _file_version(os.fstat(fh.fileno())):
+            raise ValueError("file changed during verification")
     return hasher.hexdigest(), total
 
 
@@ -444,10 +459,8 @@ else:
                 raise ValueError("file exceeds snapshot limit")
             handle.seek(req["offset"])
             raw = handle.read(req["length"])
-            current = os.fstat(handle.fileno())
-            identity = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode)]
-            if identity != [current.st_size, current.st_mtime_ns, current.st_ctime_ns,
-                            current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)]:
+            identity = _file_version(st)
+            if identity != _file_version(os.fstat(handle.fileno())):
                 raise ValueError("file changed during read")
             print(json.dumps({"identity": identity, "data": base64.b64encode(raw).decode("ascii")}))
     else:

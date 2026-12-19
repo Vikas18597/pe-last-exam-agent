@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-3 repair integrity and deadlines).**
+**Last updated: 2026-12-19 (Wave 20 PR-3 verification parity and repair integrity).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -462,3 +462,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   directories. Both verifier paths use deterministic read order. Stage-2
   carries citations forward, bounds pre-repair capture by the wrap-up
   deadline, and dispatches rollback cleanup without link targets.
+- 2026-12-19: Wave 20 PR-3 review rejects malformed spreadsheet cell structure
+  and checks readable structured ZIP members even when a sibling fails CRC.
+  Exact citations, shared read limits, stable snapshot reads, and deadline
+  checks through worker startup close the remaining repair admission gaps.

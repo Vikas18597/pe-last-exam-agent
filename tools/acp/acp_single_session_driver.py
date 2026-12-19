@@ -87,12 +87,15 @@ def utc_now() -> str:
 
 
 def _resolve_helper_file(filename: str) -> Path:
-    candidates: list[Path] = [HERE / filename]
-    if filename in ("pre_exit_gate.py", "d_evg.py", "snapshot.py"):
-        candidates.insert(0, REPO_ROOT / "harness" / filename)
-    helper_dir = os.environ.get("PLE_ACP_HELPER_DIR")
-    if helper_dir:
-        candidates.append(Path(helper_dir) / filename)
+    if filename in ("d_evg.py", "snapshot.py"):
+        candidates = [REPO_ROOT / "harness" / filename]
+    else:
+        candidates = [HERE / filename]
+        if filename == "pre_exit_gate.py":
+            candidates.insert(0, REPO_ROOT / "harness" / filename)
+        helper_dir = os.environ.get("PLE_ACP_HELPER_DIR")
+        if helper_dir:
+            candidates.append(Path(helper_dir) / filename)
     for cand in candidates:
         if cand.is_file():
             return cand

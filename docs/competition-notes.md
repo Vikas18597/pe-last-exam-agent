@@ -366,20 +366,26 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   inside the read-only [gate bridge](../harness/gate_bridge.py) and adds
   pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) OPC integrity, non-empty
   sheet/cell, formula-error (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
-  `#NUM!`, `#NULL!`), and placeholder checks. Only concrete defects admit
-  repair; archives beyond the read limit are reported as unverified. When defects are found and
+  `#NUM!`, `#NULL!`), and placeholder checks. Malformed cell and string structure
+  is an integrity failure. The [shared verifier](../harness/d_evg.py) also
+  checks readable JSON, CSV, and TSV members when another ZIP member fails
+  CRC. Files beyond the shared read limits are unverified without suppressing
+  verified sibling defects. Only concrete defects admit repair. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
   snapshots regular file bytes and modes and records symlink targets, including
   hidden workspace entries outside `.git`.
-  Inspection, inventory, and capture share the Stage-2 pre-wrap-up deadline.
+  Pre-repair inspection, including [worker startup](../harness/gate_bridge.py),
+  inventory, and capture share the Stage-2 pre-wrap-up deadline.
+  [Snapshot reads](../harness/snapshot.py) reject a file that changes while its
+  bytes are captured.
   It skips repair if capture fails or leaves too little time. It keeps at most
   one repair, and only if defects strictly decrease without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
   members or corrupting their previously readable bytes, dropping unresolved
   missing-file citations, emptying populated workbooks,
-  leaving a workbook
-  unverified, or changing pre-repair inputs, including empty directories.
-  Reinspection includes citations from both summaries. The comparison uses full defect
+  leaving an artifact unverified, or changing pre-repair inputs, including
+  empty directories. Reinspection includes exact paths and explicit
+  `archive.zip::member` references from both summaries. The comparison uses full defect
   attribution, independent of the prompt display limit. On rejection it
   leaves matching files in place and restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
