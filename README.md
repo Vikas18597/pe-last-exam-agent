@@ -110,8 +110,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   in the submission manifest.
 - CC-EVG (cold-context verification); opt-in D-EVG checks are deterministic
   and reject misplaced worksheet data, sheet loss, new package-part read failures,
-  corruption of cited hidden ZIP members, and loss of pre-repair inputs,
-  including empty directories.
+  corruption of cited hidden ZIP members, cleared caches on erroneous formulas,
+  and loss of pre-repair inputs, including empty directories.
 - Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See

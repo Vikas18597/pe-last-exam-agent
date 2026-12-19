@@ -535,7 +535,10 @@ if req["op"] == "unlink":
     for raw, kind in req["entries"].items():
         path = Path(raw)
         try:
-            _with_directory_access(path.parent, _remove_entry, path, kind)
+            if raw in req["workspace_roots"]:
+                _remove_entry(path, kind)
+            else:
+                _with_directory_access(path.parent, _remove_entry, path, kind)
         except (OSError, ValueError):
             continue
         removed.append(raw)
@@ -693,14 +696,14 @@ async def rollback_via_session(
 
     snap_files: dict[str, dict[str, Any]] = snapshot_record["files"]
     pre_inventory = snapshot_record["pre_repair_inventory"]
+    roots = sorted({posixpath.normpath(root) for root in allowed_roots})
 
     failures: list[str] = []
     deleted_new_files: list[str] = []
 
-    for root in allowed_roots:
-        if _is_directory_record(pre_inventory.get(posixpath.normpath(root), "")):
+    for root in roots:
+        if _is_directory_record(pre_inventory.get(root, "")):
             try:
-                root = posixpath.normpath(root)
                 await _session_file_command(
                     session, {"op": "prepare_root", "path": root},
                     on_dispatch=on_mutation,
@@ -716,8 +719,8 @@ async def rollback_via_session(
 
         post_inventory = await PreExitGateBridge().list_workspace_files(
             session,
-            roots=sorted({_validate_posix_session_path(root, allowed_roots, allow_root=True)
-                          for root in allowed_roots}),
+            roots=[_validate_posix_session_path(root, allowed_roots, allow_root=True)
+                   for root in roots],
             rollback_failures=failures,
         )
     except Exception as exc:
@@ -728,13 +731,13 @@ async def rollback_via_session(
     new_paths = {}
     for raw_p, kind in post_inventory.items():
         try:
-            norm = _validate_posix_session_path(raw_p, allowed_roots, allow_root=_is_directory_record(kind))
+            norm = _validate_posix_session_path(raw_p, allowed_roots, allow_root=True)
         except ValueError:
             failures.append(str(raw_p))
             continue
         old_kind = pre_inventory.get(norm)
         if old_kind is None or kind.partition(":")[0] != old_kind.partition(":")[0]:
-            if norm in allowed_roots:
+            if norm in roots and old_kind is not None:
                 failures.append(norm)
             else:
                 new_paths[norm] = kind.partition(":")[0]
@@ -754,7 +757,8 @@ async def rollback_via_session(
     for batch in batches:
         try:
             receipt = await _session_file_command(
-                session, {"op": "unlink", "entries": batch}, on_dispatch=on_mutation,
+                session, {"op": "unlink", "entries": batch, "workspace_roots": roots},
+                on_dispatch=on_mutation,
             )
             removed = receipt["removed"]
             if not isinstance(removed, list) or not set(removed) <= set(batch):

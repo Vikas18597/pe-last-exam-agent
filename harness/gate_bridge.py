@@ -85,8 +85,16 @@ def stream():
             root_st = os.lstat(root) if strict else os.stat(root)
         except FileNotFoundError:
             continue
+        except (OSError, ValueError):
+            if not rollback:
+                raise
+            yield ("e", root)
+            continue
         if strict and _stat_kind(root_st) != "directory":
-            raise ValueError("invalid workspace root")
+            if not rollback:
+                raise ValueError("invalid workspace root")
+            yield ("w", root)
+            continue
         if not stat.S_ISDIR(root_st.st_mode):
             continue
         active_roots += 1
@@ -127,7 +135,7 @@ def stream():
             for fn in sorted(fns):
                 if not fn.startswith("."):
                     yield ("w", os.path.join(dp, fn))
-    if strict and not active_roots:
+    if strict and not active_roots and not rollback:
         raise ValueError("workspace roots are unavailable")
     for fp in req["cited"]:
         if strict and (".git" in Path(fp).parts
@@ -144,7 +152,7 @@ for kind, fp in stream():
         continue
     try:
         item = [kind, fp, None if kind == "e" else stat_entry(fp)]
-    except OSError:
+    except (OSError, ValueError):
         if not rollback:
             raise
         item = ["e", fp, None]

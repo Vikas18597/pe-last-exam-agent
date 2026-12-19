@@ -326,6 +326,7 @@ def _run_gate_command_in_workspace(
         paths = {local(path): path for path in request["entries"]}
         request["entries"] = {mapped: request["entries"][original]
                               for mapped, original in paths.items()}
+        request["workspace_roots"] = [local(path) for path in request["workspace_roots"]]
 
     runner = """
 import os, sys
@@ -1245,6 +1246,41 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(result["deleted_new_files"]), new_count)
             self.assertFalse(any(root.glob("generated-*.txt")))
 
+    async def test_rollback_restores_absence_of_new_secondary_root(self) -> None:
+        for kind in ("directory", "file", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "task"
+                secondary = root.parent / "__absent_workspace__"
+                root.mkdir()
+                report = root / "report.bin"
+                report.write_bytes(b"original")
+                bridge, session = PreExitGateBridge(), _DiskSession(root)
+                roots = ["/app", "/workspace"]
+                before = await bridge.list_workspace_files(session, roots=roots)
+                snap = await snapshot_via_session(
+                    session, ["/app/report.bin"], allowed_roots=roots, pre_repair_inventory=before,
+                )
+                if kind == "directory":
+                    (secondary / "subdir").mkdir(parents=True)
+                    (secondary / "subdir" / "new.bin").write_bytes(b"new")
+                elif kind == "file":
+                    secondary.write_bytes(b"new")
+                else:
+                    try:
+                        secondary.symlink_to(root, target_is_directory=True)
+                    except (OSError, NotImplementedError) as exc:
+                        self.skipTest(str(exc))
+                report.write_bytes(b"repaired")
+                (root / "junk.bin").write_bytes(b"new")
+
+                result = await rollback_via_session(session, snap, allowed_roots=roots)
+
+                self.assertTrue(result["rollback_complete"], result)
+                self.assertEqual(report.read_bytes(), b"original")
+                self.assertFalse((root / "junk.bin").exists())
+                self.assertFalse(os.path.lexists(secondary))
+                self.assertEqual(await bridge.list_workspace_files(session, roots=roots), before)
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
     async def test_rollback_does_not_chmod_untouched_readonly_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1380,6 +1416,38 @@ class DEvgUnitTests(unittest.TestCase):
                     self.assertTrue(any(f.startswith(f"{code}: {path}::{hidden}") for f in after["findings"]))
                     self.assertTrue(d_evg.compare_repair_outcome(before, after)["should_rollback"])
                     self.assertEqual(inspect(valid, content, "")["findings"], [])
+
+    def test_cited_hidden_workbook_counts_as_archive_content_after_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.zip"
+            reply = f"See `{path}::.report.xlsx`."
+
+            def inspect(raw, summary):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr(".report.xlsx", raw)
+                    archive.writestr("__MACOSX/metadata", b"metadata")
+                return d_evg.inspect_deliverables_extended([tmp], final_reply=summary)
+
+            before = inspect(_div0_xlsx_bytes(), reply)
+            self.assertEqual(before["total_findings"], 1)
+            after = inspect(_valid_xlsx_bytes(), reply)
+            self.assertEqual(after["findings"], [])
+            self.assertTrue(d_evg.compare_repair_outcome(before, after)["accepted"])
+            self.assertEqual(inspect(_valid_xlsx_bytes(), "")["findings"],
+                             [f"INVALID_ZIP: {path} (empty archive)"])
+
+    def test_unclosed_archive_citation_does_not_consume_later_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bundle.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("report.xlsx", _valid_xlsx_bytes())
+            for member in ("report.xlsx", "missing.xlsx"):
+                with self.subTest(member=member):
+                    reply = f"See `{path}::{member}\nThen read `these notes`."
+                    result = d_evg.inspect_deliverables_extended([tmp], final_reply=reply)
+                    self.assertEqual(result["findings"], [] if member == "report.xlsx" else [
+                        f"MISSING_OR_EMPTY: {path}::{member}",
+                    ])
 
     def test_typed_cell_values_and_strings_reject_unexpected_children(self) -> None:
         raw = _build_xlsx_bytes(
@@ -2141,7 +2209,7 @@ class DEvgUnitTests(unittest.TestCase):
             snap = pre_exit_gate.snapshot_workspace([str(root)])
             (root / "many.xlsx").write_bytes(_build_xlsx_bytes([("S1", many_cells)]))
             res = d_evg.inspect_deliverables_extended([str(root)], snap, "")
-            self.assertEqual(len(res["findings"]), d_evg.MAX_FINDINGS)
+            self.assertEqual(len(res["findings"]), pre_exit_gate.MAX_FINDINGS)
             self.assertEqual(res["total_findings"], 34)
             self.assertEqual(res["findings"], sorted(res["findings"]))
 
@@ -2423,6 +2491,52 @@ class DEvgUnitTests(unittest.TestCase):
 
 
 class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_formula_repair_requires_a_cache_for_still_present_error_formulas(self) -> None:
+        for nested in (False, True):
+            for cache in ({}, {"v": ""}, {"v": "50"}):
+                with self.subTest(nested=nested, cache=cache), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    artifact = root / ("bundle.zip" if nested else "calc.xlsx")
+
+                    def wrap(raw):
+                        if not nested:
+                            return raw
+                        payload = io.BytesIO()
+                        with zipfile.ZipFile(payload, "w") as archive:
+                            archive.writestr("calc.xlsx", raw)
+                        return payload.getvalue()
+
+                    def write(data):
+                        command = f"WRITE_B64 /app/{artifact.name} " + base64.b64encode(data).decode("ascii")
+                        return make_tool_reply([("write", "bash", {"command": command})])
+
+                    accepted = cache == {"v": "50"}
+                    original = wrap(_div0_xlsx_bytes())
+                    repair = wrap(_build_xlsx_bytes([("Sheet1", [
+                        [{"ref": "B1", "v": "100"}],
+                        [{"ref": "B2", "f": "B1/2" if accepted else "B1/0", **cache}],
+                    ])]))
+                    client = ScriptedModelClient([
+                        write(original), make_text_reply("Original summary"),
+                        write(repair), make_text_reply("Repair summary"),
+                    ])
+                    server, url = await _start_serve_ws(
+                        client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+                    )
+                    evaluator = _WorkspaceMockEvaluator(root)
+                    try:
+                        done = await evaluator.run_task(url, "Build calc")
+                    finally:
+                        server.close()
+                        await server.wait_closed()
+                    self.assertEqual(len(client.requests), 4)
+                    self.assertEqual(artifact.read_bytes(), repair if accepted else original)
+                    self.assertEqual(done["final_message"], "Repair summary" if accepted else "Original summary")
+                    if not accepted:
+                        self.assertTrue(any("reason=post_repair_inspection_incomplete" in line
+                                            and "rollback_complete=True" in line for line in evaluator.logs),
+                                        evaluator.logs)
+
     async def test_repair_summary_timeout_restores_the_original_workbook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2705,7 +2819,7 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     nonlocal inventories, cancelled
                     self.assertFalse(cancelled)
                     inventories += 1
-                    if inventories == 3:
+                    if inventories == 2:
                         self.assertEqual(phase, "completed_unverified_cancelled")
                         cancelled = True
                         raise taskbridge.Cancelled()

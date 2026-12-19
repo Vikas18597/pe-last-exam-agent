@@ -400,14 +400,18 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   both summaries, distinguishing unreadable archives from confirmed missing
   members and preserving spaces and colons in quoted POSIX paths. Explicitly
   cited hidden members receive the same bounded content checks as visible
-  members in the [shared verifier](../harness/d_evg.py). A citation
+  members and count toward archive content in the [shared verifier](../harness/d_evg.py).
+  Quoted citations are limited to one line. A citation
   does not turn an unchanged input or a pre-existing hidden input into a deliverable.
   The comparison uses exact defect
-  locations and occurrence counts, independent of the prompt display limit. On rejection it
+  locations and occurrence counts, independent of the prompt display limit.
+  Removing the cache from a still-present formula with a known error leaves
+  the repair unverified. On rejection it
   leaves matching files in place and replaces unreadable destinations when
   possible. It restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
-  symlinks in container file operations, then compares complete inventories.
+  symlinks in container file operations, restores the absence of initially
+  missing roots, then compares complete inventories.
   [Rollback](../harness/snapshot.py) retries permission-denied operations with
   temporary owner access and continues restoring accessible siblings if a
   subtree cannot be recovered.

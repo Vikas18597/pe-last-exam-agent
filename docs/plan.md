@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-3 rollback access and ZIP citations).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 formula-cache checks and root rollback).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -491,3 +491,5 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   retains readable ZIP siblings, recognizes colons in quoted POSIX citations,
   and removes the [legacy manifest from ACP D-EVG](../tools/acp/README.md).
 - 2026-12-20: Wave 20 PR-3 [checks explicitly cited hidden ZIP members and recovers rollback access per subtree](competition-notes.md#opt-in-harness-features).
+- 2026-12-20: Wave 20 PR-3 [rejects unverified formula repairs, counts cited
+  hidden ZIP content, and restores absent workspace roots](competition-notes.md#opt-in-harness-features).

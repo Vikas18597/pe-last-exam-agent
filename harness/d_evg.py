@@ -294,6 +294,8 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     unreadable = set()
     present_sheets = set()
     populated_sheets = set()
+    formula_errors = set()
+    uncached_formulas = set()
     invalid = None
     unverified = None
 
@@ -533,6 +535,11 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                                 f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})",
                                 ("XLSX_DEFECT", sname, cell_ref, issue),
                             ))
+                        if "f" in children:
+                            if cell_type == "e" or value.upper() in EXCEL_ERROR_VALUES:
+                                formula_errors.add((*identity, cell_ref))
+                            elif not raw_value.strip():
+                                uncached_formulas.add((*identity, cell_ref))
 
                 return populated_cells
 
@@ -584,7 +591,7 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     if unverified is not None:
         findings.append((f"UNVERIFIED_XLSX: {label} ({unverified})",
                          ("UNVERIFIED_XLSX", unverified)))
-    return findings, unreadable, present_sheets, populated_sheets, verified
+    return findings, unreadable, present_sheets, populated_sheets, verified, formula_errors, uncached_formulas
 
 
 def _structured_issues(raw, label, ext, templates):
@@ -683,7 +690,7 @@ def _csv_issues(raw, label, delimiter, templates):
 
 def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
     findings = []
-    members = set()
+    has_content = False
     all_members = set()
     inspected_members = set()
     invalid_members = set()
@@ -701,9 +708,8 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
                 not info.is_dir() and not posixpath.basename(name).startswith(".")
                 and not name.startswith("__MACOSX/")
             )
-            if visible:
-                members.add(name)
             check_content = visible or (not info.is_dir() and name in cited_members)
+            has_content |= check_content
             label = f"{path}::{name}"
             ext = posixpath.splitext(name)[1].lower()
             structured = ext in STRUCTURED_EXTS
@@ -750,10 +756,10 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
                 invalid_members.add(name)
     if crc_failed:
         findings.append((None, f"INVALID_ZIP: {path} (CRC error)", ("INVALID_ZIP", "CRC error")))
-    elif not members and not findings:
+    elif not has_content and not findings:
         findings.append((None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive")))
     return (
-        findings, members, all_members, inspected_members, invalid_members, defective_members,
+        findings, all_members, inspected_members, invalid_members, defective_members,
         unreadable_members, unverified_members,
     )
 
@@ -793,9 +799,8 @@ def _citations(final_reply: str, roots: Sequence[str]) -> set[tuple[str, str]]:
     )
     citations = set()
     for match in pattern.finditer(final_reply):
-        fields = match.groupdict()
-        quoted = fields.get("quoted")
-        path = quoted or fields.get("bare") or match[1]
+        quoted = match["quoted"]
+        path = quoted or match["bare"]
         member = ""
         if quoted:
             parts = _ARCHIVE_DELIMITER.split(quoted, maxsplit=1)
@@ -805,14 +810,8 @@ def _citations(final_reply: str, roots: Sequence[str]) -> set[tuple[str, str]]:
             if len(parts) == 2:
                 member = parts[1]
         elif path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
-            start = match.end() + 2
-            opening = final_reply[match.start() - 1] if match.start() else ""
-            if opening in ("`", "'", '"'):
-                end = final_reply.find(opening, start)
-                member = final_reply[start:end] if end >= 0 else ""
-            else:
-                found = _ARCHIVE_MEMBER_CITATION.match(final_reply, start)
-                member = found[1].rstrip(".") if found else ""
+            found = _ARCHIVE_MEMBER_CITATION.match(final_reply, match.end() + 2)
+            member = found[1].rstrip(".") if found else ""
         path = _canonical_citation_path(path, roots)
         if path and not pre_exit_gate._is_scratch(path) and "/.../" not in path:
             citations.add((path, member))
@@ -967,6 +966,8 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     present_sheets = []
     populated_sheets = []
     readable_workbook_parts = []
+    formula_errors = []
+    uncached_formulas = []
 
     def record(path, member, text, identity):
         nonlocal incomplete, unverified
@@ -979,11 +980,13 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         if path is not None:
             defective_files.add(path)
 
-    def track_workbook(path, member, unreadable, present, populated, readable):
+    def track_workbook(path, member, unreadable, present, populated, readable, errors, uncached):
         unreadable_workbook_parts.extend([path, member, part] for part in sorted(unreadable))
         present_sheets.extend([path, member, *sheet] for sheet in sorted(present))
         populated_sheets.extend([path, member, *sheet] for sheet in sorted(populated))
         readable_workbook_parts.extend([path, member, part] for part in sorted(readable))
+        formula_errors.extend([path, member, *cell] for cell in sorted(errors))
+        uncached_formulas.extend([path, member, *cell] for cell in sorted(uncached))
 
     def missing(path, member=None):
         label = f"{path}::{member}" if member else path
@@ -1020,7 +1023,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
             elif ext == ".zip":
                 try:
                     (
-                        findings, members, all_members, inspected, invalid, defective,
+                        findings, all_members, inspected, invalid, defective,
                         unreadable, unverified_members,
                     ) = _inspect_zip_members(
                         raw, path, templates, track_workbook, archive_citations.get(path, ()),
@@ -1080,6 +1083,8 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "inspected_archive_members": inspected_archive_members,
         "present_sheets": present_sheets,
         "populated_sheets": populated_sheets,
+        "formula_errors": formula_errors,
+        "uncached_formulas": uncached_formulas,
         "invalid_archive_members": invalid_archive_members,
         "clean_archive_members": clean_archive_members,
         "unreadable_archive_members": unreadable_archive_members,
@@ -1160,10 +1165,13 @@ def compare_repair_outcome(
     }
     before_defects = Counter(before_result.get("defect_counts", {}))
     after_defects = Counter(after_result.get("defect_counts", {}))
+    lost_formula_caches = set(map(tuple, before_result.get("formula_errors", ()))) & set(
+        map(tuple, after_result.get("uncached_formulas", ()))
+    )
     accepted = False
     if before_result.get("gate_error") or after_result.get("gate_error"):
         reason = "post_repair_gate_error"
-    elif after_result.get("inspection_incomplete"):
+    elif after_result.get("inspection_incomplete") or lost_formula_caches:
         reason = "post_repair_inspection_incomplete"
     elif missing:
         reason = "missing_deliverables"

@@ -264,7 +264,9 @@ class Agent:
 
         roots = list(_roots_for(getattr(self.session, "workdir", None)))
         try:
-            inventory = await self.gate_bridge.list_workspace_files(self.session, deadline=deadline)
+            inventory = await self.gate_bridge.list_workspace_files(
+                self.session, roots=roots, deadline=deadline,
+            )
             regular = {p for p, kind in inventory.items() if kind == "file"}
             snap = await snapshot_via_session(
                 self.session, sorted(regular), allowed_roots=roots,
@@ -334,8 +336,8 @@ class Agent:
                 if rb["rollback_complete"]:
                     cancel_status = "completed_unverified_cancelled"
                     try:
-                        remaining = await self.gate_bridge.list_workspace_files(self.session)
-                        if remaining != inventory:
+                        remaining = await self.gate_bridge.list_workspace_files(self.session, roots=roots)
+                        if remaining != snap["pre_repair_inventory"]:
                             rb["failures"].append("post_rollback_inventory_changed")
                     except (taskbridge.Cancelled, asyncio.CancelledError):
                         raise
