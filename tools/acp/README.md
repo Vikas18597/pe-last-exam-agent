@@ -56,13 +56,15 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   complete repairs.
 
 In every mode, the driver keeps host-side copies of the injected helpers,
-the boot manifest, and each mode's initial inventory. Before the interlude, snapshot,
-post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
-atomically replaces missing or changed files without writing through symlinks.
+the boot manifest, and each mode's initial inventory. Interlude, snapshot,
+post-Turn-2 and rollback checks leave intact `/tmp` copies of their staged
+public helpers alone and atomically replace missing or changed copies without
+writing through symlinks.
 Checks use `python3 -I` and freshly staged backup files rather than importing
 from the public `/tmp` paths. Backup bytes are not included in receipts.
-D-EVG's input-template metadata and its `d_evg.py` and `snapshot.py` helpers are staged
-privately only for D-EVG checks and are never installed at public `/tmp` paths. If the
+D-EVG actions stage only the files they consume, excluding the legacy readiness
+script and boot manifest. D-EVG's input-template metadata and its `d_evg.py`
+and `snapshot.py` helpers are never installed at public `/tmp` paths. If the
 initial D-EVG snapshot fails (including a timeout or a symlinked workspace root),
 Turn 1 still runs and D-EVG reports
 `snapshot_unavailable`. It leaves workbook parsing to the bounded shared verifier.

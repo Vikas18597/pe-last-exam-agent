@@ -404,16 +404,17 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   members and count toward archive content in the [shared verifier](../harness/d_evg.py).
   Quoted citations must open and close on the same line. A citation
   does not turn an unchanged input or a pre-existing hidden input into a deliverable.
-  The comparison uses exact defect
-  locations and occurrence counts, independent of the prompt display limit.
-  Removing a cached result from a still-present formula leaves the repair
-  unverified. An explicit cached empty string is a result, not a missing cache.
+  The comparison uses exact defect locations and occurrence counts, independent
+  of the bounded display list; table placeholders are tracked by row and column.
+  Removing a cached result or observed error from a still-present formula
+  without supplying a valid result leaves the repair unverified. An explicit
+  cached empty string is a result, not a missing cache.
   On rejection it
   leaves matching files in place and replaces unreadable destinations when
   possible. It restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
   symlinks in container file operations, restores the absence of initially
-  missing roots, then compares complete inventories.
+  missing roots, then compares complete inventories with canonical root keys.
   [Rollback](../harness/snapshot.py) retries permission-denied operations with
   temporary owner access and continues restoring accessible siblings if a
   subtree cannot be recovered.

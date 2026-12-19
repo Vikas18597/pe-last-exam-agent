@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Sequence
 import csv
 from datetime import date, datetime
+from functools import partial
 import hashlib
 import io
 import json
@@ -285,9 +286,8 @@ def _column_name(index: int) -> str:
     return name
 
 
-def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
+def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = None):
     """Pure-stdlib bounded ``.xlsx`` integrity and formula-error check."""
-    findings = []
     budget = [MAX_XLSX_TOTAL_XML_BYTES]
     archive_budget = [MAX_DECOMPRESSED_BYTES] if expansion is None else expansion
     verified = set()
@@ -531,12 +531,12 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                             populated_sheets.add(identity)
                         issue = issue or _classify_cell_value(value)
                         if issue:
-                            findings.append((
+                            report(
                                 f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})",
                                 ("XLSX_DEFECT", sname, cell_ref, issue),
-                            ))
+                            )
                         if "f" in children:
-                            if "v" in children and (cell_type == "str" or raw_value.strip()):
+                            if issue or ("v" in children and (cell_type == "str" or raw_value.strip())):
                                 cached_formulas.add((*identity, cell_ref))
                             else:
                                 uncached_formulas.add((*identity, cell_ref))
@@ -579,7 +579,7 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
             if unreadable and invalid is None:
                 invalid = "CRC error"
             if populated == 0 and invalid is None and unverified is None:
-                findings.append((f"EMPTY_XLSX: {label}", ("EMPTY_XLSX",)))
+                report(f"EMPTY_XLSX: {label}", ("EMPTY_XLSX",))
     except _BoundedReadError as exc:
         unverified = str(exc)
     except _ZIP_ERRORS as exc:
@@ -587,33 +587,32 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
 
     if invalid is not None:
         digest = hashlib.sha256(raw).hexdigest()
-        findings.append((f"INVALID_XLSX: {label} ({invalid})", ("INVALID_XLSX", invalid, digest)))
+        report(f"INVALID_XLSX: {label} ({invalid})", ("INVALID_XLSX", invalid, digest))
     if unverified is not None:
-        findings.append((f"UNVERIFIED_XLSX: {label} ({unverified})",
-                         ("UNVERIFIED_XLSX", unverified)))
-    return findings, unreadable, present_sheets, populated_sheets, verified, cached_formulas, uncached_formulas
+        report(f"UNVERIFIED_XLSX: {label} ({unverified})", ("UNVERIFIED_XLSX", unverified))
+    return (invalid is not None or unverified is not None,
+            unreadable, present_sheets, populated_sheets, verified, cached_formulas, uncached_formulas)
 
 
-def _structured_issues(raw, label, ext, templates):
+def _structured_issues(raw, label, ext, templates, report):
     if ext == ".json":
-        return _json_issues(raw, label, templates.get("json") or {})
-    return _csv_issues(raw, label, "\t" if ext == ".tsv" else ",", templates.get("csv") or {})
+        return _json_issues(raw, label, templates.get("json") or {}, report)
+    return _csv_issues(raw, label, "\t" if ext == ".tsv" else ",", templates.get("csv") or {}, report)
 
 
-def _json_issues(raw, label, templates):
+def _json_issues(raw, label, templates, record):
     try:
         obj = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
-        return [(f"INVALID_JSON: {label} ({exc})", ("INVALID_JSON", str(exc)))], True
-
-    findings = []
+        record(f"INVALID_JSON: {label} ({exc})", ("INVALID_JSON", str(exc)))
+        return True
 
     def report(code, location, display, detail):
-        findings.append((f"{code}: {label}:{display} ({detail})", (code, location, detail)))
+        record(f"{code}: {label}:{display} ({detail})", (code, location, detail))
 
     if obj in ({}, []):
         report("NULL_OR_NAN", (), "$", "empty root")
-        return findings, False
+        return False
     pending = [iter([(obj, (), "$")])]
     while pending:
         item = next(pending[-1], None)
@@ -646,7 +645,7 @@ def _json_issues(raw, label, templates):
                     if overlap >= 2 and overlap / len(sub) >= 0.50:
                         for missing in set(sub) - child.keys():
                             report("MISSING_KEY", (key, missing), f"{key}.{missing}", f"vs {name}")
-    return findings, False
+    return False
 
 
 def _json_children(items, location, display):
@@ -655,8 +654,7 @@ def _json_children(items, location, display):
         yield value, (*location, key), display + part
 
 
-def _csv_issues(raw, label, delimiter, templates):
-    findings = []
+def _csv_issues(raw, label, delimiter, templates, report):
     try:
         text = raw.decode("utf-8-sig")
         if '"' in text:
@@ -672,35 +670,34 @@ def _csv_issues(raw, label, delimiter, templates):
             if any(cell.strip() for cell in row)
         ]
     except (ValueError, csv.Error) as exc:
-        return [(f"CSV_DEFECT: {label} (parse error: {exc})", ("CSV_PARSE", str(exc)))], True
+        report(f"CSV_DEFECT: {label} (parse error: {exc})", ("CSV_PARSE", str(exc)))
+        return True
     if len(rows) < 2:
-        return [(f"CSV_DEFECT: {label} (fewer than 2 non-empty rows)", ("CSV_EMPTY",))], False
+        report(f"CSV_DEFECT: {label} (fewer than 2 non-empty rows)", ("CSV_EMPTY",))
+        return False
     header = [c.strip() for c in rows[0]]
     for row_index, row in enumerate(rows[1:], start=2):
         if len(row) != len(header):
-            findings.append((
+            report(
                 f"CSV_DEFECT: {label} (ragged row {row_index}: {len(row)} cols != {len(header)})",
                 ("CSV_RAGGED", row_index, len(row), len(header)),
-            ))
-        for column, cell in enumerate(row):
+            )
+        for column, cell in enumerate(row, start=1):
             if cell.strip().lower() in PLACEHOLDERS:
-                name = header[column] if column < len(header) else ""
-                findings.append((
-                    f"CSV_DEFECT: {label} (placeholder/NaN at row {row_index} col {name or column})",
-                    ("CSV_PLACEHOLDER", row_index, column, name),
-                ))
+                report(
+                    f"CSV_DEFECT: {label} (placeholder/NaN at row {row_index} col {column})",
+                    ("CSV_PLACEHOLDER", row_index, column),
+                )
     if templates:
         match = pre_exit_gate._match_tmpl(set(header), label, {k: set(v) for k, v in templates.items()})
         if match:
             name, keys = match
             for missing in keys - set(header):
-                findings.append((f"MISSING_KEY: {label}:{missing} (vs {name})",
-                                 ("MISSING_KEY", missing, name)))
-    return findings, False
+                report(f"MISSING_KEY: {label}:{missing} (vs {name})", ("MISSING_KEY", missing, name))
+    return False
 
 
-def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
-    findings = []
+def _inspect_zip_members(raw, path, templates, track_workbook, cited_members, record):
     has_content = False
     all_members = set()
     inspected_members = set()
@@ -709,6 +706,11 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
     unreadable_members = set()
     unverified_members = set()
     crc_failed = False
+
+    def report(name, text, identity):
+        defective_members.add(name)
+        record(name, text, identity)
+
     with _BoundedZipFile(raw) as zf:
         budget = [MAX_DECOMPRESSED_BYTES]
         for name, info in sorted(zf.NameToInfo.items()):
@@ -732,45 +734,41 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
                     data = b""
             except _BoundedReadError as exc:
                 unverified_members.add(name)
-                findings.append((name, f"UNVERIFIED_ZIP_MEMBER: {label} ({exc})",
-                                 ("UNVERIFIED_ZIP_MEMBER",)))
+                report(name, f"UNVERIFIED_ZIP_MEMBER: {label} ({exc})", ("UNVERIFIED_ZIP_MEMBER",))
                 continue
             except _ZIP_ERRORS as exc:
                 if isinstance(exc, _InvalidZipMember):
-                    findings.append((name, f"INVALID_ZIP_MEMBER: {label} ({exc})",
-                                     ("INVALID_ZIP_MEMBER", str(exc))))
+                    report(name, f"INVALID_ZIP_MEMBER: {label} ({exc})",
+                           ("INVALID_ZIP_MEMBER", str(exc)))
                 else:
                     crc_failed = True
                 unreadable_members.add(name)
                 invalid_members.add(name)
                 defective_members.add(name)
                 if check_content and ext == ".xlsx" and info.file_size:
-                    findings.append((name, f"INVALID_XLSX: {label} (unreadable ZIP member)",
-                                     ("INVALID_XLSX", "unreadable ZIP member")))
+                    report(name, f"INVALID_XLSX: {label} (unreadable ZIP member)",
+                           ("INVALID_XLSX", "unreadable ZIP member"))
                 continue
             if not check_content:
                 continue
             if not info.file_size:
-                issues, invalid = [(f"MISSING_OR_EMPTY: {label}", ("MISSING_OR_EMPTY",))], True
+                report(name, f"MISSING_OR_EMPTY: {label}", ("MISSING_OR_EMPTY",))
+                invalid = True
             elif structured:
-                issues, invalid = _structured_issues(data, label, ext, templates)
+                invalid = _structured_issues(data, label, ext, templates, partial(report, name))
             elif ext == ".xlsx":
-                issues, *inventory = _xlsx_issues(data, label, budget)
+                invalid, *inventory = _xlsx_issues(data, label, partial(report, name), budget)
                 track_workbook(path, name, *inventory)
-                invalid = any(identity[0] in ("INVALID_XLSX", "UNVERIFIED_XLSX") for _, identity in issues)
             else:
                 continue
-            findings.extend((name, text, identity) for text, identity in issues)
-            if issues:
-                defective_members.add(name)
             if invalid:
                 invalid_members.add(name)
     if crc_failed:
-        findings.append((None, f"INVALID_ZIP: {path} (CRC error)", ("INVALID_ZIP", "CRC error")))
-    elif not has_content and not findings:
-        findings.append((None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive")))
+        record(None, f"INVALID_ZIP: {path} (CRC error)", ("INVALID_ZIP", "CRC error"))
+    elif not has_content and not defective_members:
+        record(None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive"))
     return (
-        findings, all_members, inspected_members, invalid_members, defective_members,
+        all_members, inspected_members, invalid_members, defective_members,
         unreadable_members, unverified_members,
     )
 
@@ -983,6 +981,8 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     def record(path, member, text, identity):
         nonlocal incomplete, unverified
         display.add(text)
+        if len(display) > MAX_FINDINGS:
+            display.remove(max(display))
         if identity[0].startswith("UNVERIFIED_"):
             incomplete = True
             unverified += 1
@@ -1025,27 +1025,24 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         else:
             hashes[path] = hashlib.sha256(raw).hexdigest()
             if ext == ".xlsx":
-                findings, *inventory = _xlsx_issues(raw, path)
+                invalid, *inventory = _xlsx_issues(raw, path, partial(record, path, None))
                 track_workbook(path, None, *inventory)
-                for text, identity in findings:
-                    record(path, None, text, identity)
-                    if identity[0] in ("INVALID_XLSX", "UNVERIFIED_XLSX"):
-                        invalid_artifacts.add(path)
+                if invalid:
+                    invalid_artifacts.add(path)
             elif ext == ".zip":
                 try:
                     (
-                        findings, all_members, inspected, invalid, defective,
+                        all_members, inspected, invalid, defective,
                         unreadable, unverified_members,
                     ) = _inspect_zip_members(
                         raw, path, templates, track_workbook, archive_citations.get(path, ()),
+                        partial(record, path),
                     )
                 except _BoundedReadError:
                     issue = (code, "byte limit exceeded")
                 except _ZIP_ERRORS as exc:
                     issue = ("INVALID_ZIP", str(exc))
                 else:
-                    for member, text, identity in findings:
-                        record(path, member, text, identity)
                     archive_members[path] = sorted(all_members)
                     inspected_archive_members[path] = sorted(inspected)
                     invalid_archive_members[path] = sorted(invalid)
@@ -1053,10 +1050,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                     unreadable_archive_members[path] = sorted(unreadable)
                     unverified_archive_members[path] = unverified_members
             else:
-                findings, invalid = _structured_issues(raw, path, ext, templates)
-                for text, identity in findings:
-                    record(path, None, text, identity)
-                if invalid:
+                if _structured_issues(raw, path, ext, templates, partial(record, path, None)):
                     invalid_artifacts.add(path)
         if issue is not None:
             record(path, None, f"{issue[0]}: {path} ({issue[1]})", issue)
@@ -1077,8 +1071,8 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
             record(None, None, finding, ("NO_DELIVERABLES",))
     display = sorted(display)
     return {
-        "findings": display[:MAX_FINDINGS],
-        "repair_findings": [f for f in display if not f.startswith("UNVERIFIED_")][:MAX_FINDINGS],
+        "findings": display,
+        "repair_findings": [f for f in display if not f.startswith("UNVERIFIED_")],
         "defect_counts": dict(defects),
         "total_findings": sum(defects.values()) + unverified,
         "checked_files": deliverables,

@@ -536,6 +536,10 @@ class PreExitGateBridge:
         full: bool = False,
         rollback_failures: list[str] | None = None,
     ) -> tuple[list[str], dict[str, list[Any]]]:
+        if strict:
+            if any(".." in root.split("/") for root in roots):
+                raise ValueError("workspace root contains traversal")
+            roots = list(dict.fromkeys(posixpath.normpath(root) for root in roots))
         walked: list[str] = []
         files: dict[str, list[Any]] = {}
         offset = 0

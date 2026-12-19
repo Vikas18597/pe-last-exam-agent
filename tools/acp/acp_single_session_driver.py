@@ -375,7 +375,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         expected = base64.b64decode(encoded)
         (stage / name).write_bytes(expected)
         if (action != 'cleanup'
-                and name not in ('d_evg.py', 'snapshot.py', '.fm_d_evg_initial_snapshot.json')
+                and (not d['d_evg_mode'] or name in ('pre_exit_gate.py', 'workspace_manifest.py'))
                 and not matches(target / name, expected)):
             install(stage, target / name, expected)
     sys.path.insert(0, tmp)
@@ -471,10 +471,12 @@ def _run_container_check(
         raise ValueError("Container helper backup is incomplete")
     d_evg_mode = host_backup.keys() == _D_EVG_BACKUP_NAMES
     helper_names = _BACKUP_NAMES
-    if action == "d_evg":
-        helper_names = _D_EVG_BACKUP_NAMES
-    elif d_evg_mode and action in ("snapshot", "rollback"):
-        helper_names = _BACKUP_NAMES | {"snapshot.py"}
+    if d_evg_mode:
+        helper_names = {"workspace_manifest.py"}
+        if action != "cleanup":
+            helper_names.add("snapshot.py")
+        if action == "d_evg":
+            helper_names.update(("pre_exit_gate.py", "d_evg.py", ".fm_d_evg_initial_snapshot.json"))
     helpers = {name: encoded for name, encoded in host_backup.items() if name in helper_names}
     return _docker_exec_in_task(
         toolbox,

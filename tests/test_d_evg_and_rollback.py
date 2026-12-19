@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from typing import Any
 from unittest.mock import Mock, patch
@@ -303,7 +304,7 @@ def _run_gate_command_in_workspace(
     }
 
     def local(path: str) -> str:
-        if path == workdir:
+        if path.rstrip("/") == workdir:
             return str(resolved_cwd)
         if path.startswith(workdir + "/"):
             return str(resolved_cwd / path[len(workdir) + 1:])
@@ -316,6 +317,7 @@ def _run_gate_command_in_workspace(
 
     is_metadata = "roots" in request
     if is_metadata:
+        remote_roots = {local(path): path for path in request["roots"]}
         request["roots"] = [local(path) for path in request["roots"]]
         request["cited"] = [local(path) for path in request["cited"]]
     elif "path" in request:
@@ -399,7 +401,7 @@ exec(compile(program, "<container-probe>", "exec"))
                 if info is not None
                 else None
             )
-            mapped_entries.append([kind, remote(fp), mapped_info])
+            mapped_entries.append([kind, remote_roots[fp] if fp in remote_roots else remote(fp), mapped_info])
         view["entries"] = mapped_entries
         output = json.dumps(view)
     if proc.returncode == 0 and request.get("op") == "unlink":
@@ -419,17 +421,18 @@ exec(compile(program, "<container-probe>", "exec"))
 
 
 class _WorkspaceMockEvaluator(MockEvaluator):
-    """MockEvaluator backed by a real temporary directory mapped to /app."""
+    """MockEvaluator backed by a real temporary directory."""
 
-    def __init__(self, workspace: Path):
-        super().__init__(workdir="/app")
+    def __init__(self, workspace: Path, workdir: str = "/app"):
+        super().__init__(workdir=workdir)
         self.workspace = workspace.resolve()
+        self.workspace_root = workdir.rstrip("/")
 
     def _map_path(self, path: str) -> Path:
-        if path == "/app":
+        if path == self.workspace_root:
             return self.workspace
-        if path.startswith("/app/"):
-            return self.workspace / path[len("/app/") :]
+        if path.startswith(self.workspace_root + "/"):
+            return self.workspace / path[len(self.workspace_root) + 1:]
         raise AssertionError(f"Unexpected container path: {path}")
 
     def _handle_read(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -458,7 +461,7 @@ class _WorkspaceMockEvaluator(MockEvaluator):
     def _handle_exec(self, msg: dict[str, Any]) -> dict[str, Any]:
         cmd = msg["command"]
         if cmd.startswith("PY="):
-            res = _run_gate_command_in_workspace(cmd, self.workspace)
+            res = _run_gate_command_in_workspace(cmd, self.workspace, self.workspace_root)
             return {"ok": True, **res}
 
         if cmd.startswith("WRITE_B64 "):
@@ -2252,6 +2255,47 @@ class DEvgUnitTests(unittest.TestCase):
             self.assertEqual(len(bounded), 1)
             self.assertTrue(bounded[0].startswith("UNVERIFIED_XLSX: /app/bigxml.xlsx"))
 
+    def test_long_table_header_does_not_amplify_defect_report(self) -> None:
+        placeholder_rows = 2048
+        header = "metric_" + "x" * 4096
+        for suffix, separator, nested in (("csv", ",", False), ("tsv", "\t", True)):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                table = f"results.{suffix}"
+                (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+
+                def write_table(first, last):
+                    raw = (f"{header}{separator}units\n{first}{separator}1\n"
+                           + f"NaN{separator}1\n" * (placeholder_rows - 1)
+                           + f"{last}{separator}1\n")
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr(table, raw)
+                    else:
+                        (root / table).write_text(raw, encoding="utf-8")
+
+                write_table("NaN", "1")
+                tracemalloc.start()
+                try:
+                    before = d_evg.inspect_deliverables_extended([str(root)])
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 8 * 1024 * 1024)
+                self.assertEqual(len(before["findings"]), 20)
+                self.assertEqual(before["total_findings"], placeholder_rows + 1)
+                self.assertEqual(len(before["defect_counts"]), placeholder_rows + 1)
+
+                write_table("1", "NaN")
+                moved = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertEqual(d_evg.compare_repair_outcome(before, moved)["reason"],
+                                 "new_defects_introduced")
+                write_table("1", "1")
+                improved = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertEqual(improved["total_findings"], placeholder_rows)
+                self.assertEqual(d_evg.compare_repair_outcome(before, improved)["reason"],
+                                 "strict_improvement")
+
     def test_package_relationships_and_sheet_cap_apply_directly_and_inside_zip(self) -> None:
         good = _valid_xlsx_bytes()
         missing_opc = io.BytesIO()
@@ -2527,17 +2571,18 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
     async def test_formula_repair_preserves_caches_for_surviving_formulas(self) -> None:
         valid = {"v": "200"}
         cases = (
-            ({}, valid, False),
-            ({"v": ""}, valid, False),
-            ({"v": "50"}, {}, False),
-            ({"v": "50"}, {"v": ""}, False),
-            ({"t": "str"}, valid, False),
-            ({"t": "str", "v": ""}, valid, True),
-            ({"v": "50"}, valid, True),
+            ("", {}, valid, False),
+            ("#DIV/0!", {}, valid, False),
+            ("#DIV/0!", {"v": ""}, valid, False),
+            ("#DIV/0!", {"v": "50"}, {}, False),
+            ("#DIV/0!", {"v": "50"}, {"v": ""}, False),
+            ("#DIV/0!", {"t": "str"}, valid, False),
+            ("#DIV/0!", {"t": "str", "v": ""}, valid, True),
+            ("#DIV/0!", {"v": "50"}, valid, True),
         )
         for nested in (False, True):
-            for repaired_cache, sibling_cache, accepted in cases:
-                with self.subTest(nested=nested, repaired_cache=repaired_cache,
+            for error_value, repaired_cache, sibling_cache, accepted in cases:
+                with self.subTest(nested=nested, error_value=error_value, repaired_cache=repaired_cache,
                                   sibling_cache=sibling_cache), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     artifact = root / ("bundle.zip" if nested else "calc.xlsx")
@@ -2561,8 +2606,11 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                              {"ref": "C2", "f": "B1*2", **sibling}],
                         ])]))
 
-                    original = book("B1/0", {"t": "e", "v": "#DIV/0!"}, valid)
-                    formula = 'IFERROR(B1/0,"")' if repaired_cache.get("t") == "str" else "B1/2"
+                    original = book("B1/0", {"t": "e", "v": error_value}, valid)
+                    if not error_value:
+                        formula = "B1/0"
+                    else:
+                        formula = 'IFERROR(B1/0,"")' if repaired_cache.get("t") == "str" else "B1/2"
                     repair = book(formula, repaired_cache, sibling_cache)
                     client = ScriptedModelClient([
                         write(original), make_text_reply("Original summary"),
@@ -2584,6 +2632,31 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(any("reason=post_repair_inspection_incomplete" in line
                                             and "rollback_complete=True" in line for line in evaluator.logs),
                                         evaluator.logs)
+
+    async def test_rejected_repair_rolls_back_with_aliased_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "calc.xlsx"
+            original = _div0_xlsx_bytes()
+            command = "WRITE_B64 /custom/calc.xlsx " + base64.b64encode(original).decode("ascii")
+            client = ScriptedModelClient([
+                make_tool_reply([("solve", "bash", {"command": command})]),
+                make_text_reply("Original summary"),
+                make_tool_reply([("repair", "write_file", {"path": "/custom/calc.xlsx", "content": "broken"})]),
+                make_text_reply("Repair summary"),
+            ])
+            evaluator = _WorkspaceMockEvaluator(root, workdir="/custom/")
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            try:
+                done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(done["final_message"], "Original summary")
+            self.assertEqual(artifact.read_bytes(), original)
+            self.assertTrue(any("rollback_complete=True" in line for line in evaluator.logs), evaluator.logs)
 
     async def test_repair_summary_timeout_restores_the_original_workbook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3517,7 +3590,8 @@ exec(compile(script, '<container-check>', 'exec'),
                 with self.subTest(enabled=enabled):
                     target = root / str(enabled)
                     target.mkdir()
-                    with patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)):
+                    with patch.object(acp_driver, "_docker_exec_in_task",
+                                      side_effect=self._container_exec(target)) as execute:
                         info = acp_driver.inject_container_helpers(
                             "tb", "tc", str(workspace), readiness_path=rc,
                             started_epoch=1.0, budget_sec=600.0, include_d_evg=enabled,
@@ -3558,6 +3632,11 @@ exec(compile(script, '<container-check>', 'exec'),
                             report = acp_driver.run_container_d_evg(
                                 "tb", "tc", str(workspace), host_backup=info["_host_backup"]
                             )
+                            staged = json.loads(execute.call_args.kwargs["stdin_text"])["helpers"]
+                            self.assertEqual(staged.keys(), {
+                                "workspace_manifest.py", "pre_exit_gate.py", "d_evg.py",
+                                "snapshot.py", ".fm_d_evg_initial_snapshot.json",
+                            })
                             self.assertEqual(report["total_findings"], 1)
                             self.assertIn("#DIV/0!", report["findings"][0])
                         self.assertEqual(set(info["_host_backup"]),
@@ -3631,9 +3710,12 @@ exec(compile(script, '<container-check>', 'exec'),
                     )
                     self.assertEqual(execute.call_args.args[2], "/" if d_evg_mode else workdir)
                     staged = json.loads(execute.call_args.kwargs["stdin_text"])["helpers"]
-                    expected = acp_driver._BACKUP_NAMES
+                    expected = {
+                        "pre_exit_gate.py", "workspace_manifest.py", "readiness_check_v15a.py",
+                        ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+                    }
                     if d_evg_mode:
-                        expected = expected - {".fm_w16_initial_snapshot.json"}
+                        expected = {"workspace_manifest.py"}
                         if action != "cleanup":
                             expected.add("snapshot.py")
                     self.assertEqual(staged.keys(), expected)
