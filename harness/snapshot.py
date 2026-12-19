@@ -370,7 +370,7 @@ def _match_root_and_check_regular(
     return matched_root, rel, leaf
 
 
-def _walk_inventory(root: Path, *, repair_access: bool = False) -> dict[str, str]:
+def _walk_inventory(root: Path) -> dict[str, str]:
     """Returns the workspace inventory (excluding .git) without following links."""
     records = {".": _entry_record(root)}
     stack: list[Path] = [root]
@@ -379,8 +379,6 @@ def _walk_inventory(root: Path, *, repair_access: bool = False) -> dict[str, str
         _check_parents(current)
         if _entry_kind(current) != "directory":
             raise ValueError("workspace directory changed during inventory")
-        if repair_access:
-            _set_directory_mode(current)
         for child in sorted(current.iterdir(), key=lambda p: p.name):
             if os.path.normcase(child.name) == ".git":
                 continue
@@ -515,13 +513,6 @@ else:
     elif req["op"] == "prepare_root":
         _prepare_workspace_root(path)
         print("{}")
-    elif req["op"] == "inventory":
-        root = _workspace_root_path(path)
-        inventory = _walk_inventory(root)
-        print(json.dumps({"inventory": {
-            str(root) if rel == "." else os.path.join(str(root), *rel.split("/")): kind
-            for rel, kind in inventory.items()
-        }}))
     elif req["op"] == "directory_mode":
         _set_directory_mode(path, req["mode"])
         print("{}")
@@ -647,7 +638,6 @@ async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bo
 async def rollback_via_session(
     session: Any,
     snapshot_record: dict[str, Any],
-    post_repair_paths: Mapping[str, str] | None,
     *,
     allowed_roots: Sequence[str],
     on_mutation: Callable[[], None] | None = None,
@@ -668,12 +658,10 @@ async def rollback_via_session(
 
     snap_files: dict[str, dict[str, Any]] = snapshot_record["files"]
     pre_inventory = snapshot_record["pre_repair_inventory"]
-    post_inventory = post_repair_paths or {}
 
     failures: list[str] = []
     deleted_new_files: list[str] = []
 
-    recoverable_roots = []
     for root in allowed_roots:
         if _is_directory_record(pre_inventory.get(posixpath.normpath(root), "")):
             try:
@@ -682,29 +670,20 @@ async def rollback_via_session(
                     session, {"op": "prepare_root", "path": root},
                     on_dispatch=on_mutation,
                 )
-                recoverable_roots.append(root)
             except Exception as exc:
                 if _is_cancelled_exc(exc):
                     raise
                 failures.append("rollback_failed")
 
-    if post_repair_paths is None:
-        for root in recoverable_roots:
-            try:
-                receipt = await _session_file_command(
-                    session, {"op": "inventory", "path": root}, on_dispatch=on_mutation,
-                )
-                inventory = receipt.get("inventory")
-                if not isinstance(inventory, dict) or any(
-                    not isinstance(path, str) or not isinstance(kind, str)
-                    for path, kind in inventory.items()
-                ):
-                    raise ValueError("invalid workspace inventory")
-                post_inventory.update(inventory)
-            except Exception as exc:
-                if _is_cancelled_exc(exc):
-                    raise
-                failures.append("post_repair_inventory_unavailable")
+    post_inventory = {}
+    try:
+        from harness.gate_bridge import PreExitGateBridge
+
+        post_inventory = await PreExitGateBridge().list_workspace_files(session)
+    except Exception as exc:
+        if _is_cancelled_exc(exc):
+            raise
+        failures.append("post_repair_inventory_unavailable")
 
     new_paths = {}
     for raw_p, kind in post_inventory.items():
@@ -720,17 +699,11 @@ async def rollback_via_session(
             else:
                 new_paths[norm] = kind.partition(":")[0]
 
-    for path, entry in sorted(post_inventory.items()):
-        if _is_directory_record(entry) and int(entry.split(":")[1], 8) & 0o700 != 0o700:
-            try:
-                _validate_posix_session_path(path, allowed_roots, allow_root=True)
-                await _session_file_command(
-                    session, {"op": "directory_mode", "path": path, "mode": None}, on_dispatch=on_mutation,
-                )
-            except Exception as exc:
-                if _is_cancelled_exc(exc):
-                    raise
-                failures.append(path)
+    async def ensure_directory_writable(path: str) -> None:
+        await _session_file_command(
+            session, {"op": "directory_mode", "path": path, "mode": None},
+            on_dispatch=on_mutation,
+        )
 
     batches: list[dict[str, str]] = []
     batch: dict[str, str] = {}
@@ -746,6 +719,8 @@ async def rollback_via_session(
         batches.append(batch)
     for batch in batches:
         try:
+            for parent in sorted({posixpath.dirname(path) for path in batch} - {""}):
+                await ensure_directory_writable(parent)
             receipt = await _session_file_command(
                 session, {"op": "unlink", "entries": batch}, on_dispatch=on_mutation,
             )
@@ -775,6 +750,7 @@ async def rollback_via_session(
         if entry.startswith("link:") and post_inventory.get(path) != entry:
             try:
                 _validate_posix_session_path(path, allowed_roots)
+                await ensure_directory_writable(posixpath.dirname(path))
                 await _session_file_command(
                     session, {"op": "restore_link", "path": path, "entry": entry},
                     on_dispatch=on_mutation,
@@ -810,6 +786,7 @@ async def rollback_via_session(
             if match["matches"] is True:
                 actual_sha = expected_sha
             else:
+                await ensure_directory_writable(posixpath.dirname(fp))
                 for offset in range(0, max(1, len(raw_bytes)), _SESSION_CHUNK_BYTES):
                     written = await _session_file_command(session, {
                         **request, "op": "write", "offset": offset,

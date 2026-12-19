@@ -389,11 +389,11 @@ def _entry_kind(path: Path) -> str:
     return "file" if stat.S_ISREG(info.st_mode) else "special"
 
 
-def _inventory(root: Path, *, full_workspace: bool = False, repair_access: bool = False) -> dict[str, str]:
+def _inventory(root: Path, *, full_workspace: bool = False) -> dict[str, str]:
     """Inventory the visible workspace scope, skipping hidden entries and pruned directories."""
     if full_workspace:
         import snapshot
-        return snapshot._walk_inventory(root, repair_access=repair_access)
+        return snapshot._walk_inventory(root)
     records: dict[str, str] = {}
     pending = [root]
     while pending:
@@ -866,7 +866,7 @@ def _restore_outputs(
 
     now = [(rel, _relative_path(rel, full_workspace=full_workspace), kind)
            for rel, kind in sorted(_inventory(
-               root, full_workspace=full_workspace, repair_access=full_workspace,
+               root, full_workspace=full_workspace,
            ).items(), reverse=True)]
     failures: list[str] = []
     blocked: set[Path] = set()
@@ -899,6 +899,7 @@ def _restore_outputs(
             path = root / relative
             try:
                 if full_workspace:
+                    snapshot._set_directory_mode(path.parent)
                     snapshot._remove_entry(path, kind)
                 elif kind in ("directory", "junction"):
                     path.rmdir()
@@ -915,6 +916,7 @@ def _restore_outputs(
             if snapshot._is_directory_record(kind) and not snapshot._is_directory_record(current.get(rel, "")):
                 try:
                     folder = root / _relative_path(rel, full_workspace=True)
+                    snapshot._set_directory_mode(folder.parent)
                     snapshot._ensure_directory(folder)
                     snapshot._set_directory_mode(folder)
                 except (OSError, ValueError):
@@ -922,6 +924,9 @@ def _restore_outputs(
         for rel, entry in sorted(pre.items()):
             if entry.startswith("link:") and current.get(rel) != entry:
                 try:
+                    snapshot._set_directory_mode(
+                        (root / _relative_path(rel, full_workspace=True)).parent
+                    )
                     snapshot._restore_link(root / _relative_path(rel, full_workspace=True), entry)
                 except (OSError, ValueError):
                     failures.append(rel)
@@ -939,6 +944,7 @@ def _restore_outputs(
                 if snapshot._regular_matches(dst, expected_sha, record["size_bytes"], record["mode"]):
                     actual_sha = expected_sha
                 else:
+                    snapshot._set_directory_mode(dst.parent)
                     data = snapshot._read_regular_bounded(
                         src.relative_to(snapshot_dir) if snapshot_dir is not None and anchor_fd is not None else src,
                         snapshot.MAX_SNAPSHOT_FILE_BYTES, anchor_fd,

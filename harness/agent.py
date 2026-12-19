@@ -327,15 +327,8 @@ class Agent:
                 f"before={before['total_findings']} after={after_count}"
             )
             if not accepted:
-                try:
-                    mark_rollback_mutation()
-                    post_paths = await self.gate_bridge.list_workspace_files(self.session, repair_access=True)
-                except (taskbridge.Cancelled, asyncio.CancelledError):
-                    raise
-                except Exception:
-                    post_paths = None
                 rb = await rollback_via_session(
-                    self.session, snap, post_paths, allowed_roots=roots,
+                    self.session, snap, allowed_roots=roots,
                     on_mutation=mark_rollback_mutation,
                 )
                 if rb["rollback_complete"]:

@@ -255,7 +255,7 @@ def _deny_edited_file_read(name, edited_size):
 
 
 def _run_gate_command_in_workspace(
-    cmd: str, cwd: Path, workdir: str = "/app", *, deny_read=None,
+    cmd: str, cwd: Path, workdir: str = "/app", *, deny_read=None, deny_chmod=False,
 ) -> dict[str, Any]:
     """Execute read-only gate probe/chunk command mapping `/app` -> `cwd` and `/workspace` -> absent dir."""
     argv = shlex.split(cmd.split(" && ", 1)[1])
@@ -294,14 +294,17 @@ def _run_gate_command_in_workspace(
 
     runner = """
 import os, sys
+run_mode = sys.argv.pop(1)
 def audit(event, args):
-    if event == "open":
-        path, mode, flags = args
-        if (mode and any(c in mode for c in "wax+")) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+    if run_mode == "deny_chmod" and event == "os.chmod":
+        raise RuntimeError("chmod denied by test fixture")
+    if run_mode == "readonly" and event == "open":
+        path, open_mode, flags = args
+        if (open_mode and any(c in open_mode for c in "wax+")) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
             raise RuntimeError("gate attempted a filesystem write")
-    if event in ("os.chmod", "os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.system", "subprocess.Popen"):
+    if run_mode == "readonly" and event in ("os.chmod", "os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.system", "subprocess.Popen"):
         raise RuntimeError("gate attempted a mutating operation")
-if sys.argv.pop(1) == "readonly":
+if run_mode in ("readonly", "deny_chmod"):
     sys.addaudithook(audit)
 import json
 program, request = json.load(sys.stdin)
@@ -316,7 +319,7 @@ exec(compile(program, "<container-probe>", "exec"))
         )
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-c", runner,
-         "mutating" if request.get("repair_access") or request.get("op") in (
+         "deny_chmod" if deny_chmod else "mutating" if request.get("op") in (
              "directory_mode", "mkdir", "prepare_root", "unlink", "write", "finish",
              "discard", "restore_link",
          )
@@ -530,8 +533,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 (blocked / "data.bin").write_bytes(b"changed")
                 (blocked / "junk").write_bytes(b"new")
                 blocked.chmod(0)
-                post = await bridge.list_workspace_files(session, repair_access=True)
-                result = await rollback_via_session(session, snap, post, allowed_roots=["/app"])
+                result = await rollback_via_session(session, snap, allowed_roots=["/app"])
                 self.assertTrue(result["rollback_complete"], result)
                 self.assertEqual(await bridge.list_workspace_files(session), pre)
                 self.assertEqual([path.stat().st_mode for path in (empty, blocked)], original_modes)
@@ -566,7 +568,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 path.chmod(0)
             self.assertFalse(await snapshot_helpers.session_inputs_unchanged(session, snap, []))
             result = await rollback_via_session(
-                session, snap, await bridge.list_workspace_files(session), allowed_roots=["/app"],
+                session, snap, allowed_roots=["/app"],
             )
             self.assertTrue(result["rollback_complete"], result)
             self.assertEqual(path.read_bytes(), original)
@@ -596,7 +598,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             modified.write_bytes(b"changed")
             modified.chmod(0o600)
             result = await rollback_via_session(
-                session, snap, await bridge.list_workspace_files(session), allowed_roots=["/app"],
+                session, snap, allowed_roots=["/app"],
             )
             self.assertTrue(result["rollback_complete"], result)
             self.assertEqual(await bridge.list_workspace_files(session), before)
@@ -1000,16 +1002,15 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                     (root / f"link-{index}").symlink_to("x" * 2000)
                 except (OSError, ValueError) as exc:
                     self.skipTest(str(exc))
-            post = await bridge.list_workspace_files(session)
             dispatched = Mock()
             with patch.object(snapshot_helpers, "RELAY_MAX_ARG_BYTES", 1):
                 rejected = await rollback_via_session(
-                    session, snap, post, allowed_roots=["/app"], on_mutation=dispatched,
+                    session, snap, allowed_roots=["/app"], on_mutation=dispatched,
                 )
             self.assertFalse(rejected["rollback_complete"])
             dispatched.assert_not_called()
             result = await rollback_via_session(
-                session, snap, post, allowed_roots=["/app"], on_mutation=dispatched,
+                session, snap, allowed_roots=["/app"], on_mutation=dispatched,
             )
             self.assertTrue(result["rollback_complete"], result)
             self.assertEqual(list(root.iterdir()), [])
@@ -1067,7 +1068,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             (root / "output" / "new").mkdir(parents=True)
             (root / "output" / "new" / "junk").write_bytes(b"bad")
             result = await rollback_via_session(
-                session, snap, await bridge.list_workspace_files(session), allowed_roots=["/app"],
+                session, snap, allowed_roots=["/app"],
             )
             self.assertTrue(result["rollback_complete"], result)
             self.assertEqual(await bridge.list_workspace_files(session), before)
@@ -1088,7 +1089,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertFalse(snap["ok"])
 
-    async def test_lost_inventory_or_linked_parent_does_not_claim_rollback(self) -> None:
+    async def test_rollback_reinventories_and_restores_linked_parent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             root, outside = base / "task", base / "outside"
@@ -1101,17 +1102,89 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             snap = await snapshot_via_session(
                 session, ["/app/input/data"], allowed_roots=["/app"], pre_repair_inventory=before,
             )
-            self.assertFalse((await rollback_via_session(session, snap, None, allowed_roots=["/app"]))[
-                "rollback_complete"])
+            recovered = await rollback_via_session(
+                session, snap, allowed_roots=["/app"],
+            )
+            self.assertTrue(recovered["rollback_complete"], recovered)
+            self.assertEqual((root / "input" / "data").read_bytes(), b"original")
             (root / "input" / "data").unlink()
             (root / "input").rmdir()
             try:
                 (root / "input").symlink_to(outside, target_is_directory=True)
             except OSError as exc:
                 self.skipTest(str(exc))
-            result = await rollback_via_session(session, snap, before, allowed_roots=["/app"])
-            self.assertFalse(result["rollback_complete"])
+            result = await rollback_via_session(session, snap, allowed_roots=["/app"])
+            self.assertTrue(result["rollback_complete"], result)
+            self.assertEqual((root / "input" / "data").read_bytes(), b"original")
             self.assertEqual((outside / "data").read_bytes(), b"protected")
+
+    async def test_paged_inventory_recovers_secondary_root_and_deletes_all_new_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, secondary = base / "task", base / "__absent_workspace__"
+            root.mkdir()
+            secondary.mkdir()
+            report = root / "report.bin"
+            report.write_bytes(b"original report")
+            seed = secondary / "seed.bin"
+            seed.write_bytes(b"secondary input")
+            bridge, session = PreExitGateBridge(), _DiskSession(root)
+            before = await bridge.list_workspace_files(session)
+            paths = sorted(path for path, kind in before.items() if kind == "file")
+            snap = await snapshot_via_session(
+                session, paths, allowed_roots=["/app", "/workspace"],
+                pre_repair_inventory=before,
+            )
+            self.assertTrue(snap["ok"], snap)
+
+            report.write_bytes(b"repaired")
+            new_count = 1500
+            for index in range(new_count):
+                (root / f"generated-{index:04d}-0123456789.txt").write_bytes(b"new")
+            moved = base / "moved-workspace"
+            os.replace(secondary, moved)
+            secondary.write_bytes(b"replaced root")
+
+            result = await rollback_via_session(
+                session, snap, allowed_roots=["/app", "/workspace"],
+            )
+            self.assertTrue(result["rollback_complete"], result)
+            self.assertEqual(report.read_bytes(), b"original report")
+            self.assertEqual(seed.read_bytes(), b"secondary input")
+            self.assertTrue(secondary.is_dir())
+            self.assertEqual(len(result["deleted_new_files"]), new_count)
+            self.assertFalse(any(root.glob("generated-*.txt")))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
+    async def test_rollback_does_not_chmod_untouched_readonly_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            readonly = root / "readonly-input"
+            readonly.mkdir(mode=0o555)
+            report = root / "report.bin"
+            report.write_bytes(b"before")
+
+            class DenyChmodSession(_DiskSession):
+                async def exec(self, command, timeout_sec=30):
+                    return _run_gate_command_in_workspace(
+                        command, self.workspace, self.workdir, deny_chmod=True,
+                    )
+
+            session, bridge = DenyChmodSession(root), PreExitGateBridge()
+            before = await bridge.list_workspace_files(session)
+            snap = await snapshot_via_session(
+                session, ["/app/report.bin"], allowed_roots=["/app"],
+                pre_repair_inventory=before,
+            )
+            report.write_bytes(b"after")
+            try:
+                result = await rollback_via_session(
+                    session, snap, allowed_roots=["/app"],
+                )
+                self.assertTrue(result["rollback_complete"], result)
+                self.assertEqual(report.read_bytes(), b"before")
+            finally:
+                readonly.chmod(0o700)
 
 
 class DEvgUnitTests(unittest.TestCase):
@@ -1122,18 +1195,26 @@ class DEvgUnitTests(unittest.TestCase):
             report = d_evg.inspect_deliverables_extended([str(path.parent)])
             return [finding.replace(str(path), label, 1) for finding in report["findings"]]
 
+    def test_local_verifier_requires_explicit_nonempty_roots(self) -> None:
+        with self.assertRaises(TypeError):
+            d_evg.inspect_deliverables_extended()
+        with self.assertRaises(ValueError):
+            d_evg.inspect_deliverables_extended([])
+
     def test_repair_cannot_hide_second_crc_failure_behind_existing_one(self) -> None:
         broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])])
         fixed = _build_xlsx_bytes([("S", [[{"v": "1"}, {"v": "2"}]])])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.zip"
 
-            def inspect(book, corrupt_data=False, malformed_member=None, corrupt_hidden=False):
+            def inspect(book, corrupt_data=False, malformed_member=None, corrupt_hidden=False,
+                        include_hidden=True):
                 raw = io.BytesIO()
                 with zipfile.ZipFile(raw, "w") as archive:
                     archive.writestr("notes.txt", b"original notes")
                     archive.writestr("data.bin", b"original bytes")
-                    archive.writestr(".metadata", b"original hidden metadata")
+                    if include_hidden:
+                        archive.writestr(".metadata", b"original hidden metadata")
                     archive.writestr("report.xlsx", book)
                     for name, valid, malformed in (
                         ("data.json", b'{"value":1}', b"{"),
@@ -1157,6 +1238,18 @@ class DEvgUnitTests(unittest.TestCase):
             self.assertTrue(d_evg.compare_repair_outcome(before, clean_repair)["accepted"])
             self.assertEqual(d_evg.compare_repair_outcome(before, corrupt_repair)["reason"],
                              "deliverable_integrity_regression")
+            hidden_dropped = inspect(fixed, include_hidden=False)
+            self.assertNotIn(".metadata", hidden_dropped["archive_members"][str(path)])
+            self.assertEqual(
+                d_evg.compare_repair_outcome(before, hidden_dropped)["reason"],
+                "deliverable_integrity_regression",
+            )
+            inspect(fixed)
+            hidden_citation = d_evg.inspect_deliverables_extended(
+                [tmp], final_reply=f"See `{path}::.metadata`.",
+            )
+            self.assertNotIn(f"MISSING_OR_EMPTY: {path}::.metadata", hidden_citation["findings"])
+            self.assertIn(".metadata", hidden_citation["archive_members"][str(path)])
             hidden_corruption = inspect(fixed, corrupt_hidden=True)
             self.assertEqual(hidden_corruption["total_findings"], 1)
             self.assertIn(".metadata", hidden_corruption["unreadable_archive_members"][str(path)])
@@ -2944,6 +3037,32 @@ class AcpDriverDEvgTests(unittest.TestCase):
                 self.assertEqual(workspace.stat().st_mode & 0o7777, 0o750)
             self.assertFalse(workspace.is_symlink())
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
+    def test_full_workspace_rollback_skips_untouched_readonly_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, target = root / "work", root / "backup"
+            workspace.mkdir()
+            readonly = workspace / "readonly-input"
+            readonly.mkdir(mode=0o555)
+            output = workspace / "report.txt"
+            output.write_bytes(b"before")
+            with patch.dict(sys.modules, {"snapshot": snapshot_helpers}):
+                snap = acp_driver.wm.snapshot_episode_outputs(
+                    workspace, target, owner="d" * 32, full_workspace=True,
+                )
+                output.write_bytes(b"after")
+                try:
+                    with patch("os.chmod", side_effect=PermissionError("read-only input")) as chmod:
+                        result = acp_driver.wm.rollback_outputs(
+                            workspace, target, expected_snapshot=snap,
+                        )
+                    self.assertTrue(result["rollback_complete"], result)
+                    self.assertEqual(output.read_bytes(), b"before")
+                    chmod.assert_not_called()
+                finally:
+                    readonly.chmod(0o700)
+
     def test_snapshot_is_not_published_if_file_changes_during_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -3167,6 +3286,28 @@ exec(compile(script, '<container-check>', 'exec'),
         before = {"defect_counts": {"X": 1}, "total_findings": 1, "file_sizes": {}, "defective_files": [],
                   "gate_error": None}
         self.assertTrue(d_evg.compare_repair_outcome(before, report)["should_rollback"])
+
+    def test_container_snapshot_workdir_override_is_limited_to_d_evg(self) -> None:
+        workdir = "/configured/workdir"
+        legacy_backup = dict.fromkeys(acp_driver._BACKUP_NAMES, "")
+        d_evg_backup = dict.fromkeys(acp_driver._D_EVG_BACKUP_NAMES, "")
+        with patch.object(
+            acp_driver, "_docker_exec_in_task",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as execute:
+            for action in ("snapshot", "rollback", "cleanup"):
+                payload = (
+                    {"expected_snapshot": {"full_workspace": True}}
+                    if action == "rollback" else {}
+                )
+                acp_driver._run_container_check(
+                    "tb", "tc", workdir, legacy_backup, action, "snapshot-dir", **payload,
+                )
+                self.assertEqual(execute.call_args.args[2], workdir)
+                acp_driver._run_container_check(
+                    "tb", "tc", workdir, d_evg_backup, action, "snapshot-dir", **payload,
+                )
+                self.assertEqual(execute.call_args.args[2], "/")
 
     def test_run_acp_episode_d_evg_accept_and_rollback(self) -> None:
         class _FakeACPClient:
@@ -3415,7 +3556,10 @@ exec(compile(script, '<container-check>', 'exec'),
                     else:
                         self.assertEqual(receipt["d_evg"]["after_findings_count"], 1)
                         self.assertTrue(receipt["post_turn2"]["rollback_applied"])
-                        self.assertEqual(receipt["d_evg"]["verdict"]["reason"], "regression_on_clean_file")
+                        self.assertEqual(
+                            receipt["d_evg"]["verdict"]["reason"],
+                            "d_evg_regression_on_clean_file",
+                        )
                         self.assertEqual((ws / "calc.xlsx").read_bytes(), first)
                     saved = (root / "receipt.json").read_text(encoding="utf-8")
                     self.assertNotIn("Private summary", saved)
@@ -3449,6 +3593,15 @@ exec(compile(script, '<container-check>', 'exec'),
                                      1 if scenario == "readiness_failed" else 0)
                     self.assertEqual(receipt["post_turn2"]["validated"], scenario in accepted)
                     self.assertEqual(receipt["post_turn2"]["rollback_applied"], scenario not in accepted)
+                    self.assertEqual(
+                        receipt["d_evg"]["verdict"]["accepted"],
+                        scenario in accepted,
+                    )
+                    if scenario == "input_changed":
+                        self.assertEqual(
+                            receipt["d_evg"]["verdict"]["reason"],
+                            "pre_existing_input_changed",
+                        )
                     if scenario not in accepted:
                         self.assertEqual(receipt["post_turn2"]["reason"],
                                          "pre_existing_input_changed"

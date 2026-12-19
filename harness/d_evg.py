@@ -34,7 +34,6 @@ except ImportError:  # standalone container script alongside pre_exit_gate.py
     import pre_exit_gate  # type: ignore[no-redef]
 
 MAX_FINDINGS = pre_exit_gate.MAX_FINDINGS
-DEFAULT_ROOTS = pre_exit_gate.DEFAULT_ROOTS
 PLACEHOLDERS = pre_exit_gate.PLACEHOLDERS
 
 EXCEL_ERROR_VALUES = frozenset({
@@ -685,6 +684,7 @@ def _csv_issues(raw, label, delimiter, templates):
 def _inspect_zip_members(raw, path, templates, track_workbook):
     findings = []
     members = set()
+    all_members = set()
     inspected_members = set()
     invalid_members = set()
     defective_members = set()
@@ -695,6 +695,8 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
         budget = [MAX_DECOMPRESSED_BYTES]
         for name, info in sorted(zf.NameToInfo.items()):
             inspected_members.add(name)
+            if not info.is_dir():
+                all_members.add(name)
             visible = (
                 not info.is_dir() and not posixpath.basename(name).startswith(".")
                 and not name.startswith("__MACOSX/")
@@ -750,7 +752,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
     elif not members and not findings:
         findings.append((None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive")))
     return (
-        findings, members, inspected_members, invalid_members, defective_members,
+        findings, members, all_members, inspected_members, invalid_members, defective_members,
         unreadable_members, unverified_members,
     )
 
@@ -1013,7 +1015,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
             elif ext == ".zip":
                 try:
                     (
-                        findings, members, inspected, invalid, defective,
+                        findings, members, all_members, inspected, invalid, defective,
                         unreadable, unverified_members,
                     ) = _inspect_zip_members(raw, path, templates, track_workbook)
                 except _BoundedReadError:
@@ -1023,10 +1025,10 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                 else:
                     for member, text, identity in findings:
                         record(path, member, text, identity)
-                    archive_members[path] = sorted(members)
+                    archive_members[path] = sorted(all_members)
                     inspected_archive_members[path] = sorted(inspected)
                     invalid_archive_members[path] = sorted(invalid)
-                    clean_archive_members[path] = sorted(members - defective - unverified_members)
+                    clean_archive_members[path] = sorted(all_members - defective - unverified_members)
                     unreadable_archive_members[path] = sorted(unreadable)
                     unverified_archive_members[path] = unverified_members
             else:
@@ -1082,7 +1084,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
 
 
 def inspect_deliverables_extended(
-    roots: Sequence[str] = DEFAULT_ROOTS,
+    roots: Sequence[str],
     input_snapshot: dict[str, Any] | None = None,
     final_reply: str = "",
 ) -> dict[str, Any]:

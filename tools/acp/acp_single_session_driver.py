@@ -481,7 +481,7 @@ def _run_container_check(
     return _docker_exec_in_task(
         toolbox,
         task_container,
-        "/" if action in ("snapshot", "rollback", "cleanup") else workdir,
+        "/" if d_evg_mode and action in ("snapshot", "rollback", "cleanup") else workdir,
         ["python3", "-I", "-c", _RUN_CONTAINER_CHECK, action, workdir, *args],
         stdin_text=json.dumps({**payload, "helpers": helpers, "d_evg_mode": d_evg_mode}),
         timeout_s=30,
@@ -1975,8 +1975,8 @@ def _run_acp_episode(
                 ),
                 "after_gate_error": bool(after_d_evg and after_d_evg.get("gate_error")),
                 "verdict": ({
-                    "accepted": d_evg_verdict["accepted"],
-                    "reason": d_evg_verdict["reason"],
+                    "accepted": post_valid,
+                    "reason": d_evg_verdict["reason"] if post_valid else post_valid_reason,
                 } if d_evg_verdict is not None else None),
             }
 

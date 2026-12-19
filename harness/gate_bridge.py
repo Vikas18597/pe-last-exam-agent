@@ -47,7 +47,6 @@ limit = req["limit"]
 prune = set(req["prune"])
 strict = req.get("strict", False)
 full = req.get("full", False)
-repair_access = req.get("repair_access", False)
 def fail(exc):
     raise exc
 def stat_entry(fp):
@@ -86,8 +85,6 @@ def stream():
             continue
         active_roots += 1
         if full:
-            if repair_access:
-                _set_directory_mode(Path(root))
             yield ("w", root)
         for dp, dns, fns in os.walk(root, onerror=fail):
             if strict:
@@ -101,8 +98,6 @@ def stream():
                         continue
                     fp = os.path.join(dp, d)
                     if _entry_kind(Path(fp)) == "directory":
-                        if repair_access:
-                            _set_directory_mode(Path(fp))
                         kept.append(d)
                     yield ("w", fp)
                 dns[:] = kept
@@ -506,7 +501,6 @@ class PreExitGateBridge:
         *,
         strict: bool = False,
         full: bool = False,
-        repair_access: bool = False,
     ) -> tuple[list[str], dict[str, list[Any]]]:
         walked: list[str] = []
         files: dict[str, list[Any]] = {}
@@ -526,7 +520,6 @@ class PreExitGateBridge:
                     "limit": page_limit,
                     "strict": strict,
                     "full": full,
-                    "repair_access": repair_access,
                 },
                 deadline,
                 timeout_sec,
@@ -879,14 +872,13 @@ class PreExitGateBridge:
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
         *,
         deadline: float | None = None,
-        repair_access: bool = False,
     ) -> dict[str, str]:
         """Returns a complete workspace inventory across the allowed roots."""
         roots = list(_roots_for(getattr(session, "workdir", None)))
         gate_deadline = asyncio.get_running_loop().time() + timeout_sec
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         walked, files = await self._collect_metadata(
-            session, roots, [], deadline, timeout_sec, strict=True, full=True, repair_access=repair_access,
+            session, roots, [], deadline, timeout_sec, strict=True, full=True,
         )
         if set(walked) != files.keys():
             raise RuntimeError("workspace inventory is incomplete")
