@@ -81,9 +81,7 @@ def workspace_file_read_limit(path: str) -> int:
 
 
 def ordered_workspace_paths(walked, cited):
-    return sorted(set(walked).union(cited), key=lambda path: (
-        os.path.splitext(path)[1].lower() == ".xlsx", path,
-    ))
+    return sorted(set(walked).union(cited))
 
 
 class _BoundedZipFile(zipfile.ZipFile):
@@ -282,10 +280,22 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
             types = read_xml("[Content_Types].xml")
             if types.tag != _OPC_CT + "Types":
                 raise ValueError("invalid content types part")
-            overrides = {e.attrib["PartName"]: e.attrib["ContentType"] for e in types
-                         if e.tag == _OPC_CT + "Override"}
-            defaults = {e.attrib["Extension"]: e.attrib["ContentType"] for e in types
-                        if e.tag == _OPC_CT + "Default"}
+            overrides = {}
+            defaults = {}
+            for entry in types:
+                if entry.tag == _OPC_CT + "Override":
+                    key = entry.attrib["PartName"]
+                    value = entry.attrib["ContentType"]
+                    target = overrides
+                elif entry.tag == _OPC_CT + "Default":
+                    key = entry.attrib["Extension"]
+                    value = entry.attrib["ContentType"]
+                    target = defaults
+                else:
+                    raise ValueError("invalid content types declaration")
+                if not key or not value or key in target:
+                    raise ValueError("duplicate or invalid content types declaration")
+                target[key] = value
 
             def require_type(part: str, expected: str) -> None:
                 actual = overrides.get("/" + part, defaults.get(part.rsplit(".", 1)[-1]))
@@ -315,6 +325,19 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
             sheets = wb_root.findall(f"{ns}sheets/{ns}sheet")
             if len(sheets) > MAX_XLSX_SHEETS:
                 return [f"UNVERIFIED_XLSX: {label} (sheet limit exceeded)"]
+            sheet_names = set()
+            sheet_ids = set()
+            sheet_rel_ids = set()
+            for sheet in sheets:
+                name = sheet.get("name")
+                sheet_id = sheet.get("sheetId")
+                rel_id = sheet.get(f"{{{rel_ns}}}id")
+                if (not name or not sheet_id or not rel_id or name in sheet_names
+                        or sheet_id in sheet_ids or rel_id in sheet_rel_ids):
+                    raise ValueError("duplicate or invalid sheet identity")
+                sheet_names.add(name)
+                sheet_ids.add(sheet_id)
+                sheet_rel_ids.add(rel_id)
             folder, filename = posixpath.split(workbook)
             rel_part = posixpath.join(folder, "_rels", filename + ".rels")
             rels = {}
@@ -336,6 +359,17 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                         shared_strings.append(_rich_text(item, ns))
                     else:
                         _validate_extensions(item, ns)
+
+            sheet_parts = set()
+            for sheet in sheets:
+                rel = rels[sheet.attrib[f"{{{rel_ns}}}id"]]
+                sheet_type = rel.get("Type")
+                if sheet_type not in (rel_ns + "/worksheet", rel_ns + "/chartsheet"):
+                    raise ValueError("invalid sheet relationship")
+                part = target_of(rel, workbook)
+                if part in sheet_parts:
+                    raise ValueError("multiple sheets reference the same part")
+                sheet_parts.add(part)
 
             total_populated_cells = 0
             for sheet in sheets:
@@ -382,16 +416,16 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                         value = _rich_text(children["is"], ns).strip() if has_inline else raw_value.strip()
                         issue = None
                         if cell_type not in {"n", "s", "inlineStr", "str", "b", "e", "d"}:
-                            issue = "unknown cell type"
+                            raise ValueError("unknown cell type")
                         elif cell_type == "s":
                             try:
                                 if not re.fullmatch(r"[0-9]+", value):
                                     raise ValueError
                                 value = shared_strings[int(value)].strip()
                             except (IndexError, ValueError):
-                                issue = "invalid sharedStrings index"
+                                raise ValueError("invalid sharedStrings index") from None
                         elif cell_type == "b" and value not in {"0", "1"}:
-                            issue = "invalid boolean cell"
+                            raise ValueError("invalid boolean cell")
                         elif cell_type == "e":
                             issue = f"formula error {value or 'unknown'}"
                         elif cell_type == "d":
@@ -401,15 +435,15 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                                 else:
                                     date.fromisoformat(value)
                             except ValueError:
-                                issue = "invalid date cell"
+                                raise ValueError("invalid date cell") from None
+                        elif cell_type == "n" and raw_value:
+                            if not _NUMERIC.fullmatch(raw_value):
+                                raise ValueError("invalid numeric cell")
+                            if not math.isfinite(float(raw_value)):
+                                raise ValueError("non-finite float")
                         if value or formula:
                             total_populated_cells += 1
                         issue = issue or _classify_cell_value(value)
-                        if not issue and cell_type == "n" and raw_value:
-                            if not _NUMERIC.fullmatch(raw_value):
-                                issue = "invalid numeric cell"
-                            elif not math.isfinite(float(raw_value)):
-                                issue = "non-finite float"
                         if issue:
                             findings.append(f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})")
 
@@ -443,6 +477,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
     members = set()
     invalid_members = set()
     defective_members = set()
+    unreadable_members = set()
     crc_failed = False
     with _BoundedZipFile(raw) as zf:
         budget = [MAX_DECOMPRESSED_BYTES]
@@ -467,6 +502,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
                 raise
             except _ZIP_ERRORS:
                 crc_failed = True
+                unreadable_members.add(name)
                 invalid_members.add(name)
                 defective_members.add(name)
                 if visible and ext == ".xlsx" and info.file_size:
@@ -493,20 +529,28 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
         findings.append(f"INVALID_ZIP: {path} (CRC error)")
     elif not members:
         findings.append(f"INVALID_ZIP: {path} (empty archive)")
-    return findings, members, invalid_members, defective_members
+    return findings, members, invalid_members, defective_members, unreadable_members
 
 
-_ARCHIVE_MEMBER_CITATION = re.compile(r"""::(?!/)([^\s`'"\)\],;:*<>]+)""")
+_ARCHIVE_MEMBER_CITATION = re.compile(r"""([^\s`'"\)\],;:*<>]+)""")
 
 
 def _citations(final_reply: str) -> set[tuple[str, str]]:
     citations = set()
     for match in pre_exit_gate.CITED_RE.finditer(final_reply):
-        path = match[1]
+        path = match[1].rstrip(".")
+        member = ""
+        if path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
+            start = match.end() + 2
+            opening = final_reply[match.start() - 1] if match.start() else ""
+            if opening in ("`", "'", '"'):
+                end = final_reply.find(opening, start)
+                member = final_reply[start:end] if end >= 0 else ""
+            else:
+                found = _ARCHIVE_MEMBER_CITATION.match(final_reply, start)
+                member = found[1] if found else ""
         if not pre_exit_gate._is_scratch(path) and "/.../" not in path:
-            member = (_ARCHIVE_MEMBER_CITATION.match(final_reply, match.end())
-                      if path.lower().endswith(".zip") else None)
-            citations.add((path, member[1].rstrip(".") if member else ""))
+            citations.add((path, member.rstrip(".") if member else ""))
     return citations
 
 
@@ -608,9 +652,13 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     )
     base = frozen(roots, input_snapshot, "")
     sizes = {path: files[path][0] for path in base["checked_files"]}
+    sizes.update({
+        path: files[path][0]
+        for path, member in citations if member and path in files
+    })
     by_artifact = {
         finding.removeprefix("MISSING_OR_EMPTY: "): {finding}
-        for finding in base["findings"] if sizes
+        for finding in base["findings"] if base["checked_files"]
     }
     templates = input_snapshot.get("templates") or {}
     incomplete = False
@@ -618,6 +666,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     archive_members = {}
     invalid_archive_members = {}
     clean_archive_members = {}
+    unreadable_archive_members = {}
     empty_workbooks = []
     populated_workbooks = []
 
@@ -644,7 +693,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                 track_workbook(path, None, findings)
             elif ext == ".zip":
                 try:
-                    findings, members, invalid, defective = _inspect_zip_members(
+                    findings, members, invalid, defective, unreadable = _inspect_zip_members(
                         raw, path, templates, track_workbook,
                     )
                 except _BoundedReadError:
@@ -655,6 +704,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                     archive_members[path] = sorted(members)
                     invalid_archive_members[path] = sorted(invalid)
                     clean_archive_members[path] = sorted(members - defective)
+                    unreadable_archive_members[path] = sorted(unreadable)
             else:
                 findings, invalid = _structured_issues(raw, path, ext, templates)
                 if invalid:
@@ -685,6 +735,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "populated_workbooks": populated_workbooks,
         "invalid_archive_members": invalid_archive_members,
         "clean_archive_members": clean_archive_members,
+        "unreadable_archive_members": unreadable_archive_members,
         "inspection_incomplete": incomplete,
         "gate_error": None,
     }
@@ -720,10 +771,16 @@ def compare_repair_outcome(
     after_invalid = after_result.get("invalid_archive_members", {})
     before_clean = before_result.get("clean_archive_members", {})
     after_clean = after_result.get("clean_archive_members", {})
+    before_unreadable = before_result.get("unreadable_archive_members", {})
+    after_unreadable = after_result.get("unreadable_archive_members", {})
     member_regressions = any(
         set(members) - set(after_members.get(path, ()))
         or set(after_invalid.get(path, ())) - set(before_invalid.get(path, ()))
         or set(before_clean.get(path, ())) - set(after_clean.get(path, ()))
+        or bool(
+            (set(members) - set(before_unreadable.get(path, ())))
+            & set(after_unreadable.get(path, ()))
+        )
         for path, members in before_members.items()
     )
     emptied_workbooks = {tuple(book) for book in before_result.get("populated_workbooks", ())} & {

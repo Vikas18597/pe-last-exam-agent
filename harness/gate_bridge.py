@@ -35,6 +35,11 @@ MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 WORKER_MEMORY_BYTES = 512 * 1024 * 1024
 WORKER_CLEANUP_TIMEOUT_S = 1.0
 
+
+class _WorkspaceReadError(RuntimeError):
+    """Raised when one workspace file cannot be transferred for inspection."""
+
+
 _PROBE = _PATH_SCRIPT + """
 import json, os, stat, sys
 req = json.loads(sys.argv[1])
@@ -277,10 +282,13 @@ def main():
         devg_ns = {"__name__": "d_evg_memory"}
         exec(compile(req["d_evg_source"], "d_evg.py", "exec"), devg_ns)
         limited = set(req["limited_files"])
+        unverified = set(req["unverified_files"])
 
         def read(path):
             if path in limited:
                 raise devg_ns["_BoundedReadError"]("workspace read exceeds limits")
+            if path in unverified:
+                raise OSError("workspace file read failed")
             return contents[path]
     else:
         max_decompressed = req["max_decompressed_bytes"]
@@ -560,10 +568,15 @@ class PreExitGateBridge:
         size, mtime_ns = info[0], info[1]
         if size <= protocol.MAX_READ_BYTES and not strict:
             remaining = self._remaining(deadline, timeout_sec)
-            async with asyncio.timeout(remaining):
-                raw = await session.read_file(fp)
+            try:
+                async with asyncio.timeout(remaining):
+                    raw = await session.read_file(fp)
+            except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
+                raise
+            except OSError as exc:
+                raise _WorkspaceReadError("workspace file read failed") from exc
             if len(raw) != size:
-                raise RuntimeError("pre_exit_gate file changed during read")
+                raise _WorkspaceReadError("workspace file changed during read")
             return raw
 
         buf = bytearray()
@@ -571,21 +584,26 @@ class PreExitGateBridge:
         while offset < size:
             source_length = min(CHUNK_SOURCE_BYTES, size - offset)
             max_encoded_bytes = min(CHUNK_RAW_BYTES, source_length)
-            page = await self._run_container_json(
-                session,
-                _READ_CHUNK,
-                {
-                    "path": fp,
-                    "offset": offset,
-                    "source_length": source_length,
-                    "max_encoded_bytes": max_encoded_bytes,
-                    "size": size,
-                    "mtime_ns": mtime_ns,
-                    "strict": strict,
-                },
-                deadline,
-                timeout_sec,
-            )
+            try:
+                page = await self._run_container_json(
+                    session,
+                    _READ_CHUNK,
+                    {
+                        "path": fp,
+                        "offset": offset,
+                        "source_length": source_length,
+                        "max_encoded_bytes": max_encoded_bytes,
+                        "size": size,
+                        "mtime_ns": mtime_ns,
+                        "strict": strict,
+                    },
+                    deadline,
+                    timeout_sec,
+                )
+            except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
+                raise
+            except RuntimeError as exc:
+                raise _WorkspaceReadError("workspace file read failed") from exc
             data_b64 = page.get("data_b64")
             encoding = page.get("encoding")
             raw_len = page.get("raw_len")
@@ -753,9 +771,14 @@ class PreExitGateBridge:
 
         contents_b64: dict[str, str] = {}
         limited_files = []
+        unverified_files = []
         total_read_bytes = 0
         previous = payload.get("input_snapshot", {}).get("files", {})
         snapshot = payload["action"] == "snapshot"
+        archive_citations = {
+            path for path, member in d_evg._citations(payload.get("final_reply", ""))
+            if member
+        }
         total_limit = d_evg.MAX_WORKSPACE_READ_BYTES if strict else MAX_TOTAL_GATE_BYTES
         candidates = (d_evg.ordered_workspace_paths(walked, cited) if is_d_evg
                       else dict.fromkeys([*walked, *cited]))
@@ -771,7 +794,8 @@ class PreExitGateBridge:
                 file_limit = pre_exit_gate.MAX_TMPL_BYTES if strict else MAX_FILE_READ_BYTES
             elif (
                 pre_exit_gate._is_scratch(fp)
-                or (info[2] in previous and previous[info[2]][:2] == info[:2])
+                or (info[2] in previous and previous[info[2]][:2] == info[:2]
+                    and not (is_d_evg and fp in archive_citations))
             ):
                 continue
             elif is_d_evg:
@@ -787,7 +811,17 @@ class PreExitGateBridge:
                     limited_files.append(fp)
                     continue
                 raise RuntimeError("pre_exit_gate file exceeds server memory budget")
-            raw = await self._read_file_bounded(session, fp, info, deadline, timeout_sec, strict=strict)
+            try:
+                raw = await self._read_file_bounded(
+                    session, fp, info, deadline, timeout_sec, strict=strict,
+                )
+            except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
+                raise
+            except (_WorkspaceReadError, OSError):
+                if is_d_evg:
+                    unverified_files.append(fp)
+                    continue
+                raise
             self._remaining(deadline, timeout_sec)
             total_read_bytes += len(raw)
             contents_b64[fp] = base64.b64encode(raw).decode("ascii")
@@ -797,7 +831,7 @@ class PreExitGateBridge:
             "gate_source": self._gate_source,
             "action": payload["action"],
             "roots": list(payload["roots"]),
-            "walked": walked,
+            "walked": sorted(walked) if snapshot else walked,
             "files": {fp: info for fp, info in files.items() if not strict or info[3]},
             "contents_b64": contents_b64,
             "input_snapshot": payload.get("input_snapshot") or {},
@@ -807,6 +841,7 @@ class PreExitGateBridge:
         if is_d_evg:
             worker_request["d_evg_source"] = self._d_evg_source
             worker_request["limited_files"] = limited_files
+            worker_request["unverified_files"] = unverified_files
         else:
             worker_request["max_decompressed_bytes"] = MAX_DECOMPRESSED_BYTES
         return await self._run_worker(session, worker_request, deadline, timeout_sec)

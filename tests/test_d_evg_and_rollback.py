@@ -561,23 +561,55 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                                  "post_repair_inspection_incomplete")
 
+    async def test_stage2_file_read_failure_preserves_verified_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+            (root / "results.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            session, bridge = _DiskSession(root), PreExitGateBridge()
+            original = bridge._read_file_bounded
+
+            async def fail_one_file(session, path, *args, **kwargs):
+                if path.endswith("results.csv"):
+                    raise OSError("read failed")
+                return await original(session, path, *args, **kwargs)
+
+            with patch.object(bridge, "_read_file_bounded", side_effect=fail_one_file):
+                result = await bridge.inspect_d_evg(session, {}, "")
+            self.assertIsNone(result["gate_error"])
+            self.assertTrue(result["inspection_incomplete"])
+            self.assertTrue(any(f.startswith("UNVERIFIED_STRUCTURED_INPUT:") for f in result["findings"]))
+            self.assertTrue(any("#DIV/0!" in f for f in result["findings"]))
+
     async def test_explicit_archive_citation_checks_the_named_member(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
-                archive.writestr("nested/report.txt", "report")
+                archive.writestr("Final Report.xlsx", _valid_xlsx_bytes())
             bridge, session = PreExitGateBridge(), _DiskSession(root)
-            reply = "Included `/app/bundle.zip::nested/report.txt` and `/app/output/report.txt`."
-            before = await bridge.inspect_d_evg(session, {}, reply)
-            self.assertEqual(before["findings"], ["MISSING_OR_EMPTY: /app/output/report.txt"])
-            (root / "output").mkdir()
-            (root / "output" / "report.txt").write_text("standalone report", encoding="utf-8")
-            resolved = await bridge.inspect_d_evg(session, {}, reply)
-            self.assertEqual(resolved["findings"], [])
+            snapshot = await bridge.snapshot(session, strict=True)
+            reply = "Included `/app/bundle.zip::Final Report.xlsx`."
+            before = await bridge.inspect_d_evg(session, snapshot, reply)
+            self.assertEqual(before["findings"], [])
             after = await bridge.inspect_d_evg(
-                session, {}, "Included `/app/bundle.zip::other/report.txt`.",
+                session, snapshot, "Included `/app/bundle.zip::Missing Report.xlsx`.",
             )
-            self.assertEqual(after["findings"], ["MISSING_OR_EMPTY: /app/bundle.zip::other/report.txt"])
+            self.assertEqual(after["findings"],
+                             ["MISSING_OR_EMPTY: /app/bundle.zip::Missing Report.xlsx"])
+            self.assertIn("/app/bundle.zip", after["checked_files"])
+
+    async def test_initial_template_order_matches_global_lexical_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").mkdir()
+            (root / "template.json").write_text('{"a":1,"b":2}', encoding="utf-8")
+            (root / "a" / "template.json").write_text('{"a":1,"b":2,"c":3}', encoding="utf-8")
+            bridge, session = PreExitGateBridge(), _DiskSession(root)
+            stage2 = await bridge.snapshot(session, strict=True)
+            local = d_evg.snapshot_workspace([str(root)])
+            self.assertEqual(stage2["templates"], local["templates"])
+            self.assertEqual(stage2["templates"]["json"]["template.json"]["keys"], ["a", "b"])
+
 
     async def test_request_deadline_prevents_worker_dispatch_after_encoding(self) -> None:
         bridge = PreExitGateBridge()
@@ -888,19 +920,121 @@ class DEvgUnitTests(unittest.TestCase):
                                  len(members) == 2 and members["broken.xlsx"] != b"corrupt")
 
     def test_typed_cells_must_match_their_declared_representation(self) -> None:
-        for cell, issue in (
-            ({"t": "b", "v": "2"}, "invalid boolean cell"),
-            ({"t": "unsupported", "v": "1"}, "unknown cell type"),
-            ({"t": "s"}, "invalid sharedStrings index"),
-            ({"t": "d", "v": "not a date"}, "invalid date cell"),
-            ({"v": "1_2"}, "invalid numeric cell"),
-            ({"v": " 12 "}, "invalid numeric cell"),
-            ({"v": "1e999"}, "non-finite float"),
+        for cell in (
+            {"t": "b", "v": "2"},
+            {"t": "unsupported", "v": "1"},
+            {"t": "s"},
+            {"t": "d", "v": "not a date"},
+            {"v": "1_2"},
+            {"v": " 12 "},
+            {"v": "1e999"},
         ):
             with self.subTest(cell=cell):
                 raw = _build_xlsx_bytes([("S", [[{"v": "42"}, cell]])])
-                self.assertEqual(d_evg.inspect_xlsx_bytes(raw, "book.xlsx"),
-                                 [f"XLSX_DEFECT: book.xlsx!S!B1 ({issue})"])
+                self.assertTrue(d_evg.inspect_xlsx_bytes(raw, "book.xlsx")[0].startswith(
+                    "INVALID_XLSX: book.xlsx ("
+                ))
+
+    def test_malformed_typed_values_cannot_replace_formula_errors(self) -> None:
+        broken = _build_xlsx_bytes(
+            [("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])]
+        )
+        malformed = _build_xlsx_bytes([("S", [[{"t": "b", "v": "2"}]])])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for nested in (False, True):
+                with self.subTest(nested=nested):
+                    path = root / ("output.zip" if nested else "output.xlsx")
+
+                    def inspect(book):
+                        if nested:
+                            with zipfile.ZipFile(path, "w") as archive:
+                                archive.writestr("report.xlsx", book)
+                        else:
+                            path.write_bytes(book)
+                        return d_evg.inspect_deliverables_extended([tmp])
+
+                    before, after = inspect(broken), inspect(malformed)
+                    self.assertTrue(any(f.startswith("INVALID_XLSX:") for f in after["findings"]))
+                    self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                                     "deliverable_integrity_regression")
+                    path.unlink()
+
+    def test_xlsx_package_mapping_conflicts_are_invalid(self) -> None:
+        valid = _build_xlsx_bytes([("S", [[{"v": "1"}]])])
+
+        def rewrite(raw, member, transform):
+            output = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(raw)) as source, zipfile.ZipFile(output, "w") as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name == member:
+                        data = transform(data)
+                    target.writestr(name, data)
+            return output.getvalue()
+
+        types = "[Content_Types].xml"
+        rels = "xl/_rels/workbook.xml.rels"
+        workbook = "xl/workbook.xml"
+        cases = (
+            (types, lambda data: data.replace(
+                b"</Types>", b'<Override PartName="/xl/workbook.xml" ContentType="conflict"/></Types>'
+            )),
+            (types, lambda data: data.replace(
+                b"</Types>", b'<Default Extension="rels" ContentType="conflict"/></Types>'
+            )),
+            (workbook, lambda data: data.replace(
+                b"</sheets>", b'<sheet name="S" sheetId="2" r:id="rId1"/></sheets>'
+            )),
+        )
+        for member, transform in cases:
+            with self.subTest(member=member, transform=transform):
+                malformed = rewrite(valid, member, transform)
+                self.assertTrue(d_evg.inspect_xlsx_bytes(malformed, "book.xlsx")[0].startswith(
+                    "INVALID_XLSX:"
+                ))
+
+        two_sheets = _build_xlsx_bytes([("S", [[{"v": "1"}]]), ("T", [[{"v": "2"}]])])
+        duplicate_rel = rewrite(
+            two_sheets, rels,
+            lambda data: data.replace(b'Id="rId2"', b'Id="rId1"'),
+        )
+        self.assertTrue(d_evg.inspect_xlsx_bytes(duplicate_rel, "book.xlsx")[0].startswith(
+            "INVALID_XLSX:"
+        ))
+        same_target = rewrite(
+            two_sheets, rels,
+            lambda data: data.replace(b'Target="worksheets/sheet2.xml"',
+                                      b'Target="worksheets/sheet1.xml"'),
+        )
+        self.assertTrue(d_evg.inspect_xlsx_bytes(same_target, "book.xlsx")[0].startswith(
+            "INVALID_XLSX:"
+        ))
+
+    def test_archive_readability_regression_is_independent_of_content_defects(self) -> None:
+        broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bundle.zip"
+
+            def inspect(book, corrupt_csv=False):
+                raw = io.BytesIO()
+                with zipfile.ZipFile(raw, "w", compression=zipfile.ZIP_STORED) as archive:
+                    archive.writestr("notes.txt", b"notes")
+                    archive.writestr("data.csv", b"\xff\n")
+                    archive.writestr("report.xlsx", book)
+                data = raw.getvalue().replace(b"notes", b"noted")
+                if corrupt_csv:
+                    data = data.replace(b"\xff\n", b"\xfe\n")
+                path.write_bytes(data)
+                return d_evg.inspect_deliverables_extended([tmp])
+
+            before = inspect(broken)
+            after = inspect(_valid_xlsx_bytes(), corrupt_csv=True)
+            self.assertIn("data.csv", before["invalid_archive_members"][str(path)])
+            self.assertNotIn("data.csv", before["unreadable_archive_members"][str(path)])
+            self.assertIn("data.csv", after["unreadable_archive_members"][str(path)])
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                             "deliverable_integrity_regression")
 
     def test_duplicate_typed_cell_elements_are_rejected(self) -> None:
         raw = _build_xlsx_bytes([("S", [[{"v": "1"}, {"t": "inlineStr", "is": "x"}, {"f": "1"}]])])
