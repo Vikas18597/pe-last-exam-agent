@@ -279,10 +279,6 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     import readiness_check_v15a as rc_mod
     import workspace_manifest as wm_mod
 
-    if 'd_evg.py' in helpers:
-        import snapshot
-        root, = snapshot._normalize_roots([d['workdir']])
-
     boot_path = stage / '.fm_boot_manifest.json'
     rc_mod.build_boot_manifest(
         d['workdir'], out_path=str(boot_path),
@@ -307,7 +303,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     if 'd_evg.py' in helpers:
         import d_evg as d_evg_mod
         try:
-            d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
+            d_evg_init = d_evg_mod.snapshot_workspace([d['workdir']])
         except Exception:
             d_evg_init = None
         d_evg_init_bytes = (json.dumps(d_evg_init) + '\n').encode('utf-8')
@@ -360,9 +356,6 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
                 and not matches(target / name, expected)):
             install(stage, target / name, expected)
     sys.path.insert(0, tmp)
-    if 'd_evg.py' in d['helpers'] and action != 'cleanup':
-        import snapshot
-        root, = snapshot._normalize_roots([workdir])
     if action == 'readiness':
         script = str(stage / 'readiness_check_v15a.py')
         sys.argv = [script, '--workdir', workdir, '--boot-manifest',
@@ -370,16 +363,23 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         runpy.run_path(script, run_name='__main__')
     elif action == 'd_evg':
         import d_evg as d_evg_mod
+        import snapshot
         import workspace_manifest as wm
         d_evg_init = json.loads((stage / '.fm_d_evg_initial_snapshot.json').read_text(encoding='utf-8'))
+        if d_evg_init is not None:
+            try:
+                root, = snapshot._normalize_roots([workdir])
+            except (OSError, ValueError):
+                d_evg_init = None
         if d_evg_init is None:
             print(json.dumps({'findings': [], 'total_findings': 0, 'gate_error': None,
-                              'skipped': 'snapshot_unavailable'}))
+                              'file_sizes': {}, 'defective_files': [],
+                              'inspection_incomplete': True, 'skipped': 'snapshot_unavailable'}))
             sys.exit(0)
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
         receipt = d_evg_mod.inspect_deliverables_extended(
-            [str(root)], d_evg_init,
+            [str(root)], d_evg_init, d['final_reply'],
         )
         receipt['deliverables'] = [
             pathlib.Path(path).relative_to(root).as_posix() for path in receipt['checked_files']
@@ -464,13 +464,14 @@ def run_container_d_evg(
     workdir: str,
     *,
     host_backup: dict[str, str],
+    final_reply: str = "",
     protected_inputs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     protection = {} if protected_inputs is None else {"protected_inputs": protected_inputs}
     try:
         proc = _run_container_check(
             toolbox, task_container, workdir, host_backup, "d_evg",
-            **protection,
+            final_reply=final_reply, **protection,
         )
     except subprocess.TimeoutExpired:
         proc = None
@@ -485,6 +486,15 @@ def run_container_d_evg(
             "gate_error": "inspection_failed",
         }
     return json.loads(out.splitlines()[-1])
+
+
+def _assistant_summary(events: list[dict[str, Any] | None]) -> str:
+    for event in reversed(events):
+        if event is not None and event.get("type") == "assistant.message":
+            content = (event.get("data") or {}).get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+    return ""
 
 
 def should_trigger_d_evg(
@@ -1550,8 +1560,9 @@ def _run_acp_episode(
                 turn1_cancel_reason = client.last_cancel_reason
 
             if turn1_status == "ok":
+                turn1_events = _read_session_events(cop_home, session_id)
                 turn1_summary = _summarize_events_slice(
-                    _read_session_events(cop_home, session_id),
+                    turn1_events,
                     turn1_resp,
                     turn_status=turn1_status,
                     requested_model=model,
@@ -1571,8 +1582,10 @@ def _run_acp_episode(
                     toolbox, task_container, workdir, host_backup=host_backup,
                 )
                 if d_evg_mode:
+                    turn1_reply = _assistant_summary(turn1_events)
                     interlude_d_evg = run_container_d_evg(
                         toolbox, task_container, workdir, host_backup=host_backup,
+                        final_reply=turn1_reply,
                     )
                 interlude_elapsed_ms = round((time.monotonic() - inter_t0) * 1000.0, 2)
 
@@ -1717,6 +1730,9 @@ def _run_acp_episode(
                                 assert interlude_d_evg is not None
                                 after_d_evg = run_container_d_evg(
                                     toolbox, task_container, workdir, host_backup=host_backup,
+                                    final_reply="\n".join((
+                                        turn1_reply, _assistant_summary(legacy_events or []),
+                                    )),
                                     protected_inputs=protected_inputs,
                                 )
                                 d_evg_verdict = d_evg.compare_repair_outcome(

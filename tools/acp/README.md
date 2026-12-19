@@ -48,6 +48,8 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   `validate_post_turn2` (without its legacy byte-shrink veto, as in Stage-2),
   rolls back byte-for-byte on rejection, and records a
   `d_evg` block with counts, booleans, and reason codes (no paths or cell content).
+  It checks Turn 1 citations before repair and both turns' citations afterward,
+  without including assistant prose in receipts.
   Partial improvements must pass the same readiness check as complete repairs.
 
 In every mode, the driver keeps host-side copies of the injected helpers,
@@ -58,7 +60,8 @@ Checks use `python3 -I` and freshly staged backup files rather than importing
 from the public `/tmp` paths. Backup bytes are not included in receipts.
 D-EVG's input-template metadata and its `d_evg.py` and `snapshot.py` helpers are staged
 privately only for D-EVG checks and are never installed at public `/tmp` paths. If the
-initial D-EVG template snapshot fails, Turn 1 still runs and D-EVG reports
+initial D-EVG snapshot fails (including for a symlinked workspace root),
+Turn 1 still runs and D-EVG reports
 `snapshot_unavailable`. Its manifests
 leave workbook parsing to the bounded shared verifier.
 

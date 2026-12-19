@@ -367,10 +367,12 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) OPC integrity, non-empty
   sheet/cell, formula-error (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
   `#NUM!`, `#NULL!`), and placeholder checks. Malformed cell and string structure
-  is an integrity failure. The [shared verifier](../harness/d_evg.py) also
+  or duplicate worksheet coordinates is an integrity failure. The
+  [shared verifier](../harness/d_evg.py) also
   checks readable JSON, CSV, and TSV members when another ZIP member fails
-  CRC. Files beyond the shared read limits are unverified without suppressing
-  verified sibling defects. Only concrete defects admit repair. When defects are found and
+  CRC. It checks workbook part readability even when workbook XML is invalid.
+  Files and archive members beyond the shared read limits are unverified
+  without suppressing verified sibling defects. Only concrete defects admit repair. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
   snapshots regular file bytes and modes and records symlink targets, including
   hidden workspace entries outside `.git`.
@@ -390,7 +392,8 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   empty directories and unchanged inputs inspected only because a summary cited
   them. Reinspection includes exact paths and explicit
   `archive.zip::member` references from both summaries, distinguishing unreadable
-  archives from confirmed missing members. The comparison uses exact defect
+  archives from confirmed missing members. An unchanged cited input cannot
+  satisfy the requirement for a new or modified deliverable. The comparison uses exact defect
   locations and occurrence counts, independent of the prompt display limit. On rejection it
   leaves matching files in place and restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
