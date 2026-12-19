@@ -197,24 +197,17 @@ def _build_placeholder(
 
 def _scan_history(
     messages: list[dict[str, Any]],
-) -> tuple[
-    dict[str, _ToolCallMeta],
-    list[tuple[int, int]],
-    int,
-]:
-    """Maps tool calls and tool-message turn indices."""
+) -> list[tuple[int, _ToolCallMeta]]:
+    """Pairs tool-message indices with their earlier assistant calls."""
     call_meta: dict[str, _ToolCallMeta] = {}
-    tool_turns: list[tuple[int, int]] = []
+    tool_turns: list[tuple[int, _ToolCallMeta]] = []
 
     next_turn_idx = 0
-    fallback_turn_idx: int | None = None
-    in_tool_block = False
 
     for msg_idx in range(2, len(messages)):
         msg = messages[msg_idx]
         role = msg.get("role")
         if role == "assistant":
-            in_tool_block = False
             calls = msg.get("tool_calls")
             if isinstance(calls, list) and calls:
                 turn_idx = next_turn_idx
@@ -239,24 +232,9 @@ def _scan_history(
             call_id = str(msg.get("tool_call_id") or "")
             meta = call_meta.get(call_id)
             if meta is not None:
-                t_idx = meta.turn_index
-            else:
-                if not in_tool_block:
-                    fallback_turn_idx = next_turn_idx
-                    next_turn_idx += 1
-                t_idx = fallback_turn_idx if fallback_turn_idx is not None else 0
-            in_tool_block = True
-            tool_turns.append((msg_idx, t_idx))
-        else:
-            in_tool_block = False
+                tool_turns.append((msg_idx, meta))
 
-    # Normalize turn numbering to dense chronological indices across turns that
-    # actually have tool outputs.
-    unique_turns = sorted({t_idx for _, t_idx in tool_turns})
-    dense_map = {raw: dense for dense, raw in enumerate(unique_turns)}
-    dense_tool_turns = [(msg_idx, dense_map[t_idx]) for msg_idx, t_idx in tool_turns]
-
-    return call_meta, dense_tool_turns, len(unique_turns)
+    return tool_turns
 
 
 def elide_messages_in_place(
@@ -268,14 +246,14 @@ def elide_messages_in_place(
     """Applies deterministic elision at `stage` (1, 2, or 3) in place."""
     if stage not in (1, 2, 3):
         raise ValueError(f"elision stage must be 1, 2, or 3 (got {stage!r})")
-    call_meta, tool_turns, total_turns = _scan_history(messages)
+    tool_turns = _scan_history(messages)
 
     keep_turns = {
         1: STAGE_1_KEEP_TURNS,
         2: STAGE_2_KEEP_TURNS,
         3: STAGE_3_KEEP_TURNS,
     }[stage]
-    cutoff_turn = max(0, total_turns - keep_turns)
+    recent_turns = sorted({meta.turn_index for _, meta in tool_turns})[-keep_turns:]
 
     error_msg_indices = [
         msg_idx
@@ -292,8 +270,8 @@ def elide_messages_in_place(
 
     elided_count = 0
     freed = 0
-    for msg_idx, turn_idx in tool_turns:
-        if turn_idx >= cutoff_turn or msg_idx in preserved_errors:
+    for msg_idx, meta in tool_turns:
+        if meta.turn_index in recent_turns or msg_idx in preserved_errors:
             continue
         msg = messages[msg_idx]
         content = msg.get("content")
@@ -302,10 +280,7 @@ def elide_messages_in_place(
         if msg_idx not in state.elided_indices:
             if stage == 1 and len(content) < STAGE_1_SHORT_CHARS:
                 continue
-            meta = call_meta.get(str(msg.get("tool_call_id") or ""))
-            placeholder = _build_placeholder(
-                meta.tool_name if meta else "unknown", meta.hint if meta else "", len(content)
-            )
+            placeholder = _build_placeholder(meta.tool_name, meta.hint, len(content))
             if len(placeholder) >= len(content):
                 if stage == 1:
                     continue

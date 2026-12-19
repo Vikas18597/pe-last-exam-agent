@@ -256,11 +256,15 @@ From the [Guide][guide], the [Agents][agents] page and the
   By default history is append-only; schemas are sorted and tools execute
   sequentially. The PR-2 [configuration](../harness/config.py) provides
   independent, default-off switches for deterministic tool-output elision,
-  surgical tools, and one-shot time pacing. Surgical edits reject non-UTF-8
-  files; ranged reads still transfer the full file and obey the 10 MB
-  [task bridge](../third_party/ple/taskbridge.py) limit.
-  Context overflow fails without rewriting history; terminal model errors,
-  incomplete output and blank final replies end with an explicit error.
+  surgical tools, and one-shot time pacing. [Elision](../harness/context_elision.py)
+  only considers results paired with earlier assistant tool calls.
+  Surgical edits reject non-UTF-8 files; ranged reads still transfer the full
+  file and obey the 10 MB [task bridge](../third_party/ple/taskbridge.py) limit.
+  Truncated reads direct the model to byte or character slicing when a line
+  in the selection would exceed the output limit on its own.
+  With elision disabled, context overflow fails without rewriting history.
+  Terminal model errors, incomplete output and blank final replies end with
+  an explicit error.
   The frozen gate evaluates read-only workspace metadata and file bytes in a
   bounded server-side async worker subprocess, without sending
   snapshots or final replies in container commands. Probes stay below the

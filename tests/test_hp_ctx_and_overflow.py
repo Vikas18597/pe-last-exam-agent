@@ -487,6 +487,32 @@ class ContextElisionTests(unittest.TestCase):
             [m["content"] for m in history if m["role"] == "tool"][6],
         )
 
+    def test_elision_ignores_unmatched_tool_results_at_every_stage(self) -> None:
+        history = _build_multi_turn_history(num_turns=6, error_turns={0})
+        history[2:2] = [
+            {"role": "tool", "tool_call_id": "unmatched", "content": "X" * 1600}
+        ]
+        history[5:5] = [{"role": "tool", "content": "error: " + "Y" * 1600}]
+        history.extend([
+            {"role": "user", "content": "Continue"},
+            {"role": "tool", "tool_call_id": "unmatched-error", "content": "error: " + "Z" * 1600},
+        ])
+
+        for stage, expected in (
+            (1, {"call_1"}),
+            (2, {"call_1", "call_2", "call_3"}),
+            (3, {"call_0", "call_1", "call_2", "call_3", "call_4"}),
+        ):
+            with self.subTest(stage=stage):
+                messages = deepcopy(history)
+                elide_messages_in_place(messages, stage=stage, state=ElisionState())
+                changed = {
+                    old.get("tool_call_id")
+                    for old, new in zip(history, messages, strict=True)
+                    if old != new
+                }
+                self.assertEqual(changed, expected)
+
     def test_reactive_400_context_overflow_recovers_across_stages_over_websocket(self) -> None:
         async def scenario() -> None:
             big_blob = "DATA-" + ("Z" * 2000)
@@ -1051,6 +1077,42 @@ class SurgicalToolsTests(unittest.TestCase):
             self.assertTrue(bash_out.startswith("exit code 0\n"))
             self.assertIn("truncated=true", bash_out)
             self.assertIn("total_chars=", bash_out)
+            self.assertEqual(session.write_calls, [])
+
+        asyncio.run(scenario())
+
+    def test_truncated_read_guidance_accounts_for_lines_in_the_selection(self) -> None:
+        async def scenario() -> None:
+            session = _ClockSession()
+            session.files["/app/mixed.txt"] = (
+                b"first\n" + b"x" * 60_000 + b"\r\n" + b"ordinary\n" * 7_000
+            )
+            runner = ToolRunner(session, enable_surgical_tools=True)
+
+            for bounds, has_long_line in (
+                ({}, True),
+                ({"start_line": 2, "end_line": 2}, True),
+                ({"start_line": 2}, True),
+                ({"end_line": 2}, True),
+                ({"start_line": 3}, False),
+            ):
+                with self.subTest(bounds=bounds):
+                    output = await runner.run({
+                        "function": {
+                            "name": "read_file",
+                            "arguments": {"path": "mixed.txt", **bounds},
+                        },
+                    })
+                    notice = output.split("\n", 1)[0]
+                    self.assertIn("truncated=true", notice)
+                    self.assertLessEqual(len(output), 60_000)
+                    if has_long_line:
+                        self.assertIn("bash using byte offsets", notice)
+                        self.assertNotIn("start_line=", notice)
+                    else:
+                        self.assertIn("read_file(path=", notice)
+                        self.assertIn("start_line=", notice)
+                        self.assertIn("end_line=", notice)
             self.assertEqual(session.write_calls, [])
 
         asyncio.run(scenario())

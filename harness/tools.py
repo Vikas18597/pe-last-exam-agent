@@ -449,30 +449,30 @@ def _format_read_file_surgical(
                 f"[read_file path={path} lines {start}-{start - 1} of"
                 f" {total_lines} truncated=false (start_line beyond EOF)]\n"
             )
-        selected = "".join(lines[start - 1 : end])
-        if len(selected) <= MAX_READ_CHARS:
-            header = (
-                f"[read_file path={path} lines {start}-{end} of"
-                f" {total_lines} truncated=false]\n"
-            )
-            return header + selected
-        header = (
-            f"[read_file path={path} lines {start}-{end} of {total_lines}"
-            f" total_chars={len(selected)} truncated=true;"
-            f" inspect smaller slices with"
+        lines = lines[start - 1 : end]
+        text = "".join(lines)
+        header = f"[read_file path={path} lines {start}-{end} of {total_lines}"
+        if len(text) <= MAX_READ_CHARS:
+            return f"{header} truncated=false]\n{text}"
+        notice = f"{header} total_chars={len(text)} truncated=true;"
+    else:
+        if len(text) <= MAX_READ_CHARS:
+            return text
+        notice = (
+            f"[read_file truncated=true path={path} total_lines={total_lines}"
+            f" total_chars={len(text)};"
+        )
+
+    if any(len(line) > MAX_READ_CHARS for line in lines):
+        notice += (
+            " inspect omitted sections with bash using byte offsets (dd)"
+            " or character offsets (Python)]\n"
+        )
+    else:
+        notice += (
+            f" inspect omitted sections with"
             f" read_file(path={path!r}, start_line=..., end_line=...)]\n"
         )
-        body_limit = max(1000, MAX_READ_CHARS - len(header) - 128)
-        return header + clip(selected, body_limit)
-
-    if len(text) <= MAX_READ_CHARS:
-        return text
-
-    notice = (
-        f"[read_file truncated=true path={path} total_lines={total_lines}"
-        f" total_chars={len(text)}; inspect omitted sections with"
-        f" read_file(path={path!r}, start_line=..., end_line=...)]\n"
-    )
     body_limit = max(1000, MAX_READ_CHARS - len(notice) - 128)
     return notice + clip(text, body_limit)
 

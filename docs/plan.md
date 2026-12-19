@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-2 review fixes).**
+**Last updated: 2026-12-19 (Wave 20 PR-2 follow-up review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -21,7 +21,8 @@ Issues; each work item below becomes one Issue when it starts.
   still await the first scored dev runs.
   Licence approval is recorded in [readiness](readiness.md#submission-release).
 - **Wave 20 PR-2:** opt-in context elision, surgical file tools, and pacing
-  are under review. The submission manifest still leaves them disabled.
+  are under review. See [runtime behavior](competition-notes.md#6-the-harness-interface)
+  for elision and read limits. The submission manifest still leaves them disabled.
 - **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0` remains
   the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
   reuses its model and effort, not its [ACP harness](../tools/acp/README.md)
@@ -430,3 +431,5 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-19: Wave 20 PR-2 review tightened elision, exact-match edits,
   truncation notices, and retry pacing. Added frozen baseline request and
   `serve.py` WebSocket regression coverage. No readiness gate changed.
+- 2026-12-19: Wave 20 PR-2 follow-up review limited elision to paired tool
+  results and corrected truncation guidance for oversized lines.
