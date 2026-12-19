@@ -768,7 +768,15 @@ class PreExitGateBridge:
         self._remaining(deadline, timeout_sec)
         is_d_evg = payload["action"] == "inspect_d_evg"
         roots = list(payload["roots"])
-        citations = d_evg._citations(payload.get("final_reply", ""), roots if is_d_evg else None)
+        if is_d_evg:
+            citations = d_evg._citations(payload.get("final_reply", ""), roots)
+        else:
+            citations = {
+                (match.group(1).rstrip("."), "")
+                for match in pre_exit_gate.CITED_RE.finditer(payload.get("final_reply", ""))
+                if not pre_exit_gate._is_scratch(match.group(1).rstrip("."))
+                and "/.../" not in match.group(1)
+            }
         cited = sorted({path for path, _ in citations})
         strict = is_d_evg or payload.get("strict", False)
         snapshot = payload["action"] == "snapshot"

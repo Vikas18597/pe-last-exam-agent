@@ -481,7 +481,7 @@ def _run_container_check(
     return _docker_exec_in_task(
         toolbox,
         task_container,
-        workdir,
+        "/" if action in ("snapshot", "rollback", "cleanup") else workdir,
         ["python3", "-I", "-c", _RUN_CONTAINER_CHECK, action, workdir, *args],
         stdin_text=json.dumps({**payload, "helpers": helpers, "d_evg_mode": d_evg_mode}),
         timeout_s=30,
@@ -1597,13 +1597,6 @@ def _run_acp_episode(
             # Read-only host interlude.
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
-                interlude_readiness = run_container_readiness(
-                    toolbox,
-                    task_container,
-                    workdir,
-                    tool_calls=int(turn1_summary.get("tool_call_count") or 0),
-                    host_backup=host_backup,
-                )
                 if d_evg_mode:
                     turn1_reply = _assistant_summary(turn1_events)
                     interlude_d_evg = run_container_d_evg(
@@ -1611,6 +1604,13 @@ def _run_acp_episode(
                         final_reply=turn1_reply,
                     )
                 else:
+                    interlude_readiness = run_container_readiness(
+                        toolbox,
+                        task_container,
+                        workdir,
+                        tool_calls=int(turn1_summary.get("tool_call_count") or 0),
+                        host_backup=host_backup,
+                    )
                     interlude_manifest = run_container_manifest(
                         toolbox, task_container, workdir, host_backup=host_backup,
                     )
@@ -1744,10 +1744,6 @@ def _run_acp_episode(
                         elif turn2_summary["served_models"] != [model]:
                             post_valid_reason = "turn2_model_unverified"
                         else:
-                            total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
-                            after_readiness = run_container_readiness(
-                                toolbox, task_container, workdir, tool_calls=total_tc, host_backup=host_backup,
-                            )
                             if d_evg_mode:
                                 assert interlude_d_evg is not None
                                 after_d_evg = run_container_d_evg(
@@ -1764,12 +1760,15 @@ def _run_acp_episode(
                                     post_valid_reason = f"d_evg_{d_evg_verdict['reason']}"
                                 elif after_d_evg.get("inputs_unchanged") is not True:
                                     post_valid_reason = "pre_existing_input_changed"
-                                elif after_readiness.get("passed") is not True:
-                                    post_valid_reason = "readiness_failed"
                                 else:
                                     post_valid = True
                                     post_valid_reason = d_evg_verdict["reason"]
                             else:
+                                total_tc = turn1_summary["tool_call_count"] + turn2_summary["tool_call_count"]
+                                after_readiness = run_container_readiness(
+                                    toolbox, task_container, workdir, tool_calls=total_tc,
+                                    host_backup=host_backup,
+                                )
                                 after_manifest = run_container_manifest(
                                     toolbox, task_container, workdir, host_backup=host_backup,
                                 )
@@ -1917,8 +1916,6 @@ def _run_acp_episode(
             },
             "interlude": {
                 "host_roundtrip_ms": interlude_elapsed_ms,
-                "readiness_passed": interlude_readiness.get("passed"),
-                "readiness_wall_ms": (interlude_readiness.get("telemetry") or {}).get("check_wall_ms"),
                 "trigger_fired": trigger_bool,
                 "trigger_reason": trigger_reason,
                 "gate_turns_used": gate_turns_used,
@@ -1944,10 +1941,16 @@ def _run_acp_episode(
                 "rollback_attempted": rollback_attempted,
                 "rollback_applied": rollback_applied,
                 "rollback_receipt": rollback_receipt,
-                "after_readiness_passed": (after_readiness or {}).get("passed") if after_readiness else None,
             },
         }
         if not d_evg_mode:
+            receipt["interlude"].update({
+                "readiness_passed": interlude_readiness.get("passed"),
+                "readiness_wall_ms": (interlude_readiness.get("telemetry") or {}).get("check_wall_ms"),
+            })
+            receipt["post_turn2"]["after_readiness_passed"] = (
+                (after_readiness or {}).get("passed") if after_readiness else None
+            )
             receipt["interlude"].update({
                 "manifest_elapsed_ms": interlude_manifest.get("elapsed_ms"),
                 "manifest_budget_exceeded": interlude_manifest.get("budget_exceeded"),

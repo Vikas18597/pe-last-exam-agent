@@ -835,7 +835,7 @@ def rollback_outputs(
     full_workspace = expected_snapshot is not None and expected_snapshot.get("full_workspace") is True
     if full_workspace:
         import snapshot
-        root, = snapshot._normalize_roots([workspace])
+        root = snapshot._workspace_root_path(workspace)
         snapshot._check_parents(Path(os.path.abspath(snapshot_dir)))
     else:
         root = Path(workspace).resolve(strict=True)
@@ -845,8 +845,12 @@ def rollback_outputs(
     ):
         with _snapshot_directory(snap_root) as (directory, _, fd):
             meta, restore = _load_snapshot(root, directory, expected_snapshot, anchor_fd=fd)
+            if full_workspace:
+                snapshot._prepare_workspace_root(root)
             return _restore_outputs(root, meta, restore, snapshot_dir=directory, anchor_fd=fd)
     meta, restore = _load_snapshot(root, snap_root, expected_snapshot)
+    if full_workspace:
+        snapshot._prepare_workspace_root(root)
     return _restore_outputs(root, meta, restore)
 
 

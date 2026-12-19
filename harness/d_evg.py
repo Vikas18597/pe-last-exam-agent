@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import math
+import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import posixpath
@@ -684,6 +685,7 @@ def _csv_issues(raw, label, delimiter, templates):
 def _inspect_zip_members(raw, path, templates, track_workbook):
     findings = []
     members = set()
+    inspected_members = set()
     invalid_members = set()
     defective_members = set()
     unreadable_members = set()
@@ -692,6 +694,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
     with _BoundedZipFile(raw) as zf:
         budget = [MAX_DECOMPRESSED_BYTES]
         for name, info in sorted(zf.NameToInfo.items()):
+            inspected_members.add(name)
             visible = (
                 not info.is_dir() and not posixpath.basename(name).startswith(".")
                 and not name.startswith("__MACOSX/")
@@ -746,7 +749,10 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
         findings.append((None, f"INVALID_ZIP: {path} (CRC error)", ("INVALID_ZIP", "CRC error")))
     elif not members and not findings:
         findings.append((None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive")))
-    return findings, members, invalid_members, defective_members, unreadable_members, unverified_members
+    return (
+        findings, members, inspected_members, invalid_members, defective_members,
+        unreadable_members, unverified_members,
+    )
 
 
 _ARCHIVE_MEMBER_CITATION = re.compile(r"""([^\s`'"\)\],;:*<>]+)""")
@@ -754,21 +760,34 @@ _ARCHIVE_DELIMITER = re.compile(r"(?<=\.zip)::", re.IGNORECASE)
 _CITATION_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 
-def _citations(final_reply: str, roots: Sequence[str] | None = None) -> set[tuple[str, str]]:
-    if roots is None:
-        pattern = pre_exit_gate.CITED_RE
-    elif roots:
-        prefixes = {
-            re.escape(root.rstrip("/\\") + ("\\" if "\\" in root else "/"))
-            for root in roots
-        }
-        prefix = "|".join(sorted(prefixes, key=lambda item: (-len(item), item)))
-        pattern = re.compile(
-            rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^\r\n])+)(?P=quote)"""
-            rf"""|(?<![\w./\\])(?P<bare>(?:{prefix})[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{{1,8}})"""
-        )
-    else:
-        return set()
+def _canonical_citation_path(path: str, roots: Sequence[str]) -> str | None:
+    if ".." in PurePosixPath(path.replace("\\", "/")).parts or ".." in PureWindowsPath(path).parts:
+        return None
+    for root in roots:
+        windows = bool(ntpath.splitdrive(root)[0] or "\\" in root)
+        path_module = ntpath if windows else posixpath
+        canonical_root = path_module.normpath(root)
+        canonical_path = path_module.normpath(path)
+        separator = "\\" if windows else "/"
+        if canonical_path == canonical_root or canonical_path.startswith(
+            canonical_root.rstrip("/\\") + separator
+        ):
+            return canonical_path
+    return None
+
+
+def _citations(final_reply: str, roots: Sequence[str]) -> set[tuple[str, str]]:
+    if not roots:
+        raise ValueError("explicit non-empty workspace roots are required")
+    prefixes = {
+        re.escape(root.rstrip("/\\") + ("\\" if "\\" in root else "/"))
+        for root in roots
+    }
+    prefix = "|".join(sorted(prefixes, key=lambda item: (-len(item), item)))
+    pattern = re.compile(
+        rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^\r\n])+)(?P=quote)"""
+        rf"""|(?<![\w./\\])(?P<bare>(?:{prefix})[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{{1,8}})"""
+    )
     citations = set()
     for match in pattern.finditer(final_reply):
         fields = match.groupdict()
@@ -791,7 +810,8 @@ def _citations(final_reply: str, roots: Sequence[str] | None = None) -> set[tupl
             else:
                 found = _ARCHIVE_MEMBER_CITATION.match(final_reply, start)
                 member = found[1].rstrip(".") if found else ""
-        if not pre_exit_gate._is_scratch(path) and "/.../" not in path:
+        path = _canonical_citation_path(path, roots)
+        if path and not pre_exit_gate._is_scratch(path) and "/.../" not in path:
             citations.add((path, member))
     return citations
 
@@ -934,6 +954,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     invalid_archive_members = {}
     clean_archive_members = {}
     unreadable_archive_members = {}
+    inspected_archive_members = {}
     unverified_archive_members = {}
     unreadable_workbook_parts = []
     present_sheets = []
@@ -991,9 +1012,10 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                         invalid_artifacts.add(path)
             elif ext == ".zip":
                 try:
-                    findings, members, invalid, defective, unreadable, unverified_members = _inspect_zip_members(
-                        raw, path, templates, track_workbook,
-                    )
+                    (
+                        findings, members, inspected, invalid, defective,
+                        unreadable, unverified_members,
+                    ) = _inspect_zip_members(raw, path, templates, track_workbook)
                 except _BoundedReadError:
                     issue = (code, "byte limit exceeded")
                 except _ZIP_ERRORS as exc:
@@ -1002,6 +1024,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                     for member, text, identity in findings:
                         record(path, member, text, identity)
                     archive_members[path] = sorted(members)
+                    inspected_archive_members[path] = sorted(inspected)
                     invalid_archive_members[path] = sorted(invalid)
                     clean_archive_members[path] = sorted(members - defective - unverified_members)
                     unreadable_archive_members[path] = sorted(unreadable)
@@ -1045,6 +1068,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "absent_citations": sorted({path for path, _ in citations} - files.keys()),
         "invalid_artifacts": sorted(invalid_artifacts),
         "archive_members": archive_members,
+        "inspected_archive_members": inspected_archive_members,
         "present_sheets": present_sheets,
         "populated_sheets": populated_sheets,
         "invalid_archive_members": invalid_archive_members,
@@ -1098,6 +1122,7 @@ def compare_repair_outcome(
     )
     before_members = before_result.get("archive_members", {})
     after_members = after_result.get("archive_members", {})
+    before_inspected = before_result.get("inspected_archive_members", before_members)
     before_invalid = before_result.get("invalid_archive_members", {})
     after_invalid = after_result.get("invalid_archive_members", {})
     before_clean = before_result.get("clean_archive_members", {})
@@ -1105,14 +1130,13 @@ def compare_repair_outcome(
     before_unreadable = before_result.get("unreadable_archive_members", {})
     after_unreadable = after_result.get("unreadable_archive_members", {})
     member_regressions = any(
-        set(members) - set(after_members.get(path, ()))
+        set(before_members.get(path, ())) - set(after_members.get(path, ()))
         or set(after_invalid.get(path, ())) - set(before_invalid.get(path, ()))
         or set(before_clean.get(path, ())) - set(after_clean.get(path, ()))
-        or bool(
-            (set(members) - set(before_unreadable.get(path, ())))
-            & set(after_unreadable.get(path, ()))
-        )
-        for path, members in before_members.items()
+        or (
+            set(members) - set(before_unreadable.get(path, ()))
+        ) & set(after_unreadable.get(path, ()))
+        for path, members in before_inspected.items()
     )
     sheet_regressions = any(
         set(map(tuple, before_result.get(key, ()))) - set(map(tuple, after_result.get(key, ())))

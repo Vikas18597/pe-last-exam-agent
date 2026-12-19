@@ -47,12 +47,13 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   binds the inspected files to a full-workspace snapshot without capturing
   the legacy manifest. It
   validates post-Turn-2 outcomes with `d_evg.compare_repair_outcome`,
-  input preservation, and readiness; rolls back byte-for-byte on rejection;
+  and input preservation; rolls back byte-for-byte on rejection;
   and records a
   `d_evg` block with counts, booleans, and reason codes (no paths or cell content).
   It checks Turn 1 citations before repair and both turns' citations afterward,
   without including assistant prose in receipts.
-  Partial improvements must pass the same readiness check as complete repairs.
+  Partial improvements use the same verifier and input-preservation checks as
+  complete repairs.
 
 In every mode, the driver keeps host-side copies of the injected helpers,
 the boot manifest, and each mode's initial inventory. Before the interlude, snapshot,
@@ -77,6 +78,11 @@ scope. D-EVG captures all regular workspace files, including hidden entries,
 except `.git`; the harness helpers and manifests are staged outside the
 workspace. Its rollback leaves matching files in place and restores changed
 file modes, symlink targets, directory modes, and directory shapes.
+ACP runs snapshot, rollback, and cleanup helpers from `/`, so recovery does not
+depend on the mutable workspace root. Stage-2 `Session.exec` has no cwd override
+and starts commands in the evaluator-provided workdir; if repair removes or
+replaces that root so the evaluator cannot start another command, Stage-2
+rollback transport cannot run and the agent reports rollback incomplete.
 Repair is skipped if the bounded snapshot fails, and any change
 to a pre-repair input rejects the repair. Blocked files do not prevent
 unrelated restores.

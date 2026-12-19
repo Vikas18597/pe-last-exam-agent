@@ -54,6 +54,45 @@ def _check_parents(path: Path) -> None:
             raise ValueError("workspace path has a non-directory parent")
 
 
+def _workspace_root_path(raw_root: str | Path) -> Path:
+    raw = Path(raw_root)
+    if not raw.is_absolute() or ".." in raw.parts:
+        raise ValueError("invalid absolute workspace root")
+    root = Path(os.path.abspath(raw))
+    if root == Path(root.anchor):
+        raise ValueError("filesystem root cannot be restored")
+    _check_parents(root.parent)
+    return root
+
+
+def _prepare_workspace_root(raw_root: str | Path) -> Path:
+    root = _workspace_root_path(raw_root)
+    with _parent_directory(root) as (name, fd):
+        try:
+            st = os.lstat(root) if fd is None else os.stat(name, dir_fd=fd, follow_symlinks=False)
+            kind = _stat_kind(st)
+        except FileNotFoundError:
+            kind = None
+        if kind == "directory":
+            return root
+        if kind is not None:
+            if kind not in ("file", "link"):
+                raise ValueError("workspace root is not a regular directory")
+            if fd is None:
+                root.unlink()
+            else:
+                os.unlink(name, dir_fd=fd)
+        if fd is None:
+            root.mkdir(mode=0o700)
+            st = os.lstat(root)
+        else:
+            os.mkdir(name, mode=0o700, dir_fd=fd)
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if _stat_kind(st) != "directory":
+            raise ValueError("workspace root could not be restored")
+    return root
+
+
 def _check_regular(path: Path) -> os.stat_result:
     _check_parents(path)
     st = path.lstat()
@@ -452,7 +491,9 @@ async def snapshot_via_session(
 
 _SESSION_FILES = _PATH_SCRIPT + "\nimport base64, hashlib, json, sys, uuid\n" + "\n".join(
     inspect.getsource(fn)
-    for fn in (_ensure_directory, _remove_entry, _create_regular, _replace_leaf, _pending_name,
+    for fn in (_workspace_root_path, _prepare_workspace_root, _walk_inventory,
+               _ensure_directory, _remove_entry,
+               _create_regular, _replace_leaf, _pending_name,
                _regular_matches, _restore_link)
 ) + """
 req = json.loads(sys.argv[1])
@@ -471,6 +512,16 @@ else:
         _ensure_directory(path)
         _set_directory_mode(path)
         print("{}")
+    elif req["op"] == "prepare_root":
+        _prepare_workspace_root(path)
+        print("{}")
+    elif req["op"] == "inventory":
+        root = _workspace_root_path(path)
+        inventory = _walk_inventory(root)
+        print(json.dumps({"inventory": {
+            str(root) if rel == "." else os.path.join(str(root), *rel.split("/")): kind
+            for rel, kind in inventory.items()
+        }}))
     elif req["op"] == "directory_mode":
         _set_directory_mode(path, req["mode"])
         print("{}")
@@ -620,9 +671,40 @@ async def rollback_via_session(
     post_inventory = post_repair_paths or {}
 
     failures: list[str] = []
-    if post_repair_paths is None:
-        failures.append("post_repair_inventory_unavailable")
     deleted_new_files: list[str] = []
+
+    recoverable_roots = []
+    for root in allowed_roots:
+        if _is_directory_record(pre_inventory.get(posixpath.normpath(root), "")):
+            try:
+                root = posixpath.normpath(root)
+                await _session_file_command(
+                    session, {"op": "prepare_root", "path": root},
+                    on_dispatch=on_mutation,
+                )
+                recoverable_roots.append(root)
+            except Exception as exc:
+                if _is_cancelled_exc(exc):
+                    raise
+                failures.append("rollback_failed")
+
+    if post_repair_paths is None:
+        for root in recoverable_roots:
+            try:
+                receipt = await _session_file_command(
+                    session, {"op": "inventory", "path": root}, on_dispatch=on_mutation,
+                )
+                inventory = receipt.get("inventory")
+                if not isinstance(inventory, dict) or any(
+                    not isinstance(path, str) or not isinstance(kind, str)
+                    for path, kind in inventory.items()
+                ):
+                    raise ValueError("invalid workspace inventory")
+                post_inventory.update(inventory)
+            except Exception as exc:
+                if _is_cancelled_exc(exc):
+                    raise
+                failures.append("post_repair_inventory_unavailable")
 
     new_paths = {}
     for raw_p, kind in post_inventory.items():
