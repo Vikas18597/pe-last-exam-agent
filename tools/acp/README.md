@@ -40,13 +40,14 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
-- `--mode d_evg` — injects shared `harness/d_evg.py` alongside the existing
+- `--mode d_evg` — injects shared `harness/d_evg.py` and `harness/snapshot.py` alongside the existing
   helpers (preserving `FROZEN_PRE_EXIT_GATE_SHA256` verification), runs
   `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
   repair when concrete defects exist and remaining time is at least 180 s,
   validates post-Turn-2 outcomes with both `d_evg.compare_repair_outcome` and
   `validate_post_turn2`, rolls back byte-for-byte on rejection, and records a
-  structured `d_evg` block in the receipt.
+  `d_evg` block with counts, booleans, and reason codes (no paths or cell content).
+  Partial improvements must pass the same readiness check as complete repairs.
 
 In every mode, the driver keeps host-side copies of the injected helpers,
 the boot manifest, and the initial inventory. Before the interlude, snapshot,
@@ -61,9 +62,12 @@ An admitted Turn 2 uses a create-only Turn-1 snapshot at
 `/var/tmp/.fm_w16_snapshot` in the task container. The snapshot is outside the
 workspace and has its write bits removed. After a rejected Turn 2, once ACP has
 stopped, rollback restores file contents without copying the snapshot's
-read-only modes. Rollback covers only the manifest's visible workspace scope:
-hidden entries and pruned directories such as `.git` and `.venv` are never
-touched, and blocked deliverables do not prevent unrelated restores.
+read-only modes. Legacy rollback covers only the manifest's visible workspace
+scope. D-EVG captures all regular workspace files, including hidden entries,
+except `.git`; the harness helpers and manifests are staged outside the
+workspace. Repair is skipped if the bounded snapshot fails, and any change
+to a pre-repair input rejects the repair. Blocked files do not prevent
+unrelated restores.
 
 The driver attempts ownership-checked cleanup on episode exit, even if the
 snapshot command did not return a receipt. In returned receipts,

@@ -10,13 +10,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import io
-import json
 import math
 import os
 from pathlib import Path
 import posixpath
-import sys
+import re
+from types import FunctionType, SimpleNamespace
 from typing import Any
+from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -46,15 +47,71 @@ MAX_XLSX_BYTES = 64 * 1024 * 1024
 MAX_XLSX_MEMBER_XML_BYTES = 16 * 1024 * 1024
 MAX_XLSX_TOTAL_XML_BYTES = 32 * 1024 * 1024
 MAX_XLSX_SHEETS = 200
+MAX_ZIP_MEMBERS = 4096
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_WORKSPACE_READ_BYTES = 128 * 1024 * 1024
+MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
+_OPC_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_OPC_CT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+_DOC_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+_SHEETS = {
+    "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}": _DOC_REL,
+    "{http://purl.oclc.org/ooxml/spreadsheetml/main}": _STRICT_REL,
+}
+_XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml."
 
 
 class _BoundedReadError(RuntimeError):
     """Raised when a ZIP/XML member exceeds safety byte bounds."""
 
 
-def _local_tag(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+class _BoundedZipFile(zipfile.ZipFile):
+    def __init__(self, source: bytes):
+        if len(source) > MAX_XLSX_BYTES:
+            raise _BoundedReadError("ZIP file exceeds byte limit")
+        stream = io.BytesIO(source)
+        end = zipfile._EndRecData(stream)
+        if end and (end[zipfile._ECD_ENTRIES_TOTAL] > MAX_ZIP_MEMBERS
+                    or end[zipfile._ECD_SIZE] > 4 * 1024 * 1024):
+            raise _BoundedReadError("ZIP central directory exceeds limits")
+        super().__init__(stream)
+        members = self.infolist()
+        if (
+            len(members) > MAX_ZIP_MEMBERS
+            or sum(info.file_size for info in members) > MAX_DECOMPRESSED_BYTES
+            or any(info.file_size > MAX_STRUCTURED_BYTES
+                   and posixpath.splitext(info.filename)[1].lower() in (".json", ".csv", ".tsv")
+                   for info in members)
+        ):
+            self.close()
+            raise _BoundedReadError("ZIP exceeds archive limits")
+        if len(self.NameToInfo) != len(members) or any(
+            info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            for info in members
+        ):
+            self.close()
+            raise zipfile.BadZipFile("duplicate member or unsupported compression")
+        self.budget = [MAX_DECOMPRESSED_BYTES]
+
+    def read(self, name, pwd=None):
+        return _read_zip_member_bounded(self, name, MAX_DECOMPRESSED_BYTES, self.budget)
+
+    def testzip(self):
+        for info in self.infolist():
+            try:
+                with self.open(info) as handle:
+                    while handle.read(_READ_CHUNK_BYTES):
+                        pass
+            except (zipfile.BadZipFile, zlib.error):
+                return info.filename
+        return None
+
+
+class _SpreadsheetXML(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("DOCTYPE is not permitted in spreadsheet parts")
 
 
 def _read_zip_member_bounded(
@@ -91,39 +148,35 @@ def _read_zip_member_bounded(
     return bytes(buf)
 
 
-def _find_member_case_insensitive(names: Sequence[str], target: str) -> str | None:
-    if target in names:
-        return target
-    target_lower = target.lower()
-    for name in names:
-        if name.lower() == target_lower:
-            return name
-    return None
+def _part_target(source: str, target: str) -> str:
+    uri = urlsplit(target)
+    if uri.scheme or uri.netloc or uri.query or uri.fragment:
+        raise ValueError("relationship target must be an internal part")
+    path = unquote(uri.path, errors="strict")
+    if not path or "\\" in path or "\0" in path:
+        raise ValueError("invalid relationship part name")
+    joined = posixpath.join(posixpath.dirname(source), path).removeprefix("/")
+    part = posixpath.normpath(joined)
+    if part in (".", "..") or part.startswith(("../", "/")):
+        raise ValueError("relationship target is outside the package")
+    return part
 
 
-def _normalize_sheet_target(target: str) -> str:
-    clean = target.replace("\\", "/").strip()
-    if clean.startswith("/"):
-        norm = posixpath.normpath(clean.lstrip("/"))
-    elif clean.lower().startswith("xl/"):
-        norm = posixpath.normpath(clean)
-    else:
-        norm = posixpath.normpath(posixpath.join("xl", clean))
-    return norm.lstrip("/")
+def _relationships(root: ET.Element) -> dict[str, ET.Element]:
+    if root.tag != _OPC_REL + "Relationships":
+        raise ValueError("invalid relationship part")
+    relationships = {}
+    for rel in root:
+        rid = rel.get("Id")
+        if rel.tag != _OPC_REL + "Relationship" or not rid or rid in relationships:
+            raise ValueError("invalid or duplicate relationship ID")
+        relationships[rid] = rel
+    return relationships
 
 
-def _parse_shared_strings(xml_bytes: bytes) -> list[str]:
-    root = ET.fromstring(xml_bytes)
-    strings: list[str] = []
-    for child in root:
-        if _local_tag(child.tag) != "si":
-            continue
-        parts: list[str] = []
-        for elem in child.iter():
-            if _local_tag(elem.tag) == "t" and elem.text:
-                parts.append(elem.text)
-        strings.append("".join(parts))
-    return strings
+def _rich_text(root: ET.Element, ns: str) -> str:
+    return "".join(elem.text or "" for elem in [*root.findall(ns + "t"),
+                                                *root.findall(f"{ns}r/{ns}t")])
 
 
 def _classify_cell_value(value: str) -> str | None:
@@ -142,7 +195,7 @@ def _classify_cell_value(value: str) -> str | None:
 def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
     """Pure-stdlib bounded ``.xlsx`` integrity and formula-error check."""
     if len(raw) > MAX_XLSX_BYTES:
-        return [f"INVALID_XLSX: {label} (file exceeds {MAX_XLSX_BYTES} byte limit)"]
+        return [f"UNVERIFIED_XLSX: {label} (file exceeds {MAX_XLSX_BYTES} byte limit)"]
     if not raw:
         return [f"INVALID_XLSX: {label} (empty file)"]
 
@@ -150,223 +203,137 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
     budget = [MAX_XLSX_TOTAL_XML_BYTES]
 
     try:
-        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-            names = zf.namelist()
-            wb_member = _find_member_case_insensitive(names, "xl/workbook.xml")
-            if wb_member is None:
-                return [f"INVALID_XLSX: {label} (missing xl/workbook.xml)"]
-
-            try:
-                wb_xml = _read_zip_member_bounded(
-                    zf, wb_member, MAX_XLSX_MEMBER_XML_BYTES, budget
+        with _BoundedZipFile(raw) as zf:
+            def read_xml(part: str) -> ET.Element:
+                return ET.fromstring(
+                    _read_zip_member_bounded(zf, part, MAX_XLSX_MEMBER_XML_BYTES, budget),
+                    parser=ET.XMLParser(target=_SpreadsheetXML()),
                 )
-                wb_root = ET.fromstring(wb_xml)
-            except (
-                ET.ParseError,
-                zipfile.BadZipFile,
-                zlib.error,
-                RuntimeError,
-                _BoundedReadError,
-            ) as exc:
-                return [f"INVALID_XLSX: {label} (workbook.xml: {exc})"]
 
-            rels_map: dict[str, str] = {}
-            rels_member = _find_member_case_insensitive(
-                names, "xl/_rels/workbook.xml.rels"
-            )
-            if rels_member is not None:
-                try:
-                    rels_xml = _read_zip_member_bounded(
-                        zf, rels_member, MAX_XLSX_MEMBER_XML_BYTES, budget
-                    )
-                    rels_root = ET.fromstring(rels_xml)
-                    for rel_elem in rels_root.iter():
-                        if _local_tag(rel_elem.tag) == "Relationship":
-                            rid = rel_elem.attrib.get("Id")
-                            target = rel_elem.attrib.get("Target")
-                            if rid and target:
-                                rels_map[rid] = _normalize_sheet_target(target)
-                except (
-                    ET.ParseError,
-                    zipfile.BadZipFile,
-                    zlib.error,
-                    RuntimeError,
-                    _BoundedReadError,
-                ) as exc:
-                    return [f"INVALID_XLSX: {label} (workbook.xml.rels: {exc})"]
+            types = read_xml("[Content_Types].xml")
+            if types.tag != _OPC_CT + "Types":
+                raise ValueError("invalid content types part")
+            overrides = {e.attrib["PartName"]: e.attrib["ContentType"] for e in types
+                         if e.tag == _OPC_CT + "Override"}
+            defaults = {e.attrib["Extension"]: e.attrib["ContentType"] for e in types
+                        if e.tag == _OPC_CT + "Default"}
 
-            sheets: list[tuple[str, str]] = []
-            for idx, elem in enumerate(wb_root.iter(), start=1):
-                if _local_tag(elem.tag) != "sheet":
-                    continue
-                sname = elem.attrib.get("name") or f"Sheet{len(sheets) + 1}"
-                rid = None
-                for attr_k, attr_v in elem.attrib.items():
-                    if _local_tag(attr_k) == "id":
-                        rid = attr_v
-                        break
-                target = (
-                    rels_map.get(rid)
-                    if rid and rid in rels_map
-                    else f"xl/worksheets/sheet{len(sheets) + 1}.xml"
-                )
-                sheets.append((sname, target))
-                if len(sheets) >= MAX_XLSX_SHEETS:
-                    break
+            def require_type(part: str, expected: str) -> None:
+                actual = overrides.get("/" + part, defaults.get(part.rsplit(".", 1)[-1]))
+                if actual != expected:
+                    raise ValueError("incorrect or missing part content type")
 
+            def target_of(rel: ET.Element, source: str) -> str:
+                if rel.get("TargetMode", "Internal") != "Internal":
+                    raise ValueError("external spreadsheet relationship")
+                return _part_target(source, rel.attrib["Target"])
+
+            rel_type = "application/vnd.openxmlformats-package.relationships+xml"
+            require_type("_rels/.rels", rel_type)
+            office = [
+                rel for rel in _relationships(read_xml("_rels/.rels")).values()
+                if rel.get("Type") in {f"{ns}/officeDocument" for ns in _SHEETS.values()}
+            ]
+            if len(office) != 1:
+                raise ValueError("expected one officeDocument relationship")
+            workbook = target_of(office[0], "")
+            require_type(workbook, _XLSX_TYPE + "sheet.main+xml")
+            wb_root = read_xml(workbook)
+            ns = wb_root.tag.removesuffix("workbook")
+            if wb_root.tag != ns + "workbook" or ns not in _SHEETS:
+                raise ValueError("invalid workbook part")
+            rel_ns = _SHEETS[ns]
+            sheets = wb_root.findall(f"{ns}sheets/{ns}sheet")
+            if len(sheets) > MAX_XLSX_SHEETS:
+                return [f"UNVERIFIED_XLSX: {label} (sheet limit exceeded)"]
             if not sheets:
                 return [f"EMPTY_XLSX: {label}"]
 
+            folder, filename = posixpath.split(workbook)
+            rel_part = posixpath.join(folder, "_rels", filename + ".rels")
+            require_type(rel_part, rel_type)
+            rels = _relationships(read_xml(rel_part))
             shared_strings: list[str] = []
-            ss_member = _find_member_case_insensitive(names, "xl/sharedStrings.xml")
-            if ss_member is not None:
-                try:
-                    ss_xml = _read_zip_member_bounded(
-                        zf, ss_member, MAX_XLSX_MEMBER_XML_BYTES, budget
-                    )
-                    shared_strings = _parse_shared_strings(ss_xml)
-                except (
-                    ET.ParseError,
-                    zipfile.BadZipFile,
-                    zlib.error,
-                    RuntimeError,
-                    _BoundedReadError,
-                ) as exc:
-                    return [f"INVALID_XLSX: {label} (sharedStrings.xml: {exc})"]
+            shared = [rel for rel in rels.values() if rel.get("Type") == rel_ns + "/sharedStrings"]
+            if len(shared) > 1:
+                raise ValueError("multiple shared string parts")
+            if shared:
+                part = target_of(shared[0], workbook)
+                require_type(part, _XLSX_TYPE + "sharedStrings+xml")
+                shared_root = read_xml(part)
+                if shared_root.tag != ns + "sst":
+                    raise ValueError("invalid shared strings part")
+                shared_strings = [_rich_text(item, ns) for item in shared_root.findall(ns + "si")]
 
             total_populated_cells = 0
-            for sname, target in sheets:
-                ws_member = _find_member_case_insensitive(names, target)
-                if ws_member is None:
-                    findings.append(
-                        f"INVALID_XLSX: {label} (missing worksheet {sname!r}: {target})"
-                    )
-                    continue
-                try:
-                    ws_xml = _read_zip_member_bounded(
-                        zf, ws_member, MAX_XLSX_MEMBER_XML_BYTES, budget
-                    )
-                    ws_root = ET.fromstring(ws_xml)
-                except (
-                    ET.ParseError,
-                    zipfile.BadZipFile,
-                    zlib.error,
-                    RuntimeError,
-                    _BoundedReadError,
-                ) as exc:
-                    findings.append(
-                        f"INVALID_XLSX: {label} (worksheet {sname!r}: {exc})"
-                    )
-                    continue
+            for sheet in sheets:
+                sname = sheet.attrib["name"]
+                rel = rels[sheet.attrib[f"{{{rel_ns}}}id"]]
+                if rel.get("Type") != rel_ns + "/worksheet":
+                    raise ValueError("invalid worksheet relationship")
+                part = target_of(rel, workbook)
+                require_type(part, _XLSX_TYPE + "worksheet+xml")
+                ws_root = read_xml(part)
+                if ws_root.tag != ns + "worksheet" or ws_root.find(ns + "sheetData") is None:
+                    raise ValueError("invalid worksheet part")
 
                 row_num = 0
-                for row_elem in ws_root.iter():
-                    if _local_tag(row_elem.tag) != "row":
-                        continue
+                for row_elem in ws_root.findall(f"{ns}sheetData/{ns}row"):
                     row_num += 1
                     col_num = 0
                     for cell in row_elem:
-                        if _local_tag(cell.tag) != "c":
+                        if cell.tag != ns + "c":
                             continue
                         col_num += 1
                         cell_ref = cell.attrib.get("r") or f"R{row_num}C{col_num}"
-                        cell_type = cell.attrib.get("t", "")
+                        cell_type = cell.attrib.get("t", "n")
 
-                        v_text: str | None = None
-                        f_text: str | None = None
-                        is_text: str | None = None
-                        for child in cell:
-                            ctag = _local_tag(child.tag)
-                            if ctag == "v" and child.text is not None:
-                                v_text = child.text
-                            elif ctag == "f" and child.text is not None:
-                                f_text = child.text
-                            elif ctag == "is":
-                                parts = [
-                                    t.text
-                                    for t in child.iter()
-                                    if _local_tag(t.tag) == "t" and t.text
-                                ]
-                                is_text = "".join(parts)
-
-                        has_value = bool(
-                            (v_text is not None and v_text.strip() != "")
-                            or (f_text is not None and f_text.strip() != "")
-                            or (is_text is not None and is_text.strip() != "")
-                        )
-                        if has_value:
-                            total_populated_cells += 1
-                        else:
-                            continue
-
-                        if cell_type == "e":
-                            err_val = (v_text or "").strip() or "unknown"
-                            findings.append(
-                                f"XLSX_DEFECT: {label}!{sname}!{cell_ref} "
-                                f"(formula error {err_val})"
-                            )
-                            continue
-
+                        formula = cell.findtext(ns + "f", "").strip()
+                        value = cell.findtext(ns + "v", "").strip()
+                        issue = None
                         if cell_type == "s":
-                            raw_idx = (v_text or "").strip()
+                            if value:
+                                try:
+                                    index = int(value)
+                                    if not 0 <= index < len(shared_strings):
+                                        raise IndexError
+                                    value = shared_strings[index].strip()
+                                except (IndexError, ValueError):
+                                    issue = "invalid sharedStrings index"
+                                    value = ""
+                        elif cell_type == "inlineStr":
+                            inline = cell.find(ns + "is")
+                            value = _rich_text(inline, ns).strip() if inline is not None else ""
+                        elif cell_type == "e":
+                            issue = f"formula error {value or 'unknown'}"
+                        if value or formula:
+                            total_populated_cells += 1
+                        issue = issue or _classify_cell_value(value)
+                        if not issue and cell_type == "n" and value:
                             try:
-                                ss_idx = int(raw_idx)
-                                if not (0 <= ss_idx < len(shared_strings)):
-                                    raise IndexError(raw_idx)
-                                text_val = shared_strings[ss_idx]
-                            except (ValueError, IndexError):
-                                findings.append(
-                                    f"XLSX_DEFECT: {label}!{sname}!{cell_ref} "
-                                    f"(invalid sharedStrings index {raw_idx!r})"
-                                )
-                                continue
-                            issue = _classify_cell_value(text_val)
-                            if issue:
-                                findings.append(
-                                    f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})"
-                                )
-                            continue
-
-                        if cell_type == "inlineStr":
-                            issue = _classify_cell_value(is_text or "")
-                            if issue:
-                                findings.append(
-                                    f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})"
-                                )
-                            continue
-
-                        # Numeric / cached formula / formula string result
-                        if v_text is not None:
-                            issue = _classify_cell_value(v_text)
-                            if issue:
-                                findings.append(
-                                    f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})"
-                                )
-                                continue
-                            try:
-                                num = float(v_text.strip())
-                                if math.isnan(num) or math.isinf(num):
-                                    findings.append(
-                                        f"XLSX_DEFECT: {label}!{sname}!{cell_ref} "
-                                        f"(non-finite float {v_text.strip()!r})"
-                                    )
+                                if not math.isfinite(float(value)):
+                                    issue = "non-finite float"
                             except ValueError:
-                                pass
+                                issue = "invalid numeric cell"
+                        if issue:
+                            findings.append(f"XLSX_DEFECT: {label}!{sname}!{cell_ref} ({issue})")
 
-            if total_populated_cells == 0 and not any(
-                f.startswith("INVALID_XLSX:") for f in findings
-            ):
+            if total_populated_cells == 0:
                 findings.append(f"EMPTY_XLSX: {label}")
-    except (zipfile.BadZipFile, OSError, zlib.error, RuntimeError, ValueError) as exc:
+            if zf.testzip() is not None:
+                raise zipfile.BadZipFile("CRC error")
+    except _BoundedReadError as exc:
+        return [f"UNVERIFIED_XLSX: {label} ({exc})"]
+    except (ET.ParseError, KeyError, zipfile.BadZipFile, OSError, zlib.error, RuntimeError, ValueError) as exc:
         return [f"INVALID_XLSX: {label} ({exc})"]
 
     return sorted(dict.fromkeys(findings))
 
 
-def _inspect_zip_xlsx_members(zip_path: str, out: list[str]) -> None:
-    """Inspects any non-empty .xlsx members inside a .zip deliverable."""
+def _inspect_zip_xlsx_members(raw: bytes, path: str) -> list[str]:
+    findings = []
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
+        with _BoundedZipFile(raw) as zf:
             members = sorted(
                 (
                     zi
@@ -379,25 +346,185 @@ def _inspect_zip_xlsx_members(zip_path: str, out: list[str]) -> None:
                 ),
                 key=lambda zi: zi.filename,
             )
-            budget = [MAX_XLSX_BYTES]
             for zi in members:
-                label = f"{zip_path}::{zi.filename}"
+                label = f"{path}::{zi.filename}"
                 try:
-                    member_bytes = _read_zip_member_bounded(
-                        zf, zi, MAX_XLSX_BYTES, budget
-                    )
-                except (
-                    _BoundedReadError,
-                    zipfile.BadZipFile,
-                    zlib.error,
-                    RuntimeError,
-                ) as exc:
-                    out.append(f"INVALID_XLSX: {label} ({exc})")
-                    continue
-                out.extend(inspect_xlsx_bytes(member_bytes, label))
+                    findings.extend(inspect_xlsx_bytes(zf.read(zi), label))
+                except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+                    findings.append(f"INVALID_XLSX: {label} ({exc})")
+    except _BoundedReadError:
+        return [f"UNVERIFIED_ZIP: {path} (archive limit exceeded)"]
     except (zipfile.BadZipFile, OSError, zlib.error, RuntimeError, ValueError):
-        # Corrupt outer ZIP is already reported by frozen pre_exit_gate.
-        return
+        pass
+    return findings
+
+
+_ARTIFACT = re.compile(r"(/app/\.devg-[0-9]+/)")
+
+
+def _frozen_view(walked, files, read, final_reply=""):
+    aliases = {}
+    paths = {}
+
+    def alias_for(path):
+        prefix = f"/app/.devg-{len(paths)}/"
+        alias = prefix + path.replace("\\", "/").lstrip("/")
+        paths[prefix] = path
+        aliases[alias] = path
+        return alias
+
+    virtual_walk = [alias_for(path) for path in walked]
+    reply = pre_exit_gate.CITED_RE.sub(
+        lambda match: alias_for(match.group(1).rstrip(".")), final_reply
+    )
+
+    def get_stat(alias):
+        fp = aliases[alias]
+        if fp not in files:
+            raise FileNotFoundError(fp)
+        size, mtime, _, _ = files[fp]
+        return SimpleNamespace(st_size=size, st_mtime_ns=mtime)
+
+    def read_structured(alias):
+        if get_stat(alias).st_size > MAX_STRUCTURED_BYTES:
+            raise _BoundedReadError("structured file exceeds read bound")
+        raw = read(aliases[alias])
+        if len(raw) > MAX_STRUCTURED_BYTES:
+            raise _BoundedReadError("structured file exceeds read bound")
+        return raw
+
+    overrides = {
+        "MAX_FINDINGS": None,
+        "_walk": lambda _roots: iter(virtual_walk),
+        "os": SimpleNamespace(
+            stat=get_stat,
+            path=SimpleNamespace(
+                basename=posixpath.basename, dirname=posixpath.dirname,
+                splitext=posixpath.splitext,
+                isfile=lambda alias: aliases.get(alias) in files,
+                realpath=lambda alias: files[aliases[alias]][2],
+            ),
+        ),
+        "Path": lambda alias: SimpleNamespace(read_bytes=lambda: read_structured(alias)),
+        "zipfile": SimpleNamespace(ZipFile=lambda alias, mode: _BoundedZipFile(read(aliases[alias]))),
+    }
+    return overrides, aliases, paths, reply
+
+
+def _local_view(roots, final_reply):
+    try:
+        from harness import snapshot
+    except ImportError:
+        import snapshot
+
+    allowed = snapshot._normalize_roots(roots)
+    if not allowed:
+        raise ValueError("no workspace roots")
+    def fail(exc):
+        raise exc
+
+    walked = []
+    for root in allowed:
+        for directory, dirs, names in os.walk(root, onerror=fail):
+            folder = Path(directory)
+            snapshot._check_parents(folder)
+            if snapshot._entry_kind(folder) != "directory":
+                raise ValueError("workspace directory changed during inspection")
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in pre_exit_gate.PRUNE_DIRS
+                       and snapshot._entry_kind(folder / d) == "directory"]
+            walked.extend(os.path.join(directory, name) for name in sorted(names)
+                          if not name.startswith("."))
+    walked = list(dict.fromkeys(walked))
+    files = {}
+    cited = (m.group(1).rstrip(".") for m in pre_exit_gate.CITED_RE.finditer(final_reply))
+    for path in dict.fromkeys([*walked, *cited]):
+        if ".git" in Path(path).parts:
+            continue
+        try:
+            _, _, leaf = snapshot._match_root_and_check_regular(allowed, path)
+            st = leaf.lstat()
+        except (FileNotFoundError, ValueError):
+            continue
+        files[path] = [st.st_size, st.st_mtime_ns, str(leaf), True]
+
+    total = 0
+
+    def read(path):
+        nonlocal total
+        _, _, leaf = snapshot._match_root_and_check_regular(allowed, path)
+        limit = min(MAX_XLSX_BYTES, MAX_WORKSPACE_READ_BYTES - total)
+        try:
+            raw = snapshot._read_regular_bounded(leaf, limit)
+        except ValueError as exc:
+            raise _BoundedReadError("workspace read exceeds limits") from exc
+        total += len(raw)
+        return raw
+
+    return walked, files, read
+
+
+def snapshot_workspace(roots: Sequence[str]) -> dict[str, Any]:
+    walked, files, read = _local_view(roots, "")
+    overrides, _, _, _ = _frozen_view(walked, files, read)
+    frozen = FunctionType(
+        pre_exit_gate.snapshot_workspace.__code__,
+        {**vars(pre_exit_gate), **overrides},
+    )
+    result = frozen(list(roots))
+    for path, stats in result["files"].items():
+        stats[2] = path
+    return result
+
+
+def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_reply):
+    overrides, aliases, paths, reply = _frozen_view(walked, files, read, final_reply)
+    frozen = FunctionType(
+        pre_exit_gate.inspect_workspace.__code__,
+        {**vars(pre_exit_gate), **overrides},
+    )
+    base = frozen(roots, input_snapshot, reply)
+    sizes = {aliases[alias]: files[aliases[alias]][0] for alias in base["checked_files"]}
+    by_artifact: dict[str, set[str]] = {}
+    global_findings = set()
+    for finding in base["findings"]:
+        code, _, detail = finding.partition(": ")
+        match = _ARTIFACT.match(detail)
+        if match is None:
+            global_findings.add(finding)
+            continue
+        path = paths[match[0]]
+        alias = match[0] + path.replace("\\", "/").lstrip("/")
+        text = f"{code}: {path}{detail[len(alias):]}"
+        by_artifact.setdefault(path, set()).add(text)
+
+    incomplete = False
+    for path, size in sizes.items():
+        ext = os.path.splitext(path)[1].lower()
+        if not size or ext not in (".xlsx", ".zip"):
+            continue
+        try:
+            raw = read(path)
+        except _BoundedReadError:
+            findings = [f"UNVERIFIED_WORKBOOK_INPUT: {path} (byte limit exceeded)"]
+        else:
+            findings = (
+                inspect_xlsx_bytes(raw, path) if ext == ".xlsx"
+                else _inspect_zip_xlsx_members(raw, path)
+            )
+        if findings:
+            by_artifact.setdefault(path, set()).update(findings)
+            incomplete |= any(f.startswith("UNVERIFIED_") for f in findings)
+
+    display = sorted(global_findings | {f for items in by_artifact.values() for f in items})
+    return {
+        "findings": display[:MAX_FINDINGS],
+        "total_findings": len(global_findings) + sum(map(len, by_artifact.values())),
+        "checked_files": sorted(sizes),
+        "file_sizes": sizes,
+        "defective_files": sorted(by_artifact),
+        "inspection_incomplete": incomplete,
+        "gate_error": None,
+    }
 
 
 def inspect_deliverables_extended(
@@ -405,244 +532,47 @@ def inspect_deliverables_extended(
     input_snapshot: dict[str, Any] | None = None,
     final_reply: str = "",
 ) -> dict[str, Any]:
-    """Runs frozen ``pre_exit_gate.inspect_workspace`` plus deterministic ``.xlsx`` checks."""
-    snap = input_snapshot or {}
-    base = pre_exit_gate.inspect_workspace(list(roots), snap, final_reply)
-
-    base_findings = list(base.get("findings") or [])
-    checked_files = sorted(dict.fromkeys(base.get("checked_files") or []))
-
-    # Collect visible workspace files and per-file sizes for monotonic comparison & rollback.
-    workspace_files: list[str] = []
-    seen_ws: set[str] = set()
-    for fp in pre_exit_gate._walk(list(roots)):
-        if fp not in seen_ws:
-            seen_ws.add(fp)
-            workspace_files.append(fp)
-    workspace_files.sort()
-
-    file_sizes: dict[str, int] = {}
-    xlsx_findings: list[str] = []
-    for fp in checked_files:
-        try:
-            sz = int(os.stat(fp).st_size)
-        except OSError:
-            continue
-        file_sizes[fp] = sz
-        if sz == 0:
-            continue
-        ext = os.path.splitext(fp)[1].lower()
-        if ext == ".xlsx":
-            if sz > MAX_XLSX_BYTES:
-                xlsx_findings.append(
-                    f"INVALID_XLSX: {fp} (file exceeds {MAX_XLSX_BYTES} byte limit)"
-                )
-            else:
-                try:
-                    raw = Path(fp).read_bytes()
-                except OSError as exc:
-                    xlsx_findings.append(f"INVALID_XLSX: {fp} ({exc})")
-                else:
-                    xlsx_findings.extend(inspect_xlsx_bytes(raw, fp))
-        elif ext == ".zip":
-            _inspect_zip_xlsx_members(fp, xlsx_findings)
-
-    all_findings = sorted(dict.fromkeys([*base_findings, *xlsx_findings]))
-    # Account for any findings truncated by frozen pre_exit_gate before our merge.
-    base_overflow = max(
-        0, int(base.get("total_findings", len(base_findings))) - len(base_findings)
-    )
-    total_findings = len(all_findings) + base_overflow
-
-    return {
-        "findings": all_findings[:MAX_FINDINGS],
-        "total_findings": total_findings,
-        "checked_files": checked_files,
-        "file_sizes": file_sizes,
-        "workspace_files": workspace_files,
-        "gate_error": None,
-    }
-
-
-def _finding_file_path(
-    finding: str, known_files: set[str] | None = None
-) -> str | None:
-    """Extracts the deliverable file path referenced by a finding string."""
-    if ": " not in finding:
-        return None
-    _, rest = finding.split(": ", 1)
-    rest = rest.strip()
-    if not rest:
-        return None
-
-    if known_files:
-        best: str | None = None
-        for fp in known_files:
-            if (
-                rest == fp
-                or rest.startswith(fp + ":")
-                or rest.startswith(fp + "!")
-                or rest.startswith(fp + " ")
-            ):
-                if best is None or len(fp) > len(best):
-                    best = fp
-        if best is not None:
-            return best
-
-    # Fallback heuristic for synthetic unit-test findings without checked_files match.
-    if rest.startswith("no newly created"):
-        return None
-    token = rest.split(" (", 1)[0].strip()
-    if "::" in token:
-        token = token.split("::", 1)[0]
-    if "!" in token:
-        token = token.split("!", 1)[0]
-    # Split JSON/CSV key suffixes like `/app/a.json:$.k` while keeping `C:\...` intact.
-    colon_idx = token.find(":", 2)
-    if colon_idx != -1:
-        token = token[:colon_idx]
-    return token or None
+    walked, files, read = _local_view(roots, final_reply)
+    return inspect_workspace_view(roots, walked, files, read, input_snapshot or {}, final_reply)
 
 
 def compare_repair_outcome(
     before_result: dict[str, Any], after_result: dict[str, Any]
 ) -> dict[str, Any]:
-    """Strict monotonic defect comparator deciding whether to accept or roll back a repair."""
-    before_findings = list(before_result.get("findings") or [])
-    after_findings = list(after_result.get("findings") or [])
-    before_count = int(before_result.get("total_findings", len(before_findings)))
-    after_count = int(after_result.get("total_findings", len(after_findings)))
-
-    before_checked = set(before_result.get("checked_files") or [])
-    after_checked = set(after_result.get("checked_files") or [])
-    before_sizes: dict[str, int] = dict(before_result.get("file_sizes") or {})
-    after_sizes: dict[str, int] = dict(after_result.get("file_sizes") or {})
-    known_files = before_checked | after_checked
-
-    if after_result.get("gate_error"):
-        return {
-            "accepted": False,
-            "should_rollback": True,
-            "reason": f"post_repair_gate_error:{after_result['gate_error']}",
-            "before_findings_count": before_count,
-            "after_findings_count": after_count,
-            "regressed_files": [],
-            "missing_deliverables": [],
-            "emptied_deliverables": [],
-        }
-
-    # Determine previously defective, empty, valid, and clean deliverables.
-    before_defective: set[str] = set()
-    before_empty: set[str] = set()
-    for f in before_findings:
-        fp = _finding_file_path(f, known_files)
-        if fp is not None:
-            before_defective.add(fp)
-            if f.startswith("MISSING_OR_EMPTY:"):
-                before_empty.add(fp)
-
-    before_valid_files = {
-        fp
-        for fp in before_checked
-        if before_sizes.get(fp, 1) > 0 and fp not in before_empty
-    }
-    before_clean_files = before_valid_files - before_defective
-
-    missing_deliverables = sorted(
-        fp for fp in before_valid_files if fp not in after_checked
-    )
-    emptied_deliverables = sorted(
-        fp
-        for fp in before_valid_files
-        if fp in after_checked
-        and (
-            after_sizes.get(fp, 1) == 0
-            or any(
-                f.startswith("MISSING_OR_EMPTY:")
-                and _finding_file_path(f, known_files) == fp
-                for f in after_findings
-            )
-        )
-    )
-
-    after_defective: set[str] = set()
-    for f in after_findings:
-        fp = _finding_file_path(f, known_files)
-        if fp is not None:
-            after_defective.add(fp)
-    regressed_files = sorted(
-        fp for fp in before_clean_files if fp in after_defective
-    )
-
-    if missing_deliverables:
-        return {
-            "accepted": False,
-            "should_rollback": True,
-            "reason": f"missing_deliverables:{','.join(missing_deliverables)}",
-            "before_findings_count": before_count,
-            "after_findings_count": after_count,
-            "regressed_files": regressed_files,
-            "missing_deliverables": missing_deliverables,
-            "emptied_deliverables": emptied_deliverables,
-        }
-
-    if emptied_deliverables:
-        return {
-            "accepted": False,
-            "should_rollback": True,
-            "reason": f"emptied_deliverables:{','.join(emptied_deliverables)}",
-            "before_findings_count": before_count,
-            "after_findings_count": after_count,
-            "regressed_files": regressed_files,
-            "missing_deliverables": missing_deliverables,
-            "emptied_deliverables": emptied_deliverables,
-        }
-
-    if regressed_files:
-        return {
-            "accepted": False,
-            "should_rollback": True,
-            "reason": f"regression_on_clean_file:{','.join(regressed_files)}",
-            "before_findings_count": before_count,
-            "after_findings_count": after_count,
-            "regressed_files": regressed_files,
-            "missing_deliverables": missing_deliverables,
-            "emptied_deliverables": emptied_deliverables,
-        }
-
-    if after_count == 0:
-        return {
-            "accepted": True,
-            "should_rollback": False,
-            "reason": "all_defects_resolved",
-            "before_findings_count": before_count,
-            "after_findings_count": 0,
-            "regressed_files": [],
-            "missing_deliverables": [],
-            "emptied_deliverables": [],
-        }
-
-    if after_count >= before_count:
-        return {
-            "accepted": False,
-            "should_rollback": True,
-            "reason": f"zero_progress:{before_count}->{after_count}",
-            "before_findings_count": before_count,
-            "after_findings_count": after_count,
-            "regressed_files": [],
-            "missing_deliverables": [],
-            "emptied_deliverables": [],
-        }
-
+    before_count = before_result["total_findings"]
+    after_count = after_result["total_findings"]
+    before_sizes = before_result["file_sizes"]
+    after_sizes = after_result["file_sizes"]
+    nonempty = {path for path, size in before_sizes.items() if size > 0}
+    missing = sorted(nonempty - after_sizes.keys())
+    emptied = sorted(path for path in nonempty if after_sizes.get(path) == 0)
+    clean = before_sizes.keys() - set(before_result["defective_files"])
+    regressed = sorted(clean.intersection(after_result["defective_files"]))
+    accepted = False
+    if before_result.get("gate_error") or after_result.get("gate_error"):
+        reason = "post_repair_gate_error"
+    elif after_result.get("inspection_incomplete"):
+        reason = "post_repair_inspection_incomplete"
+    elif missing:
+        reason = "missing_deliverables"
+    elif emptied:
+        reason = "emptied_deliverables"
+    elif regressed:
+        reason = "regression_on_clean_file"
+    elif after_count >= before_count:
+        reason = "zero_progress"
+    else:
+        accepted = True
+        reason = "all_defects_resolved" if after_count == 0 else "strict_improvement"
     return {
-        "accepted": True,
-        "should_rollback": False,
-        "reason": f"strict_improvement:{before_count}->{after_count}",
+        "accepted": accepted,
+        "should_rollback": not accepted,
+        "reason": reason,
         "before_findings_count": before_count,
         "after_findings_count": after_count,
-        "regressed_files": [],
-        "missing_deliverables": [],
-        "emptied_deliverables": [],
+        "regressed_files": regressed,
+        "missing_deliverables": missing,
+        "emptied_deliverables": emptied,
     }
 
 
@@ -661,16 +591,3 @@ def build_d_evg_repair_prompt(findings: Sequence[str]) -> str:
     )
 
 
-if __name__ == "__main__":
-    req = json.loads(sys.stdin.read() or "{}")
-    action = req.get("action") or "inspect"
-    req_roots = req.get("roots") or DEFAULT_ROOTS
-    if action == "snapshot":
-        result = pre_exit_gate.snapshot_workspace(req_roots)
-    else:
-        result = inspect_deliverables_extended(
-            req_roots,
-            req.get("input_snapshot") or {},
-            req.get("final_reply") or "",
-        )
-    print(json.dumps(result))

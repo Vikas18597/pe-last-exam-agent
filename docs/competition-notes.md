@@ -361,20 +361,23 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   while not already wrapping up. It logs `time_pacing: noticed remaining_sec=...`.
 - **`HARNESS_D_EVG`:** Replaces the single baseline pre-exit pass with the
   shared [Deterministic Extended Verification Gate](../harness/d_evg.py) and
-  [byte-exact deliverable snapshot/rollback](../harness/snapshot.py). `D-EVG`
+  [byte-exact workspace snapshot/rollback](../harness/snapshot.py). `D-EVG`
   composes on top of the untouched frozen [`pre_exit_gate.py`](../harness/pre_exit_gate.py)
   inside the read-only [gate bridge](../harness/gate_bridge.py) and adds
-  pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) integrity, non-empty
+  pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) OPC integrity, non-empty
   sheet/cell, formula-error (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
   `#NUM!`, `#NULL!`), and placeholder checks. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
-  snapshots current deliverable bytes via `snapshot_via_session` (skipping
-  repair cleanly if snapshotting fails), runs at most one targeted repair
-  turn, re-inspects with `D-EVG`, and keeps the repair only under strict
-  monotonic improvement (`compare_repair_outcome`). Zero progress, a new
-  defect on a previously clean file, or a missing/emptied deliverable triggers
-  immediate byte-exact rollback and deletion of newly created post-repair
-  files, logged as `d_evg: ... rollback=true`.
+  snapshots all regular workspace files, including hidden files outside `.git`.
+  It skips repair if capture fails or leaves too little time. It keeps at most
+  one repair, and only if defects strictly decrease without regressing clean
+  deliverables, removing or emptying deliverables, leaving a workbook
+  unverified, or changing pre-repair inputs. The comparison uses full defect
+  attribution, independent of the prompt display limit. On rejection it
+  restores captured bytes and verifies deletion of new files against a
+  complete inventory. If evaluator cancellation prevents further file RPCs,
+  Stage-2 returns the pre-repair summary and logs `rollback=unattempted_cancelled`
+  instead of claiming restoration. D-EVG logs use reason codes and counts.
 
 ## 7. Tasks and scoring
 

@@ -77,6 +77,7 @@ _BACKUP_NAMES = {
 }
 _D_EVG_BACKUP_NAMES = _BACKUP_NAMES | {
     "d_evg.py",
+    "snapshot.py",
     ".fm_d_evg_initial_snapshot.json",
 }
 
@@ -87,7 +88,7 @@ def utc_now() -> str:
 
 def _resolve_helper_file(filename: str) -> Path:
     candidates: list[Path] = [HERE / filename]
-    if filename in ("pre_exit_gate.py", "d_evg.py"):
+    if filename in ("pre_exit_gate.py", "d_evg.py", "snapshot.py"):
         candidates.insert(0, REPO_ROOT / "harness" / filename)
     helper_dir = os.environ.get("PLE_ACP_HELPER_DIR")
     if helper_dir:
@@ -255,8 +256,8 @@ def inject_container_helpers(
         "workspace_manifest.py": base64.b64encode(wm_bytes).decode("ascii"),
     }
     if include_d_evg:
-        devg_bytes = _resolve_helper_file("d_evg.py").read_bytes()
-        helpers["d_evg.py"] = base64.b64encode(devg_bytes).decode("ascii")
+        for name in ("d_evg.py", "snapshot.py"):
+            helpers[name] = base64.b64encode(_resolve_helper_file(name).read_bytes()).decode("ascii")
 
     boot_script = _INSTALL_HELPERS + r"""
 import hashlib
@@ -273,6 +274,10 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     sys.path.insert(0, tmp)
     import readiness_check_v15a as rc_mod
     import workspace_manifest as wm_mod
+
+    if 'd_evg.py' in helpers:
+        import snapshot
+        root, = snapshot._normalize_roots([d['workdir']])
 
     boot_path = stage / '.fm_boot_manifest.json'
     rc_mod.build_boot_manifest(
@@ -296,8 +301,8 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
     }
     if 'd_evg.py' in helpers:
-        import pre_exit_gate as peg_mod
-        d_evg_init = peg_mod.snapshot_workspace([d['workdir']])
+        import d_evg as d_evg_mod
+        d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
         d_evg_init_bytes = (json.dumps(d_evg_init, sort_keys=True) + '\n').encode('utf-8')
         install(stage, target / '.fm_d_evg_initial_snapshot.json', d_evg_init_bytes)
         out['d_evg_sha256'] = hashlib.sha256(helpers['d_evg.py']).hexdigest()
@@ -348,6 +353,9 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         if action != 'cleanup' and not matches(target / name, expected):
             install(stage, target / name, expected)
     sys.path.insert(0, tmp)
+    if 'd_evg.py' in d['helpers'] and action != 'cleanup':
+        import snapshot
+        root, = snapshot._normalize_roots([workdir])
     if action == 'readiness':
         script = str(stage / 'readiness_check_v15a.py')
         sys.argv = [script, '--workdir', workdir, '--boot-manifest',
@@ -359,8 +367,23 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
         receipt = d_evg_mod.inspect_deliverables_extended(
-            [workdir], d_evg_init, d.get('final_reply') or '',
+            [str(root)], d_evg_init, d.get('final_reply') or '',
         )
+        receipt['deliverables'] = [
+            pathlib.Path(path).relative_to(root).as_posix() for path in receipt['checked_files']
+        ]
+        if 'protected_inputs' in d:
+            receipt['inputs_unchanged'] = True
+            for record in d['protected_inputs']:
+                try:
+                    rel = snapshot._validate_relative_posix(record['relpath'])
+                    digest, size = snapshot._sha256_regular(root / rel, record['size_bytes'])
+                    same = (digest, size) == (record['sha256'], record['size_bytes'])
+                except (OSError, ValueError):
+                    same = False
+                if not same:
+                    receipt['inputs_unchanged'] = False
+                    break
         print(json.dumps(receipt))
     else:
         import workspace_manifest as wm
@@ -378,6 +401,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             if action == 'snapshot':
                 receipt = wm.snapshot_episode_outputs(
                     workdir, args[0], owner=d['owner'], initial_snapshot=initial,
+                    full_workspace='d_evg.py' in d['helpers'],
                 )
             elif action == 'manifest':
                 receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
@@ -419,9 +443,12 @@ def run_container_d_evg(
     *,
     host_backup: dict[str, str],
     final_reply: str = "",
+    protected_inputs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    protection = {} if protected_inputs is None else {"protected_inputs": protected_inputs}
     proc = _run_container_check(
         toolbox, task_container, workdir, host_backup, "d_evg", final_reply=final_reply,
+        **protection,
     )
     out = proc.stdout.strip()
     if proc.returncode != 0 or not out:
@@ -430,8 +457,8 @@ def run_container_d_evg(
             "total_findings": 0,
             "checked_files": [],
             "file_sizes": {},
-            "workspace_files": [],
-            "gate_error": f"d_evg_rc_{proc.returncode}",
+            "defective_files": [],
+            "gate_error": "inspection_failed",
         }
     return json.loads(out.splitlines()[-1])
 
@@ -504,6 +531,8 @@ def run_container_snapshot(
         toolbox, task_container, workdir, host_backup, "snapshot", DEFAULT_SNAPSHOT_DIR, owner=owner,
     )
     if proc.returncode != 0:
+        if "d_evg.py" in host_backup:
+            raise RuntimeError("D-EVG snapshot unavailable")
         raise RuntimeError(f"Container snapshot failed rc={proc.returncode}: {proc.stderr[:300]}")
     receipt = json.loads(proc.stdout.strip())
     identity = receipt.get("snapshot_identity") if isinstance(receipt, dict) else None
@@ -511,6 +540,8 @@ def run_container_snapshot(
         type(part) is not int or part < 0 for part in identity
     ):
         raise ValueError("Container snapshot did not return its directory identity")
+    if "d_evg.py" in host_backup and receipt.get("full_workspace") is not True:
+        raise ValueError("D-EVG snapshot did not capture the full inventory")
     return receipt
 
 
@@ -1544,13 +1575,30 @@ def _run_acp_episode(
 
                 if trigger_bool:
                     snapshot_owner = uuid.uuid4().hex
-                    snapshot_meta = run_container_snapshot(
-                        toolbox, task_container, workdir, host_backup=host_backup, owner=snapshot_owner,
-                    )
-                    if {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]} != {
-                        item["relpath"] for item in interlude_manifest["outputs"]
-                    }:
-                        raise RuntimeError("Pre-verification snapshot does not cover the interlude deliverables")
+                    try:
+                        snapshot_meta = run_container_snapshot(
+                            toolbox, task_container, workdir, host_backup=host_backup, owner=snapshot_owner,
+                        )
+                        captured = {item["relpath"] for item in snapshot_meta["snapshotted_outputs"]}
+                        required = {item["relpath"] for item in interlude_manifest["outputs"]}
+                        if d_evg_mode:
+                            assert interlude_d_evg is not None
+                            deliverables = set(interlude_d_evg["deliverables"])
+                            required |= deliverables
+                            covered = required <= captured
+                            protected_inputs = [
+                                record for record in snapshot_meta["snapshotted_outputs"]
+                                if record["relpath"] not in deliverables
+                            ]
+                        else:
+                            covered = required == captured
+                        if not covered:
+                            raise ValueError("Snapshot does not cover the interlude deliverables")
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        if not d_evg_mode:
+                            raise
+                        trigger_bool, trigger_reason = False, "snapshot_unavailable"
+                if trigger_bool:
                     turn1_events = _read_session_events(cop_home, session_id)
                     turn1_summary = _summarize_events_slice(
                         turn1_events,
@@ -1634,30 +1682,25 @@ def _run_acp_episode(
                                 assert interlude_d_evg is not None
                                 after_d_evg = run_container_d_evg(
                                     toolbox, task_container, workdir, host_backup=host_backup,
+                                    protected_inputs=protected_inputs,
                                 )
                                 d_evg_verdict = d_evg.compare_repair_outcome(
                                     interlude_d_evg, after_d_evg
                                 )
                                 if d_evg_verdict["should_rollback"]:
-                                    post_valid = False
-                                    post_valid_reason = (
-                                        f"d_evg_{d_evg_verdict['reason'].partition(':')[0]}"
-                                    )
+                                    post_valid_reason = f"d_evg_{d_evg_verdict['reason']}"
+                                elif after_d_evg.get("inputs_unchanged") is not True:
+                                    post_valid_reason = "pre_existing_input_changed"
                                 else:
-                                    readiness_for_wm = (
-                                        after_readiness
-                                        if after_d_evg.get("total_findings") == 0
-                                        else None
-                                    )
                                     wm_ok, wm_reason = wm.validate_post_turn2(
                                         interlude_manifest,
                                         after_manifest,
-                                        readiness_for_wm,
+                                        after_readiness,
                                         turn2_status=turn2_status,
                                     )
                                     post_valid = wm_ok
                                     post_valid_reason = (
-                                        d_evg_verdict["reason"].partition(":")[0]
+                                        d_evg_verdict["reason"]
                                         if wm_ok
                                         else wm_reason.partition(":")[0]
                                     )
@@ -1841,41 +1884,26 @@ def _run_acp_episode(
                 "rollback_receipt": rollback_receipt,
                 "after_readiness_passed": (after_readiness or {}).get("passed") if after_readiness else None,
             },
-            "d_evg": {
-                "enabled": d_evg_mode,
+        }
+        if d_evg_mode:
+            receipt["d_evg"] = {
                 "before_findings_count": (
                     interlude_d_evg.get("total_findings")
                     if interlude_d_evg is not None
                     else None
                 ),
-                "before_findings": (
-                    list(interlude_d_evg.get("findings") or [])
-                    if interlude_d_evg is not None
-                    else []
-                ),
-                "before_gate_error": (
-                    interlude_d_evg.get("gate_error")
-                    if interlude_d_evg is not None
-                    else None
-                ),
+                "before_gate_error": bool(interlude_d_evg and interlude_d_evg.get("gate_error")),
                 "after_findings_count": (
                     after_d_evg.get("total_findings")
                     if after_d_evg is not None
                     else None
                 ),
-                "after_findings": (
-                    list(after_d_evg.get("findings") or [])
-                    if after_d_evg is not None
-                    else []
-                ),
-                "after_gate_error": (
-                    after_d_evg.get("gate_error")
-                    if after_d_evg is not None
-                    else None
-                ),
-                "verdict": d_evg_verdict,
-            },
-        }
+                "after_gate_error": bool(after_d_evg and after_d_evg.get("gate_error")),
+                "verdict": ({
+                    "accepted": d_evg_verdict["accepted"],
+                    "reason": d_evg_verdict["reason"],
+                } if d_evg_verdict is not None else None),
+            }
 
         if out_receipt_path is not None:
             out_receipt_path.parent.mkdir(parents=True, exist_ok=True)

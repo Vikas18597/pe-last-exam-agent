@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-3 D-EVG and byte-exact rollback).**
+**Last updated: 2026-12-19 (Wave 20 PR-3 D-EVG review fixes).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -444,3 +444,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   [`tests/test_d_evg_and_rollback.py`](../tests/test_d_evg_and_rollback.py).
   Frozen artifacts and `submission.yaml` remain untouched; no readiness gate
   changed or scored evaluation run executed.
+- 2026-12-19: Wave 20 PR-3 review bounded ZIP reads on both D-EVG paths,
+  enforced workbook package integrity, separated display limits from repair
+  decisions, and added full regular-file rollback and input preservation.
+  Stage-2 logs and ACP receipts contain only D-EVG codes and counts.

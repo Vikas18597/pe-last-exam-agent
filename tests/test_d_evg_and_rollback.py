@@ -42,7 +42,7 @@ from harness import d_evg
 from harness import pre_exit_gate
 from harness.agent import make_handler
 from harness.config import Settings
-from harness.gate_bridge import PRE_EXIT_GATE_SHA256, PreExitGateBridge
+from harness.gate_bridge import PreExitGateBridge
 from harness.snapshot import (
     capture_snapshot,
     restore_snapshot,
@@ -56,6 +56,8 @@ import websockets
 from tests.fakes import ScriptedModelClient, make_text_reply, make_tool_reply
 from tests.mock_evaluator import MockEvaluator
 import protocol
+
+_FROZEN_GATE_HASH = "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
 
 
 def _xml_escape(text: str) -> str:
@@ -133,6 +135,12 @@ def _build_xlsx_bytes(
             f'<sheets>{"".join(wb_sheets)}</sheets></workbook>'
         )
     )
+    has_shared = shared_strings is not None or rich_shared_strings is not None
+    if has_shared:
+        wb_rels.append(
+            '<Relationship Id="texts" Target="sharedStrings.xml" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"/>'
+        )
     workbook_rels = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -142,12 +150,36 @@ def _build_xlsx_bytes(
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        types = {
+            "xl/workbook.xml": "sheet.main+xml",
+            **dict.fromkeys(sheet_xmls, "worksheet+xml"),
+        }
+        if has_shared:
+            types["xl/sharedStrings.xml"] = "sharedStrings+xml"
+        zf.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            + "".join(
+                f'<Override PartName="/{part}" '
+                f'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.{ct}"/>'
+                for part, ct in types.items()
+            )
+            + "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="book" Target="xl/workbook.xml" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>'
+            '</Relationships>',
+        )
         if include_workbook_xml:
             zf.writestr("xl/workbook.xml", workbook_xml)
         zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
         for member, body in sheet_xmls.items():
             zf.writestr(member, body)
-        if shared_strings is not None or rich_shared_strings is not None:
+        if has_shared:
             si_items: list[str] = []
             for text in shared_strings or []:
                 si_items.append(f"<si><t>{_xml_escape(text)}</t></si>")
@@ -233,8 +265,13 @@ def _run_gate_command_in_workspace(cmd: str, cwd: Path) -> dict[str, Any]:
     if is_metadata:
         request["roots"] = [local(path) for path in request["roots"]]
         request["cited"] = [local(path) for path in request["cited"]]
-    else:
+    elif "path" in request:
         request["path"] = local(request["path"])
+        if "root" in request:
+            request["root"] = local(request["root"])
+    else:
+        paths = {local(path): path for path in request["paths"]}
+        request["paths"] = list(paths)
 
     runner = """
 import os, sys
@@ -245,12 +282,15 @@ def audit(event, args):
             raise RuntimeError("gate attempted a filesystem write")
     if event in ("os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.system", "subprocess.Popen"):
         raise RuntimeError("gate attempted a mutating operation")
-sys.addaudithook(audit)
+if sys.argv.pop(1) == "readonly":
+    sys.addaudithook(audit)
 program = sys.argv.pop(1)
 exec(compile(program, "<container-probe>", "exec"))
 """
     proc = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", runner, argv[-2], json.dumps(request)],
+        [sys.executable, "-I", "-B", "-c", runner,
+         "mutating" if request.get("op") in ("prepare", "unlink") else "readonly",
+         argv[-2], json.dumps(request)],
         capture_output=True,
         cwd=str(resolved_cwd),
         timeout=15,
@@ -285,6 +325,8 @@ exec(compile(program, "<container-probe>", "exec"))
             mapped_entries.append([kind, remote(fp), mapped_info])
         view["entries"] = mapped_entries
         output = json.dumps(view)
+    if proc.returncode == 0 and request.get("op") == "unlink":
+        output = json.dumps({"removed": [paths[path] for path in json.loads(output)["removed"]]})
 
     combined = output + proc.stderr.decode("utf-8", "replace")
     raw_bytes = combined.encode("utf-8")
@@ -339,45 +381,6 @@ class _WorkspaceMockEvaluator(MockEvaluator):
     def _handle_exec(self, msg: dict[str, Any]) -> dict[str, Any]:
         cmd = msg["command"]
         if cmd.startswith("PY="):
-            argv = shlex.split(cmd.split(" && ", 1)[1])
-            payload = json.loads(argv[-1])
-            if isinstance(payload, list):
-                # Rollback unlink script: translate /app/... paths -> local workspace.
-                local_paths = [str(self._map_path(p)) for p in payload]
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        "-c",
-                        argv[-2],
-                        json.dumps(local_paths),
-                    ],
-                    capture_output=True,
-                    cwd=str(self.workspace),
-                    timeout=15,
-                    check=False,
-                )
-                out = proc.stdout.decode("utf-8", "replace")
-                if proc.returncode == 0 and out.strip():
-                    parsed = json.loads(out.strip().splitlines()[-1])
-
-                    def _remote(p: str) -> str:
-                        rel = Path(p).resolve().relative_to(self.workspace)
-                        return f"/app/{rel.as_posix()}"
-
-                    mapped = {
-                        "deleted": [_remote(p) for p in parsed.get("deleted") or []],
-                        "failed": [_remote(p) for p in parsed.get("failed") or []],
-                    }
-                    out = json.dumps(mapped)
-                return {
-                    "ok": True,
-                    "exit_code": proc.returncode,
-                    "output": out + proc.stderr.decode("utf-8", "replace"),
-                    "truncated": False,
-                    "timed_out": False,
-                }
             res = _run_gate_command_in_workspace(cmd, self.workspace)
             return {"ok": True, **res}
 
@@ -466,12 +469,13 @@ class SnapshotFilesystemTests(unittest.TestCase):
             )
             # Manifest must be strictly JSON-serializable.
             roundtrip = json.loads(json.dumps(manifest))
-            self.assertEqual(len(roundtrip["files"]), 2)
+            self.assertEqual(len(roundtrip["files"]), 3)
 
             # Simulate destructive repair: overwrite summary, delete calc, drop junk.
             summary_file.write_bytes(b"{corrupt")
             calc_file.unlink()
-            junk_file = root / "bad_extra.csv"
+            input_file.unlink()
+            junk_file = root / ".bad_extra.csv"
             junk_file.write_bytes(b"junk\n")
             nested_junk = root / "extra_dir" / "temp.txt"
             nested_junk.parent.mkdir()
@@ -517,22 +521,8 @@ class SnapshotFilesystemTests(unittest.TestCase):
             link_path = root / "link.txt"
             try:
                 os.symlink(outside, link_path)
-            except OSError:
-                # On Windows without SeCreateSymbolicLinkPrivilege, verify the
-                # symlink rejection branch directly via _entry_kind as well.
-                link_path.write_bytes(b"placeholder")
-                from harness import snapshot as snap_mod
-
-                real_entry_kind = snap_mod._entry_kind
-
-                def _fake_kind(p: Path) -> str:
-                    if p == link_path:
-                        return "link"
-                    return real_entry_kind(p)
-
-                with patch.object(snap_mod, "_entry_kind", side_effect=_fake_kind):
-                    with self.assertRaises(ValueError):
-                        capture_snapshot([root], [link_path], snapshot_dir=snap_dir)
+            except OSError as exc:
+                self.skipTest(f"cannot create symbolic link: {exc.winerror if os.name == 'nt' else exc.errno}")
             else:
                 with self.assertRaises(ValueError):
                     capture_snapshot([root], [link_path], snapshot_dir=snap_dir)
@@ -548,13 +538,15 @@ class SnapshotFilesystemTests(unittest.TestCase):
             f2.write_bytes(b"B" * 100)
 
             with self.assertRaises(ValueError):
-                capture_snapshot([root], [f1], snapshot_dir=snap_dir, max_file_bytes=50)
+                capture_snapshot([root], [f1], snapshot_dir=Path(tmp) / "file-limit", max_file_bytes=50)
             with self.assertRaises(ValueError):
                 capture_snapshot(
-                    [root], [f1, f2], snapshot_dir=snap_dir, max_total_bytes=150
+                    [root], [f1, f2], snapshot_dir=Path(tmp) / "total-limit", max_total_bytes=150
                 )
 
             manifest = capture_snapshot([root], [f1], snapshot_dir=snap_dir)
+            with self.assertRaises(FileExistsError):
+                capture_snapshot([root], [f1], snapshot_dir=snap_dir)
             # Tamper snapshot blob -> restore must fail closed before touching workspace.
             blob = snap_dir / "files" / manifest["files"][0]["blob_relpath"]
             orig_blob = blob.read_bytes()
@@ -564,7 +556,7 @@ class SnapshotFilesystemTests(unittest.TestCase):
                 restore_snapshot(manifest, [root])
             self.assertEqual(f1.read_bytes(), b"modified")
 
-            # Restore blob, then block target parent with a regular file -> failure reported.
+            # Replace a directory with a regular file and confirm recovery.
             blob.write_bytes(orig_blob)
             nested = root / "dir" / "out.json"
             nested.parent.mkdir()
@@ -574,8 +566,32 @@ class SnapshotFilesystemTests(unittest.TestCase):
             nested.parent.rmdir()
             (root / "dir").write_bytes(b"blocking_file")
             receipt = restore_snapshot(m2, [root])
+            self.assertTrue(receipt["rollback_complete"])
+            self.assertEqual(nested.read_bytes(), b"{}")
+
+    def test_explicit_cleanup_never_unlinks_through_replaced_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, outside = root / "work", root / "outside"
+            workspace.mkdir()
+            outside.mkdir()
+            protected = outside / "untouched.txt"
+            protected.write_bytes(b"untouched")
+            directory = workspace / "nested"
+            directory.mkdir()
+            input_path = directory / "input.txt"
+            input_path.write_bytes(b"original")
+            snap = capture_snapshot([workspace], [], root / "snap")
+            input_path.unlink()
+            directory.rmdir()
+            try:
+                directory.symlink_to(outside, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks are unavailable")
+            receipt = restore_snapshot(snap, [workspace], current_paths=[directory / protected.name])
             self.assertFalse(receipt["rollback_complete"])
-            self.assertIn(str(nested), receipt["failures"])
+            self.assertEqual(protected.read_bytes(), b"untouched")
+            self.assertEqual(input_path.read_bytes(), b"original")
 
 
 class _StubSession:
@@ -601,15 +617,18 @@ class _StubSession:
         if self.exec_fail:
             return {"exit_code": 1, "output": "boom", "timed_out": False}
         argv = shlex.split(command.split(" && ", 1)[1])
-        paths = json.loads(argv[-1])
-        deleted = []
-        for fp in paths:
-            if fp in self.files:
-                del self.files[fp]
-                deleted.append(fp)
+        request = json.loads(argv[-1])
+        if request["op"] == "unlink":
+            for fp in request["paths"]:
+                self.files.pop(fp, None)
+            result = {"removed": request["paths"]}
+        elif request["op"] == "prepare":
+            result = {"prepared": True}
+        else:
+            result = {"size": len(self.files[request["path"]])}
         return {
             "exit_code": 0,
-            "output": json.dumps({"deleted": deleted, "failed": []}),
+            "output": json.dumps(result),
             "timed_out": False,
         }
 
@@ -628,7 +647,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
 
         snap = await snapshot_via_session(
             session,
-            ["/app/summary.json", "/app/calc.xlsx"],
+            sorted(session.files),
             allowed_roots=["/app"],
             pre_repair_inventory=["/app/input.csv", "/app/summary.json", "/app/calc.xlsx"],
         )
@@ -637,6 +656,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
         # Corrupt existing deliverables and add junk file.
         session.files["/app/summary.json"] = b"{broken"
         session.files["/app/calc.xlsx"] = b"not-a-zip"
+        session.files.pop("/app/input.csv")
         session.files["/app/bad_extra.csv"] = b"junk\n"
 
         rb = await rollback_via_session(
@@ -655,29 +675,55 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_snapshot_via_session_fails_closed_on_read_or_limit_or_traversal(self) -> None:
         session = _StubSession({"/app/big.bin": b"X" * 200})
         bad_limit = await snapshot_via_session(
-            session, ["/app/big.bin"], max_file_bytes=100, allowed_roots=["/app"]
+            session, ["/app/big.bin"], max_file_bytes=100, allowed_roots=["/app"],
+            pre_repair_inventory=["/app/big.bin"]
         )
         self.assertFalse(bad_limit["ok"])
 
         bad_trav = await snapshot_via_session(
-            session, ["/app/../etc/passwd"], allowed_roots=["/app"]
+            session, ["/app/../etc/passwd"], allowed_roots=["/app"], pre_repair_inventory=[]
         )
         self.assertFalse(bad_trav["ok"])
 
         session.fail_read.add("/app/big.bin")
         bad_read = await snapshot_via_session(
-            session, ["/app/big.bin"], allowed_roots=["/app"]
+            session, ["/app/big.bin"], allowed_roots=["/app"], pre_repair_inventory=["/app/big.bin"]
         )
         self.assertFalse(bad_read["ok"])
 
     async def test_rollback_via_session_reports_write_failure(self) -> None:
         session = _StubSession({"/app/a.json": b'{"ok":true}'})
-        snap = await snapshot_via_session(session, ["/app/a.json"], allowed_roots=["/app"])
+        snap = await snapshot_via_session(
+            session, ["/app/a.json"], allowed_roots=["/app"], pre_repair_inventory=["/app/a.json"]
+        )
         self.assertTrue(snap["ok"])
         session.fail_write.add("/app/a.json")
         rb = await rollback_via_session(session, snap, ["/app/a.json"], allowed_roots=["/app"])
         self.assertFalse(rb["rollback_complete"])
         self.assertIn("/app/a.json", rb["failures"])
+
+    async def test_unknown_or_unconfirmed_cleanup_is_incomplete(self) -> None:
+        session = _StubSession({"/app/a.json": b'{"ok":true}'})
+        snap = await snapshot_via_session(
+            session, sorted(session.files), allowed_roots=["/app"], pre_repair_inventory=sorted(session.files),
+        )
+        session.files["/app/.new"] = b"junk"
+        result = await rollback_via_session(session, snap, None, allowed_roots=["/app"])
+        self.assertFalse(result["rollback_complete"])
+        original_exec = session.exec
+
+        async def unconfirmed(command, timeout_sec):
+            payload = json.loads(shlex.split(command.split(" && ", 1)[1])[-1])
+            if payload["op"] == "unlink":
+                return {"exit_code": 0, "output": '{"removed":[]}'}
+            return await original_exec(command, timeout_sec)
+
+        with patch.object(session, "exec", side_effect=unconfirmed):
+            result = await rollback_via_session(
+                session, snap, sorted(session.files), allowed_roots=["/app"],
+            )
+        self.assertFalse(result["rollback_complete"])
+        self.assertIn("/app/.new", result["failures"])
 
 
 class DEvgUnitTests(unittest.TestCase):
@@ -783,7 +829,74 @@ class DEvgUnitTests(unittest.TestCase):
         with patch.object(d_evg, "MAX_XLSX_MEMBER_XML_BYTES", 32):
             bounded = d_evg.inspect_xlsx_bytes(_valid_xlsx_bytes(), "/app/bigxml.xlsx")
             self.assertEqual(len(bounded), 1)
-            self.assertTrue(bounded[0].startswith("INVALID_XLSX: /app/bigxml.xlsx"))
+            self.assertTrue(bounded[0].startswith("UNVERIFIED_XLSX: /app/bigxml.xlsx"))
+
+    def test_package_relationships_and_sheet_cap_apply_directly_and_inside_zip(self) -> None:
+        good = _valid_xlsx_bytes()
+        missing_opc = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(good)) as source, zipfile.ZipFile(missing_opc, "w") as target:
+            for name in source.namelist():
+                if name not in ("[Content_Types].xml", "_rels/.rels"):
+                    target.writestr(name, source.read(name))
+        guessed = _build_xlsx_bytes([("S", [[{"v": "1"}]])], rel_target_prefix="xl/worksheets/")
+        too_many = _build_xlsx_bytes(
+            [(f"S{i}", [[{"v": "1"}]]) for i in range(200)]
+            + [("Last", [[{"t": "e", "v": "#REF!"}]])]
+        )
+        for raw, code in ((missing_opc.getvalue(), "INVALID_XLSX"), (guessed, "INVALID_XLSX"),
+                          (too_many, "UNVERIFIED_XLSX")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "direct.xlsx").write_bytes(raw)
+                with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                    archive.writestr("nested.xlsx", raw)
+                result = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertEqual(result["total_findings"], 2)
+                self.assertTrue(all(f.startswith(code + ":") for f in result["findings"]))
+                self.assertEqual(result["inspection_incomplete"], code == "UNVERIFIED_XLSX")
+
+    def test_whitespace_shared_text_and_textual_numbers(self) -> None:
+        blank = _build_xlsx_bytes([("S", [[{"t": "s", "v": "0"}]])], shared_strings=[" \t "])
+        self.assertEqual(d_evg.inspect_xlsx_bytes(blank, "blank.xlsx"), ["EMPTY_XLSX: blank.xlsx"])
+        text = _build_xlsx_bytes([("S", [[{"t": "str", "v": "1E999"}]])])
+        self.assertEqual(d_evg.inspect_xlsx_bytes(text, "id.xlsx"), [])
+        numeric = _build_xlsx_bytes([("S", [[{"t": "n", "v": "1E999"}]])])
+        self.assertIn("non-finite float", d_evg.inspect_xlsx_bytes(numeric, "numeric.xlsx")[0])
+
+    def test_frozen_zip_reader_checks_expansion_limit_before_opening_members(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with zipfile.ZipFile(root / "bundle.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("data.json", " " * 2048)
+                archive.writestr("nested.xlsx", _valid_xlsx_bytes())
+            with patch.object(d_evg, "MAX_STRUCTURED_BYTES", 1024), patch.object(
+                zipfile.ZipFile, "open", side_effect=AssertionError("archive member was opened")
+            ):
+                result = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(result["total_findings"], 2)
+            self.assertTrue(result["inspection_incomplete"])
+            self.assertTrue(any(f.startswith("INVALID_ZIP:") for f in result["findings"]))
+
+    def test_display_cap_cannot_mask_new_defect_or_archive_disappearance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            many, clean, bundle = (root / name for name in ("a.json", "z.xlsx", "bundle.zip"))
+            many.write_text(json.dumps(["todo"] * 31), encoding="utf-8")
+            clean.write_bytes(_valid_xlsx_bytes())
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("ok.xlsx", _valid_xlsx_bytes())
+                archive.writestr("empty.txt", b"")
+            before = d_evg.inspect_deliverables_extended([str(root)])
+            many.write_text(json.dumps(["todo"] * 22), encoding="utf-8")
+            clean.write_bytes(_div0_xlsx_bytes())
+            after = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertLess(after["total_findings"], before["total_findings"])
+            self.assertFalse(any("z.xlsx" in finding for finding in after["findings"]))
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["regressed_files"], [str(clean)])
+            clean.write_bytes(_valid_xlsx_bytes())
+            bundle.unlink()
+            after = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["missing_deliverables"], [str(bundle)])
 
     def test_compare_repair_outcome_monotonic_rules(self) -> None:
         before = {
@@ -793,6 +906,7 @@ class DEvgUnitTests(unittest.TestCase):
             ],
             "total_findings": 2,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
+            "defective_files": ["/app/calc.xlsx"],
             "file_sizes": {"/app/calc.xlsx": 4000, "/app/summary.json": 120},
             "gate_error": None,
         }
@@ -802,6 +916,7 @@ class DEvgUnitTests(unittest.TestCase):
             "findings": [],
             "total_findings": 0,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
+            "defective_files": [],
             "file_sizes": {"/app/calc.xlsx": 4020, "/app/summary.json": 120},
             "gate_error": None,
         }
@@ -814,6 +929,7 @@ class DEvgUnitTests(unittest.TestCase):
             "findings": ["XLSX_DEFECT: /app/calc.xlsx!Sheet1!B3 (formula error #REF!)"],
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
+            "defective_files": ["/app/calc.xlsx"],
             "file_sizes": {"/app/calc.xlsx": 4010, "/app/summary.json": 120},
             "gate_error": None,
         }
@@ -825,13 +941,14 @@ class DEvgUnitTests(unittest.TestCase):
         v_zero = d_evg.compare_repair_outcome(before, before)
         self.assertFalse(v_zero["accepted"])
         self.assertTrue(v_zero["should_rollback"])
-        self.assertTrue(v_zero["reason"].startswith("zero_progress:"))
+        self.assertEqual(v_zero["reason"], "zero_progress")
 
         # 4. Regression on previously clean /app/summary.json even though count dropped 2 -> 1 -> reject
         regressed = {
             "findings": ["INVALID_JSON: /app/summary.json (Expecting value)"],
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
+            "defective_files": ["/app/summary.json"],
             "file_sizes": {"/app/calc.xlsx": 4010, "/app/summary.json": 10},
             "gate_error": None,
         }
@@ -845,6 +962,7 @@ class DEvgUnitTests(unittest.TestCase):
             "findings": [],
             "total_findings": 0,
             "checked_files": ["/app/calc.xlsx"],
+            "defective_files": [],
             "file_sizes": {"/app/calc.xlsx": 4010},
             "gate_error": None,
         }
@@ -858,6 +976,7 @@ class DEvgUnitTests(unittest.TestCase):
             "findings": ["MISSING_OR_EMPTY: /app/summary.json"],
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
+            "defective_files": ["/app/summary.json"],
             "file_sizes": {"/app/calc.xlsx": 4010, "/app/summary.json": 0},
             "gate_error": None,
         }
@@ -866,28 +985,12 @@ class DEvgUnitTests(unittest.TestCase):
         self.assertTrue(v_empty["should_rollback"])
         self.assertEqual(v_empty["emptied_deliverables"], ["/app/summary.json"])
 
-    def test_cli_entrypoint_inspect_and_prompt_builder(self) -> None:
+    def test_inspection_builds_model_repair_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            snap_proc = subprocess.run(
-                [sys.executable, "-m", "harness.d_evg"],
-                input=json.dumps({"action": "snapshot", "roots": [str(root)]}),
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            snap = json.loads(snap_proc.stdout)
+            snap = d_evg.snapshot_workspace([str(root)])
             (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
-            insp_proc = subprocess.run(
-                [sys.executable, "-m", "harness.d_evg"],
-                input=json.dumps(
-                    {"action": "inspect", "roots": [str(root)], "input_snapshot": snap}
-                ),
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            res = json.loads(insp_proc.stdout)
+            res = d_evg.inspect_deliverables_extended([str(root)], snap)
             self.assertEqual(res["total_findings"], 1)
             self.assertIn("#DIV/0!", res["findings"][0])
             prompt = d_evg.build_d_evg_repair_prompt(res["findings"])
@@ -896,6 +999,33 @@ class DEvgUnitTests(unittest.TestCase):
 
 
 class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_repair_returns_original_summary_without_claiming_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            client = ScriptedModelClient([
+                make_tool_reply([
+                    ("solve", "bash", {"command": "WRITE_B64 /app/calc.xlsx "
+                                      + base64.b64encode(_div0_xlsx_bytes()).decode("ascii")}),
+                ]),
+                make_text_reply("Original summary"),
+                make_tool_reply([
+                    ("repair", "write_file", {"path": "/app/calc.xlsx", "content": "partial"}),
+                ], content="Partial repair"),
+                taskbridge.Cancelled(),
+            ])
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            try:
+                evaluator = _WorkspaceMockEvaluator(ws)
+                done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(done["final_message"], "Original summary")
+            self.assertEqual((ws / "calc.xlsx").read_bytes(), b"partial")
+            self.assertIn("d_evg: accepted=false rollback=unattempted_cancelled", evaluator.logs)
+
     async def test_default_off_preserves_exact_baseline_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
@@ -1018,7 +1148,12 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                             (
                                 "c4",
                                 "write_file",
-                                {"path": "/app/bad_extra.csv", "content": "junk,1\n"},
+                                {"path": "/app/.extra/junk.csv", "content": "junk,1\n"},
+                            ),
+                            (
+                                "c5",
+                                "write_file",
+                                {"path": "/app/input.csv", "content": "corrupted\n"},
                             ),
                         ]
                     ),
@@ -1055,8 +1190,9 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 hashlib.sha256(div0_bytes).hexdigest(),
             )
             # Newly created junk file deleted; pre-existing input file preserved.
-            self.assertFalse((ws / "bad_extra.csv").exists())
+            self.assertFalse((ws / ".extra" / "junk.csv").exists())
             self.assertEqual((ws / "input.csv").read_bytes(), input_bytes)
+            self.assertFalse(any("/app/" in line or "Sheet1" in line for line in ev.logs))
             self.assertTrue(
                 any(
                     "d_evg: accepted=false" in line
@@ -1181,11 +1317,11 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(client2.requests), 4)
             self.assertEqual((ws / "calc.xlsx").read_bytes(), one_err)
             self.assertTrue(
-                any("strict_improvement:2->1" in line for line in ev2.logs),
+                any("reason=strict_improvement before=2 after=1" in line for line in ev2.logs),
                 msg=f"Logs: {ev2.logs}",
             )
 
-    async def test_d_evg_skips_repair_safely_when_snapshot_fails(self) -> None:
+    async def test_d_evg_rechecks_time_after_snapshot_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             div0_bytes = _div0_xlsx_bytes()
@@ -1204,9 +1340,16 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 gate=PreExitGateBridge(),
             )
             try:
-                with patch(
-                    "harness.agent.snapshot_via_session",
-                    return_value={"ok": False, "error": "simulated_limit"},
+                clock = {"remaining": 500}
+
+                async def capture_until_wrap_up(*args, **kwargs):
+                    captured = await snapshot_via_session(*args, **kwargs)
+                    clock["remaining"] = 30
+                    return captured
+
+                with (
+                    patch("harness.agent.snapshot_via_session", side_effect=capture_until_wrap_up),
+                    patch.object(taskbridge.Session, "time_left", side_effect=lambda *_: clock["remaining"]),
                 ):
                     ev = _WorkspaceMockEvaluator(ws)
                     done = await ev.run_task(url, "Build calc")
@@ -1218,17 +1361,13 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(client.requests), 2)
             self.assertEqual((ws / "calc.xlsx").read_bytes(), div0_bytes)
             self.assertTrue(
-                any("repair_skipped=true" in line for line in ev.logs),
+                any("repair_budget_unavailable" in line for line in ev.logs),
                 msg=f"Logs: {ev.logs}",
             )
 
 
 class AcpDriverDEvgTests(unittest.TestCase):
-    def test_cli_mode_choices_and_helper_resolution_and_frozen_sha(self) -> None:
-        self.assertEqual(acp_driver.DEFAULT_MODE, "control")
-        self.assertIn("d_evg", acp_driver.VALID_MODES)
-        self.assertEqual(acp_driver.FROZEN_PRE_EXIT_GATE_SHA256, PRE_EXIT_GATE_SHA256)
-
+    def test_cli_mode_choices(self) -> None:
         args_default = acp_driver._parse_args(
             ["--task-container", "c1", "--prompt-file", "p.txt"]
         )
@@ -1238,11 +1377,6 @@ class AcpDriverDEvgTests(unittest.TestCase):
             ["--task-container", "c1", "--prompt-file", "p.txt", "--mode", "d_evg"]
         )
         self.assertEqual(args_devg.mode, "d_evg")
-
-        resolved = acp_driver._resolve_helper_file("d_evg.py")
-        self.assertEqual(
-            resolved.resolve(), (Path(d_evg.__file__).resolve())
-        )
 
     def test_should_trigger_d_evg_rules(self) -> None:
         manifest_ok = {"inventory_complete": True, "outputs": []}
@@ -1271,55 +1405,91 @@ class AcpDriverDEvgTests(unittest.TestCase):
             (False, "d_evg_gate_error"),
         )
 
-    def test_inject_container_helpers_include_d_evg_flag(self) -> None:
+    def _container_exec(self, temp_dir):
+        wrapper = """
+import builtins, pathlib, sys, types
+temp_dir = sys.argv.pop(1)
+script = sys.argv.pop(1)
+def container_path(*args):
+    return pathlib.Path(temp_dir) if args == ('/tmp',) else pathlib.Path(*args)
+def container_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == 'pathlib' and not level:
+        return types.SimpleNamespace(**{**vars(pathlib), 'Path': container_path})
+    return builtins.__import__(name, globals, locals, fromlist, level)
+exec(compile(script, '<container-check>', 'exec'),
+     {'__name__': '__main__', '__builtins__': {**vars(builtins), '__import__': container_import}})
+"""
+
+        def execute(_toolbox, _container, workdir, argv, *, stdin_text, timeout_s):
+            self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-c", wrapper, str(temp_dir), *argv[3:]],
+                cwd=workdir, input=stdin_text, text=True, capture_output=True,
+                timeout=timeout_s, check=False,
+            )
+        return execute
+
+    def _readiness_fixture(self, directory):
+        path = directory / "readiness_fixture.py"
+        path.write_text(
+            "import json\nfrom pathlib import Path\n"
+            "def build_boot_manifest(workdir, *, out_path, **kwargs):\n"
+            "    Path(out_path).write_text('{}', encoding='utf-8')\n"
+            "if __name__ == '__main__':\n"
+            "    import sys\n"
+            "    workdir = Path(sys.argv[sys.argv.index('--workdir') + 1])\n"
+            "    print(json.dumps({'passed': not (workdir / '.readiness-fail').exists()}))\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_injected_helpers_and_boot_snapshot_execute(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            fake_rc = Path(tmp) / "readiness_check_v15a.py"
-            fake_rc.write_text("# readiness\n", encoding="utf-8")
-
-            captured_envelopes: list[dict[str, Any]] = []
-
-            def fake_exec(_tb, _tc, _wd, _argv, *, stdin_text=None, timeout_s=45):
-                env = json.loads(stdin_text or "{}")
-                captured_envelopes.append(env)
-                out = {
-                    "ok": True,
-                    "pre_exit_gate_sha256": PRE_EXIT_GATE_SHA256,
-                    "readiness_sha256": "r",
-                    "workspace_manifest_sha256": "w",
-                    "initial_inventory_complete": True,
-                    "initial_files_count": 0,
-                    "boot_manifest_b64": base64.b64encode(b"{}").decode("ascii"),
-                    "initial_snapshot_b64": base64.b64encode(b"{}").decode("ascii"),
-                }
-                if "d_evg.py" in env["helpers"]:
-                    out["d_evg_sha256"] = "d"
-                    out["d_evg_initial_snapshot_b64"] = base64.b64encode(b"{}").decode("ascii")
-                return subprocess.CompletedProcess([], 0, stdout=json.dumps(out), stderr="")
-
-            with patch.object(acp_driver, "_docker_exec_in_task", side_effect=fake_exec):
-                info_default = acp_driver.inject_container_helpers(
-                    "tb", "tc", "/app", readiness_path=fake_rc, started_epoch=1.0, budget_sec=600.0
-                )
-                self.assertEqual(
-                    set(info_default["_host_backup"].keys()), acp_driver._BACKUP_NAMES
-                )
-                info_devg = acp_driver.inject_container_helpers(
-                    "tb",
-                    "tc",
-                    "/app",
-                    readiness_path=fake_rc,
-                    started_epoch=1.0,
-                    budget_sec=600.0,
-                    include_d_evg=True,
-                )
-                self.assertEqual(
-                    set(info_devg["_host_backup"].keys()), acp_driver._D_EVG_BACKUP_NAMES
-                )
-                self.assertIn("d_evg.py", captured_envelopes[1]["helpers"])
+            root = Path(tmp).resolve()
+            workspace = root / "work"
+            workspace.mkdir()
+            rc = self._readiness_fixture(root)
+            for enabled in (False, True):
+                with self.subTest(enabled=enabled):
+                    target = root / str(enabled)
+                    target.mkdir()
+                    with patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)):
+                        info = acp_driver.inject_container_helpers(
+                            "tb", "tc", str(workspace), readiness_path=rc,
+                            started_epoch=1.0, budget_sec=600.0, include_d_evg=enabled,
+                        )
+                        expected = {
+                            "pre_exit_gate.py", "workspace_manifest.py", "readiness_check_v15a.py",
+                            ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+                        }
+                        if enabled:
+                            expected |= {"d_evg.py", "snapshot.py", ".fm_d_evg_initial_snapshot.json"}
+                            (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+                            report = acp_driver.run_container_d_evg(
+                                "tb", "tc", str(workspace), host_backup=info["_host_backup"]
+                            )
+                            self.assertEqual(report["total_findings"], 1)
+                            self.assertIn("#DIV/0!", report["findings"][0])
+                        self.assertEqual(set(info["_host_backup"]), expected)
+                        self.assertEqual({p.name for p in target.iterdir()}, expected | {".fm_tool_calls"})
+                        self.assertEqual(hashlib.sha256((target / "pre_exit_gate.py").read_bytes()).hexdigest(),
+                                         _FROZEN_GATE_HASH)
+                        self.assertEqual((target / "readiness_check_v15a.py").read_bytes(), rc.read_bytes())
+                        for name, encoded in info["_host_backup"].items():
+                            self.assertEqual((target / name).read_bytes(), base64.b64decode(encoded))
+            tampered = root / "pre_exit_gate.py"
+            tampered.write_bytes(b"modified")
+            with patch.object(acp_driver, "_resolve_helper_file", return_value=tampered):
+                with self.assertRaisesRegex(RuntimeError, "SHA mismatch"):
+                    acp_driver.inject_container_helpers(
+                        "tb", "tc", str(workspace), readiness_path=rc,
+                        started_epoch=1.0, budget_sec=600.0,
+                    )
 
     def test_run_acp_episode_d_evg_accept_and_rollback(self) -> None:
         class _FakeACPClient:
             prompts_sent: list[str] = []
+            on_turn = None
 
             def __init__(self, _cmd, *, cwd, env):
                 self._cop_home = env["COPILOT_HOME"]
@@ -1338,6 +1508,7 @@ class AcpDriverDEvgTests(unittest.TestCase):
             def send_prompt(self, session_id, text, *, timeout_s):
                 self._turn += 1
                 self.prompts_sent.append(text)
+                type(self).on_turn(self._turn)
                 ev_dir = Path(self._cop_home) / "session-state" / session_id
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 ev_path = ev_dir / "events.jsonl"
@@ -1383,111 +1554,74 @@ class AcpDriverDEvgTests(unittest.TestCase):
             def close(self):
                 return 0
 
-        d_evg_backup = {k: base64.b64encode(b"{}").decode("ascii") for k in acp_driver._D_EVG_BACKUP_NAMES}
-        manifest_ok = {
-            "inventory_complete": True,
-            "elapsed_ms": 1.0,
-            "budget_exceeded": False,
-            "counts": {"inputs": 0, "outputs": 2},
-            "outputs": [
-                {"relpath": "calc.xlsx", "ext": ".xlsx", "size_bytes": 1000, "metadata": {}},
-                {"relpath": "summary.json", "ext": ".json", "size_bytes": 100, "metadata": {}},
-            ],
-        }
-        before_devg = {
-            "findings": ["XLSX_DEFECT: /app/calc.xlsx!Sheet1!B2 (formula error #DIV/0!)"],
-            "total_findings": 1,
-            "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
-            "file_sizes": {"/app/calc.xlsx": 1000, "/app/summary.json": 100},
-            "workspace_files": ["/app/calc.xlsx", "/app/summary.json"],
-            "gate_error": None,
-        }
-        after_devg_clean = {
-            "findings": [],
-            "total_findings": 0,
-            "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
-            "file_sizes": {"/app/calc.xlsx": 1010, "/app/summary.json": 100},
-            "workspace_files": ["/app/calc.xlsx", "/app/summary.json"],
-            "gate_error": None,
-        }
-        after_devg_regressed = {
-            "findings": ["INVALID_JSON: /app/summary.json (bad)"],
-            "total_findings": 1,
-            "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
-            "file_sizes": {"/app/calc.xlsx": 1010, "/app/summary.json": 50},
-            "workspace_files": ["/app/calc.xlsx", "/app/summary.json"],
-            "gate_error": None,
-        }
-        snap_receipt = {
-            "snapshot_identity": [1, 2],
-            "snapshotted_outputs": [{"relpath": "calc.xlsx"}, {"relpath": "summary.json"}],
-        }
+        def workbook(a, b):
+            return _build_xlsx_bytes([("PrivateSheet", [[a], [b], [{"v": "1234"}]])])
 
-        def _run_scenario(after_d_evg_payload: dict[str, Any]) -> tuple[dict[str, Any], Mock]:
-            _FakeACPClient.prompts_sent = []
-            rollback_mock = Mock(
-                return_value={
-                    "rollback_complete": True,
-                    "restored_files": ["calc.xlsx", "summary.json"],
-                    "deleted_new_files": ["bad_extra.csv"],
-                    "failures": [],
-                }
-            )
-            with (
-                patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
-                patch.object(acp_driver, "_resolve_helper_file", return_value=Path(__file__)),
-                patch.object(acp_driver, "get_personal_token", return_value="tok"),
-                patch.object(
-                    acp_driver,
-                    "inject_container_helpers",
-                    return_value={"ok": True, "_host_backup": dict(d_evg_backup)},
-                ),
-                patch.object(acp_driver, "ACPClient", _FakeACPClient),
-                patch.object(
-                    acp_driver,
-                    "run_container_readiness",
-                    return_value={"passed": True, "telemetry": {"check_wall_ms": 1.0}},
-                ),
-                patch.object(acp_driver, "run_container_manifest", return_value=manifest_ok),
-                patch.object(
-                    acp_driver,
-                    "run_container_d_evg",
-                    side_effect=[before_devg, after_d_evg_payload],
-                ),
-                patch.object(acp_driver, "run_container_snapshot", return_value=snap_receipt),
-                patch.object(acp_driver, "run_container_rollback", rollback_mock),
-                patch.object(acp_driver, "cleanup_container_snapshot", return_value=True),
-            ):
-                receipt = acp_driver.run_acp_episode(
-                    task_container="tc",
-                    workdir="/app",
-                    turn1_prompt="Solve task",
-                    mode="d_evg",
-                    model="m1",
-                    wall_clock_cap_s=3600.0,
+        error = {"t": "e", "v": "#DIV/0!"}
+        fixed = {"v": "42"}
+        broken, partial, valid = workbook(error, error), workbook(fixed, error), workbook(fixed, fixed)
+        resolve_helper = acp_driver._resolve_helper_file
+        for scenario in ("accept", "input_changed", "readiness_failed", "control"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "container-tmp"
+                ws.mkdir()
+                target.mkdir()
+                rc = self._readiness_fixture(root)
+                input_bytes = b"\x00pre-existing input\r\n"
+                (ws / ".input.bin").write_bytes(input_bytes)
+
+                def on_turn(turn):
+                    if turn == 1:
+                        (ws / "calc.xlsx").write_bytes(broken)
+                    else:
+                        (ws / "calc.xlsx").write_bytes(partial if scenario == "readiness_failed" else valid)
+                        if scenario == "input_changed":
+                            (ws / ".input.bin").write_bytes(b"damaged")
+                            (ws / ".new-file").write_bytes(b"junk")
+                        if scenario == "readiness_failed":
+                            (ws / ".readiness-fail").touch()
+
+                _FakeACPClient.on_turn = on_turn
+                _FakeACPClient.prompts_sent = []
+                with (
+                    patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
+                    patch.object(acp_driver, "_resolve_helper_file", side_effect=lambda name: (
+                        rc if name in ("readiness_check_v15a.py", "task_container_mcp_v5.py")
+                        else resolve_helper(name)
+                    )),
+                    patch.object(acp_driver, "get_personal_token", return_value="tok"),
+                    patch.object(acp_driver, "ACPClient", _FakeACPClient),
+                    patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)),
+                    patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(root / "rollback")),
+                ):
+                    receipt = acp_driver.run_acp_episode(
+                        task_container="tc", workdir=str(ws), turn1_prompt="Solve task",
+                        mode="control" if scenario == "control" else "d_evg", model="m1",
+                        wall_clock_cap_s=3600.0, out_receipt_path=root / "receipt.json",
+                    )
+                if scenario == "control":
+                    self.assertFalse(receipt["turn2"]["executed"])
+                    self.assertNotIn("d_evg", receipt)
+                else:
+                    self.assertTrue(receipt["turn2"]["executed"])
+                    self.assertIn("#DIV/0!", _FakeACPClient.prompts_sent[1])
+                    self.assertEqual(receipt["d_evg"]["before_findings_count"], 2)
+                    self.assertEqual(receipt["d_evg"]["after_findings_count"],
+                                     1 if scenario == "readiness_failed" else 0)
+                    self.assertEqual(receipt["post_turn2"]["validated"], scenario == "accept")
+                    self.assertEqual(receipt["post_turn2"]["rollback_applied"], scenario != "accept")
+                    if scenario != "accept":
+                        self.assertEqual(receipt["post_turn2"]["reason"],
+                                         "pre_existing_input_changed" if scenario == "input_changed" else scenario)
+                saved = (root / "receipt.json").read_text(encoding="utf-8")
+                for private in ("PrivateSheet", "#DIV/0!", ".input.bin"):
+                    self.assertNotIn(private, saved)
+                self.assertEqual(
+                    {p.name: p.read_bytes() for p in ws.iterdir()},
+                    {".input.bin": input_bytes, "calc.xlsx": valid if scenario == "accept" else broken},
                 )
-            return receipt, rollback_mock
-
-        # Scenario 1: Repair resolves #DIV/0! -> accepted, no rollback.
-        r_ok, rb_ok = _run_scenario(after_devg_clean)
-        self.assertTrue(r_ok["turn2"]["executed"])
-        self.assertTrue(r_ok["post_turn2"]["validated"])
-        self.assertFalse(r_ok["post_turn2"]["rollback_attempted"])
-        rb_ok.assert_not_called()
-        self.assertTrue(r_ok["d_evg"]["enabled"])
-        self.assertEqual(r_ok["d_evg"]["before_findings_count"], 1)
-        self.assertEqual(r_ok["d_evg"]["after_findings_count"], 0)
-        self.assertTrue(r_ok["d_evg"]["verdict"]["accepted"])
-        self.assertIn("#DIV/0!", _FakeACPClient.prompts_sent[1])
-
-        # Scenario 2: Repair regresses clean /app/summary.json -> rejected + rollback invoked!
-        r_bad, rb_bad = _run_scenario(after_devg_regressed)
-        self.assertTrue(r_bad["turn2"]["executed"])
-        self.assertFalse(r_bad["post_turn2"]["validated"])
-        self.assertTrue(r_bad["post_turn2"]["rollback_attempted"])
-        self.assertTrue(r_bad["post_turn2"]["rollback_applied"])
-        rb_bad.assert_called_once()
-        self.assertTrue(r_bad["d_evg"]["verdict"]["should_rollback"])
+                self.assertFalse((root / "rollback").exists())
 
 
 if __name__ == "__main__":

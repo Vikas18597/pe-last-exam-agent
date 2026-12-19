@@ -29,7 +29,7 @@ from harness.gate_bridge import (
 )
 from harness.model_client import ModelClient, ModelError, ModelReply, Usage
 from harness.model_rules import build_request, cache_mode_for
-from harness.snapshot import rollback_via_session, snapshot_via_session
+from harness.snapshot import rollback_via_session, session_inputs_unchanged, snapshot_via_session
 from harness.tools import ToolRunner
 import taskbridge
 
@@ -156,7 +156,11 @@ class Agent:
             {"role": "user", "content": self.session.instruction},
         ]
         try:
-            input_snapshot = await self.gate_bridge.snapshot(self.session)
+            input_snapshot = (
+                await self.gate_bridge.snapshot(self.session, strict=True)
+                if self.settings.enable_d_evg
+                else await self.gate_bridge.snapshot(self.session)
+            )
 
             final = await self._work(messages)
 
@@ -202,6 +206,9 @@ class Agent:
             return final or self.last_text
         except ModelError as exc:
             self.session.final_message = ""
+            if self.settings.enable_d_evg:
+                await self.session.log("harness failed: model_error")
+                raise ModelError(exc.status, "model_error") from None
             await self.session.log(f"harness failed: {exc}")
             raise
         except taskbridge.Cancelled:
@@ -223,23 +230,20 @@ class Agent:
         final: str,
     ) -> str:
         """Runs shared D-EVG with pre-repair snapshot, 1 bounded repair turn, and rollback."""
-        d_evg_turns_used = 0
         before = await self.gate_bridge.inspect_d_evg(
             self.session, input_snapshot, final
         )
         if before.get("gate_error"):
-            error_type = str(before["gate_error"]).split(":", 1)[0]
-            await self.session.log(f"d_evg: gate_error={error_type} rollback=false")
+            await self.session.log("d_evg: gate_error=inspection_failed rollback=false")
             return final
         if before.get("skipped"):
             await self.session.log(
-                f"d_evg: skipped={before['skipped']} rollback=false"
+                "d_evg: skipped=snapshot_unavailable rollback=false"
             )
             return final
 
         findings = list(before.get("findings") or [])
         checked_files = list(before.get("checked_files") or [])
-        workspace_files = list(before.get("workspace_files") or [])
         codes = sorted(
             {str(f).split(":", 1)[0].strip() for f in findings if str(f).strip()}
         )
@@ -249,98 +253,100 @@ class Agent:
         )
         if (
             not findings
-            or d_evg_turns_used >= d_evg.MAX_D_EVG_TURNS
             or self.session.cancelled.is_set()
             or self._in_wrap_up()
         ):
             return final
 
         roots = list(_roots_for(getattr(self.session, "workdir", None)))
-        snap = await snapshot_via_session(
-            self.session,
-            checked_files,
-            allowed_roots=roots,
-            pre_repair_inventory=workspace_files,
-        )
+        try:
+            inventory = await self.gate_bridge.list_workspace_files(self.session)
+            regular = {p for p, info in inventory.items() if info[3]}
+            if not set(checked_files) <= regular:
+                raise ValueError("deliverable inventory changed before capture")
+            snap = await snapshot_via_session(
+                self.session, sorted(regular), allowed_roots=roots,
+                pre_repair_inventory=sorted(inventory),
+            )
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception:
+            snap = {"ok": False}
         if not snap.get("ok"):
             await self.session.log(
-                f"d_evg: snapshot_failed={snap.get('error')} "
+                "d_evg: reason=snapshot_unavailable "
                 "repair_skipped=true rollback=false"
             )
             return final
+        if self.session.cancelled.is_set() or self._in_wrap_up():
+            await self.session.log("d_evg: reason=repair_budget_unavailable repair_skipped=true")
+            return final
 
-        pre_repair_final = final
         pre_repair_last_text = self.last_text
         pre_repair_session_final = self.session.final_message
-        d_evg_turns_used += 1
 
         repair_prompt = d_evg.build_d_evg_repair_prompt(findings)
         messages.append({"role": "user", "content": repair_prompt})
 
-        repair_error: Exception | None = None
-        repaired_final = ""
         try:
-            repaired_final = await self._work(messages)
-        except (taskbridge.Cancelled, asyncio.CancelledError):
-            raise
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            repair_error = exc
+            after_count = 0
+            repaired_final = final
+            try:
+                repaired_final = await self._work(messages)
+                after = await self.gate_bridge.inspect_d_evg(
+                    self.session, input_snapshot, repaired_final
+                )
+                after_count = after["total_findings"]
+                verdict = d_evg.compare_repair_outcome(before, after)
+                reason, accepted = verdict["reason"], verdict["accepted"]
+                if accepted and not await session_inputs_unchanged(self.session, snap, checked_files):
+                    reason, accepted = "pre_existing_input_changed", False
+            except (taskbridge.Cancelled, asyncio.CancelledError):
+                raise
+            except Exception:
+                reason, accepted = "repair_error", False
+            if self.session.cancelled.is_set():
+                raise taskbridge.Cancelled()
 
-        after = await self.gate_bridge.inspect_d_evg(
-            self.session, input_snapshot, repaired_final or pre_repair_final
-        )
-        if repair_error is not None:
-            verdict = {
-                "accepted": False,
-                "should_rollback": True,
-                "reason": f"repair_error:{type(repair_error).__name__}",
-                "before_findings_count": int(
-                    before.get("total_findings", len(findings))
-                ),
-                "after_findings_count": int(
-                    after.get("total_findings", len(after.get("findings") or []))
-                ),
-            }
-        else:
-            verdict = d_evg.compare_repair_outcome(before, after)
-
-        if verdict["should_rollback"]:
-            post_paths = sorted(
-                set(after.get("workspace_files") or [])
-                | set(after.get("checked_files") or [])
+            outcome = (
+                f"d_evg: accepted={str(accepted).lower()} reason={reason} "
+                f"before={before['total_findings']} after={after_count}"
             )
-            if not post_paths and after.get("gate_error"):
+            if not accepted:
                 try:
-                    post_paths = await self.gate_bridge.list_workspace_files(
-                        self.session
-                    )
+                    post_paths = sorted(await self.gate_bridge.list_workspace_files(self.session))
                 except (taskbridge.Cancelled, asyncio.CancelledError):
                     raise
-                except Exception:  # pylint: disable=broad-exception-caught
-                    post_paths = []
-            rb = await rollback_via_session(
-                self.session, snap, post_paths, allowed_roots=roots
-            )
+                except Exception:
+                    post_paths = None
+                rb = await rollback_via_session(self.session, snap, post_paths, allowed_roots=roots)
+                if rb["rollback_complete"]:
+                    try:
+                        remaining = await self.gate_bridge.list_workspace_files(self.session)
+                        if ({p: info[3] for p, info in remaining.items()}
+                                != {p: info[3] for p, info in inventory.items()}):
+                            rb["failures"].append("post_rollback_inventory_changed")
+                    except (taskbridge.Cancelled, asyncio.CancelledError):
+                        raise
+                    except Exception:
+                        rb["failures"].append("post_rollback_inventory_unavailable")
+                    rb["rollback_complete"] = not rb["failures"]
+                self.last_text = pre_repair_last_text
+                self.session.final_message = pre_repair_session_final
+                await self.session.log(
+                    f"{outcome} rollback=true rollback_complete={rb['rollback_complete']} "
+                    f"restored={len(rb['restored_files'])} "
+                    f"deleted_new={len(rb['deleted_new_files'])} failures={len(rb['failures'])}"
+                )
+                return final
+
+            await self.session.log(f"{outcome} rollback=false")
+            return repaired_final
+        except (taskbridge.Cancelled, asyncio.CancelledError):
             self.last_text = pre_repair_last_text
             self.session.final_message = pre_repair_session_final
-            await self.session.log(
-                f"d_evg: accepted=false reason={verdict['reason']} "
-                f"before={verdict['before_findings_count']} "
-                f"after={verdict['after_findings_count']} "
-                f"rollback=true rollback_complete={rb['rollback_complete']} "
-                f"restored={len(rb['restored_files'])} "
-                f"deleted_new={len(rb['deleted_new_files'])} "
-                f"failures={len(rb['failures'])}"
-            )
-            return pre_repair_final
-
-        await self.session.log(
-            f"d_evg: accepted=true reason={verdict['reason']} "
-            f"before={verdict['before_findings_count']} "
-            f"after={verdict['after_findings_count']} "
-            "rollback=false"
-        )
-        return repaired_final or pre_repair_final
+            await self.session.log("d_evg: accepted=false rollback=unattempted_cancelled")
+            raise
 
     async def _work(self, messages: list[dict[str, Any]]) -> str:
         wrap_up_prompted = False
@@ -494,7 +500,9 @@ class Agent:
                             "model context overflow; unrecoverable after stage 3 elision",
                         ) from exc
                     await self.session.log(
-                        f"non-retryable model error (status=400): {str(exc)[:200]}"
+                        "non-retryable model error (status=400)"
+                        if self.settings.enable_d_evg
+                        else f"non-retryable model error (status=400): {str(exc)[:200]}"
                     )
                     raise
 

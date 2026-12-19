@@ -389,8 +389,11 @@ def _entry_kind(path: Path) -> str:
     return "file" if stat.S_ISREG(info.st_mode) else "special"
 
 
-def _inventory(root: Path) -> dict[str, str]:
+def _inventory(root: Path, *, full_workspace: bool = False) -> dict[str, str]:
     """Inventory the visible workspace scope, skipping hidden entries and pruned directories."""
+    if full_workspace:
+        import snapshot
+        return snapshot._walk_inventory(root)
     records: dict[str, str] = {}
     pending = [root]
     while pending:
@@ -421,14 +424,15 @@ def _is_default_snapshot_root(root: Path) -> bool:
     return root == default.parent.resolve() / default.name
 
 
-def _relative_path(value: Any) -> Path:
+def _relative_path(value: Any, *, full_workspace: bool = False) -> Path:
     if (not isinstance(value, str) or "\0" in value
             or (os.name == "nt" and ("\\" in value or ":" in value))):
         raise ValueError("Invalid snapshot path")
     parts = value.split("/")
     is_reserved = getattr(os.path, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
     if any(
-        not part or part.startswith(".") or (os.name == "nt" and (
+        not part or part in (".", "..") or (not full_workspace and part.startswith("."))
+        or (os.name == "nt" and (
             part.endswith((" ", ".")) or is_reserved(part)
         ))
         for part in parts
@@ -558,8 +562,14 @@ def snapshot_episode_outputs(
     *,
     owner: str,
     initial_snapshot: dict[str, Any] | None = None,
+    full_workspace: bool = False,
 ) -> dict[str, Any]:
-    root = Path(workspace).resolve(strict=True)
+    if full_workspace:
+        import snapshot
+        root, = snapshot._normalize_roots([workspace])
+        snapshot._check_parents(Path(os.path.abspath(snapshot_dir)))
+    else:
+        root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
     if os.path.lexists(snap_root):
         raise FileExistsError(f"Snapshot directory already exists: {snap_root}")
@@ -570,7 +580,10 @@ def snapshot_episode_outputs(
     try:
         with _snapshot_directory(stage) as (directory, st, fd):
             _owner_marker(directory, owner, st).touch(exist_ok=False)
-            meta = _write_snapshot(root, directory, initial_snapshot, identity=[st.st_dev, st.st_ino])
+            meta = _write_snapshot(
+                root, directory, initial_snapshot,
+                identity=[st.st_dev, st.st_ino], full_workspace=full_workspace,
+            )
             if fd is None:
                 _make_tree_readonly(directory)
             else:
@@ -651,29 +664,43 @@ def snapshot_outputs(
 
 def _write_snapshot(
     root: Path, snap_root: Path, initial_snapshot: dict[str, Any] | None,
-    *, identity: list[int] | None = None,
+    *, identity: list[int] | None = None, full_workspace: bool = False,
 ) -> dict[str, Any]:
     files_dir = snap_root / "files"
     files_dir.mkdir()
 
-    pre_turn2_entries = _inventory(root)
+    pre_turn2_entries = _inventory(root, full_workspace=full_workspace)
     for relpath in pre_turn2_entries:
-        _relative_path(relpath)
-    manifest = build_workspace_manifest(root, initial_snapshot=initial_snapshot)
-    if not manifest["inventory_complete"]:
-        raise ValueError("Cannot snapshot an incomplete workspace inventory")
+        _relative_path(relpath, full_workspace=full_workspace)
+    if full_workspace:
+        import snapshot
+        remaining = snapshot.MAX_SNAPSHOT_TOTAL_BYTES
+        paths = sorted(rel for rel, kind in pre_turn2_entries.items() if kind == "file")
+    else:
+        manifest = build_workspace_manifest(root, initial_snapshot=initial_snapshot)
+        if not manifest["inventory_complete"]:
+            raise ValueError("Cannot snapshot an incomplete workspace inventory")
+        paths = [record["relpath"] for record in manifest["outputs"]]
 
     snapshotted: list[dict[str, Any]] = []
-    for record in manifest["outputs"]:
-        rel_p = record["relpath"]
-        relative = _relative_path(rel_p)
+    for rel_p in paths:
+        relative = _relative_path(rel_p, full_workspace=full_workspace)
         if pre_turn2_entries.get(rel_p) != "file":
             raise ValueError("Deliverable inventory changed before snapshot")
         src = _regular_path(root, relative)
         dest = files_dir / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        digest = _sha256_file(dest)
+        if full_workspace:
+            data = snapshot._read_regular_bounded(
+                src, min(snapshot.MAX_SNAPSHOT_FILE_BYTES, remaining)
+            )
+            with dest.open("xb") as handle:
+                handle.write(data)
+            remaining -= len(data)
+            digest = hashlib.sha256(data).hexdigest()
+        else:
+            shutil.copy2(src, dest)
+            digest = _sha256_file(dest)
         snapshotted.append({
             "relpath": rel_p,
             "size_bytes": dest.stat().st_size,
@@ -689,10 +716,10 @@ def _write_snapshot(
     }
     if identity is not None:
         meta["snapshot_identity"] = identity
-    (snap_root / "snapshot_meta.json").write_text(
-        json.dumps(meta, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    if full_workspace:
+        meta["full_workspace"] = True
+    with (snap_root / "snapshot_meta.json").open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
     return meta
 
 
@@ -718,10 +745,12 @@ def _load_snapshot(
     outputs = meta.get("snapshotted_outputs")
     if not isinstance(pre, dict) or not isinstance(outputs, list):
         raise ValueError("Missing snapshot inventory")
-    paths = {_relative_path(rel): kind for rel, kind in pre.items()}
+    full_workspace = meta.get("full_workspace") is True
+    paths = {_relative_path(rel, full_workspace=full_workspace): kind for rel, kind in pre.items()}
     if len(paths) != len(pre) or any(
         kind not in ("file", "directory", "link", "junction", "special")
-        or (kind in ("directory", "junction") and os.path.normcase(path.name) in PRUNE_DIRS)
+        or (not full_workspace and kind in ("directory", "junction")
+            and os.path.normcase(path.name) in PRUNE_DIRS)
         or any(parent.parts and paths.get(parent) != "directory" for parent in path.parents)
         for path, kind in paths.items()
     ):
@@ -730,7 +759,7 @@ def _load_snapshot(
     for item in outputs:
         if not isinstance(item, dict):
             raise ValueError("Invalid snapshot output")
-        relative = _relative_path(item.get("relpath"))
+        relative = _relative_path(item.get("relpath"), full_workspace=full_workspace)
         expected = item.get("sha256")
         if (paths.get(relative) != "file" or relative in restore
                 or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
@@ -740,6 +769,8 @@ def _load_snapshot(
         if src.stat().st_size != item["size_bytes"] or _sha256_file(src) != expected:
             raise ValueError("Snapshot output does not match its saved digest")
         restore[relative] = (src, expected)
+    if full_workspace and set(restore) != {path for path, kind in paths.items() if kind == "file"}:
+        raise ValueError("Snapshot does not cover the regular-file inventory")
     return meta, restore
 
 
@@ -747,7 +778,12 @@ def rollback_outputs(
     workspace: str | Path, snapshot_dir: str | Path, *, expected_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
-    root = Path(workspace).resolve(strict=True)
+    if expected_snapshot is not None and expected_snapshot.get("full_workspace") is True:
+        import snapshot
+        root, = snapshot._normalize_roots([workspace])
+        snapshot._check_parents(Path(os.path.abspath(snapshot_dir)))
+    else:
+        root = Path(workspace).resolve(strict=True)
     snap_root = _snapshot_root(root, snapshot_dir)
     if _is_default_snapshot_root(snap_root) or (
         expected_snapshot is not None and "snapshot_identity" in expected_snapshot
@@ -763,22 +799,28 @@ def _restore_outputs(
     root: Path, meta: dict[str, Any], restore: dict[Path, tuple[Path, str]]
 ) -> dict[str, Any]:
     pre = meta["pre_turn2_entries"]
-    paths = {_relative_path(rel) for rel in pre}
+    full_workspace = meta.get("full_workspace") is True
+    if full_workspace:
+        import snapshot
+    paths = {_relative_path(rel, full_workspace=full_workspace) for rel in pre}
 
-    now = [(rel, _relative_path(rel), kind) for rel, kind in sorted(_inventory(root).items(), reverse=True)]
+    now = [(rel, _relative_path(rel, full_workspace=full_workspace), kind)
+           for rel, kind in sorted(_inventory(root, full_workspace=full_workspace).items(), reverse=True)]
     failures: list[str] = []
     blocked: set[Path] = set()
     existing_directories: set[Path] = set()
     for relative in restore:
+        if full_workspace:
+            continue
         try:
             for parent in reversed(relative.parents):
                 if parent.parts and (
                     _entry_kind(root / parent) != "directory"
-                    or os.path.normcase(parent.name) in PRUNE_DIRS
+                    or (not full_workspace and os.path.normcase(parent.name) in PRUNE_DIRS)
                 ):
                     raise ValueError("Deliverable parent is not a visible regular directory")
             if _entry_kind(root / relative) in ("directory", "junction"):
-                if os.path.normcase(relative.name) in PRUNE_DIRS:
+                if not full_workspace and os.path.normcase(relative.name) in PRUNE_DIRS:
                     raise ValueError("Deliverable path is pruned")
                 existing_directories.add(relative)
         except FileNotFoundError:
@@ -789,16 +831,18 @@ def _restore_outputs(
 
     deleted_new_files: list[str] = []
     for rel_p, relative, kind in now:
-        if relative not in paths:
+        if relative not in paths or (full_workspace and pre[rel_p] == "directory" and kind != "directory"):
             path = root / relative
             try:
+                if full_workspace:
+                    snapshot._check_parents(path)
                 if kind in ("directory", "junction"):
                     path.rmdir()
                 else:
                     path.unlink()
                 if kind != "directory":
                     deleted_new_files.append(rel_p)
-            except OSError:
+            except (OSError, ValueError):
                 failures.append(rel_p)
 
     restored_files: list[dict[str, Any]] = []
@@ -808,11 +852,23 @@ def _restore_outputs(
         dst = root / relative
         pending = None
         try:
+            if full_workspace:
+                for parent in reversed(dst.parents):
+                    if parent == root or root in parent.parents:
+                        try:
+                            kind = _entry_kind(parent)
+                        except FileNotFoundError:
+                            parent.mkdir()
+                            continue
+                        if kind != "directory":
+                            raise ValueError("invalid restore parent")
+                snapshot._check_parents(dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
                 pending = Path(handle.name)
             shutil.copyfile(src, pending)
-            if relative in existing_directories:
+            if (full_workspace and os.path.lexists(dst)
+                    and _entry_kind(dst) in ("directory", "junction")) or relative in existing_directories:
                 dst.rmdir()
             os.replace(pending, dst)
             pending = None
@@ -833,7 +889,7 @@ def _restore_outputs(
             "sha256_match": actual_sha == expected_sha,
         })
 
-    final = _inventory(root)
+    final = _inventory(root, full_workspace=full_workspace)
     failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
     all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)
     return {
