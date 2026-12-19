@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-3 formula-cache checks and root rollback).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 repair admission checks).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -10,7 +10,7 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (19 Dec 2026)
+## Status (20 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
@@ -33,7 +33,8 @@ Issues; each work item below becomes one Issue when it starts.
   merged), **PR-3** (shared `D-EVG` `.xlsx` verification gate and byte-exact
   snapshot/rollback wired behind default-OFF `HARNESS_D_EVG` and ACP
   `--mode d_evg`), and **PR-4** (`CC-EVG` cold-context executable verifier
-  behind flags).
+  behind flags). PR-3 repair admission preserves formula caches and rejects
+  malformed CSV/TSV output in both runtimes.
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
@@ -493,3 +494,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-3 [checks explicitly cited hidden ZIP members and recovers rollback access per subtree](competition-notes.md#opt-in-harness-features).
 - 2026-12-20: Wave 20 PR-3 [rejects unverified formula repairs, counts cited
   hidden ZIP content, and restores absent workspace roots](competition-notes.md#opt-in-harness-features).
+- 2026-12-20: Wave 20 PR-3 [preserves verified formula caches, rejects malformed
+  CSV/TSV quotes, and requires complete quoted citations](competition-notes.md#opt-in-harness-features).
+  [ACP](../tools/acp/README.md) keeps readiness checks in legacy modes.

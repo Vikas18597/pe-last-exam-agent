@@ -444,10 +444,8 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
                     workdir, args[0], owner=d['owner'], initial_snapshot=initial,
                     full_workspace=d['d_evg_mode'],
                 )
-            elif action == 'manifest':
-                receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
             else:
-                raise ValueError(f'Unsupported container check: {action}')
+                receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
             print(json.dumps(receipt))
 """
 
@@ -461,12 +459,14 @@ def _run_container_check(
     *args: str,
     **payload: Any,
 ) -> subprocess.CompletedProcess[str]:
-    if action == "manifest":
+    if action in ("readiness", "manifest"):
         valid_backup = host_backup.keys() == _BACKUP_NAMES
     elif action == "d_evg":
         valid_backup = host_backup.keys() == _D_EVG_BACKUP_NAMES
-    else:
+    elif action in ("snapshot", "rollback", "cleanup"):
         valid_backup = host_backup.keys() in (_BACKUP_NAMES, _D_EVG_BACKUP_NAMES)
+    else:
+        raise ValueError(f"Unsupported container check: {action}")
     if not valid_backup:
         raise ValueError("Container helper backup is incomplete")
     d_evg_mode = host_backup.keys() == _D_EVG_BACKUP_NAMES

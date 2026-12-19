@@ -1085,8 +1085,9 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             session = _DiskSession(root)
             bridge = PreExitGateBridge()
+            before = await bridge.list_workspace_files(session, roots=["/app"])
             snap = await snapshot_via_session(
-                session, [], allowed_roots=["/app"], pre_repair_inventory={},
+                session, [], allowed_roots=["/app"], pre_repair_inventory=before,
             )
             for index in range(30):
                 try:
@@ -1104,7 +1105,9 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 session, snap, allowed_roots=["/app"], on_mutation=dispatched,
             )
             self.assertTrue(result["rollback_complete"], result)
+            self.assertTrue(root.is_dir())
             self.assertEqual(list(root.iterdir()), [])
+            self.assertEqual(await bridge.list_workspace_files(session, roots=["/app"]), before)
 
     async def test_snapshot_stops_mid_capture_at_shared_deadline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1436,18 +1439,48 @@ class DEvgUnitTests(unittest.TestCase):
             self.assertEqual(inspect(_valid_xlsx_bytes(), "")["findings"],
                              [f"INVALID_ZIP: {path} (empty archive)"])
 
-    def test_unclosed_archive_citation_does_not_consume_later_lines(self) -> None:
+    def test_unclosed_archive_citation_does_not_consume_later_citations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bundle.zip"
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("report.xlsx", _valid_xlsx_bytes())
-            for member in ("report.xlsx", "missing.xlsx"):
-                with self.subTest(member=member):
-                    reply = f"See `{path}::{member}\nThen read `these notes`."
-                    result = d_evg.inspect_deliverables_extended([tmp], final_reply=reply)
-                    self.assertEqual(result["findings"], [] if member == "report.xlsx" else [
-                        f"MISSING_OR_EMPTY: {path}::{member}",
-                    ])
+            for quote in ("`", "'", '"'):
+                start = f"See {quote}{path}::ignored.xlsx"
+                later = f"{path}::missing.xlsx"
+                for separator, later_quote in ((" and ", quote), (" and ", ""), ("\nSee ", quote)):
+                    with self.subTest(quote=quote, separator=separator, later_quote=later_quote):
+                        reply = f"{start}{separator}{later_quote}{later}{later_quote}."
+                        result = d_evg.inspect_deliverables_extended([tmp], final_reply=reply)
+                        self.assertEqual(result["findings"], [f"MISSING_OR_EMPTY: {later}"])
+
+    def test_malformed_csv_and_tsv_quotes_cannot_count_as_repair(self) -> None:
+        for extension, sep in (("csv", ","), ("tsv", "\t")):
+            for nested in (False, True):
+                with self.subTest(extension=extension, nested=nested), tempfile.TemporaryDirectory() as tmp:
+                    name = f"results.{extension}"
+                    path = Path(tmp) / ("bundle.zip" if nested else name)
+
+                    def inspect(text):
+                        if nested:
+                            with zipfile.ZipFile(path, "w") as archive:
+                                archive.writestr(name, text)
+                        else:
+                            path.write_bytes(text.encode("utf-8"))
+                        return d_evg.inspect_deliverables_extended([tmp])
+
+                    header = f"x{sep}y\n"
+                    before = inspect(f"{header}1{sep}tbd\n2{sep}tbd\n")
+                    self.assertEqual(before["total_findings"], 2)
+                    for malformed in (f'"fixed\n2{sep}3\n', 'fi"x"ed', '"fixed"extra'):
+                        with self.subTest(malformed=malformed):
+                            after = inspect(f"{header}1{sep}{malformed}\n")
+                            label = f"{path}::{name}" if nested else str(path)
+                            self.assertEqual(after["total_findings"], 1)
+                            self.assertTrue(after["findings"][0].startswith(f"CSV_DEFECT: {label} (parse error:"))
+                            self.assertTrue(d_evg.compare_repair_outcome(before, after)["should_rollback"])
+                    valid = inspect(f'{header}1{sep}"fixed ""quoted""{sep}text\r\ncontinued"\r\n2{sep}3\r\n')
+                    self.assertEqual(valid["findings"], [])
+                    self.assertTrue(d_evg.compare_repair_outcome(before, valid)["accepted"])
 
     def test_typed_cell_values_and_strings_reject_unexpected_children(self) -> None:
         raw = _build_xlsx_bytes(
@@ -2491,10 +2524,21 @@ class DEvgUnitTests(unittest.TestCase):
 
 
 class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
-    async def test_formula_repair_requires_a_cache_for_still_present_error_formulas(self) -> None:
+    async def test_formula_repair_preserves_caches_for_surviving_formulas(self) -> None:
+        valid = {"v": "200"}
+        cases = (
+            ({}, valid, False),
+            ({"v": ""}, valid, False),
+            ({"v": "50"}, {}, False),
+            ({"v": "50"}, {"v": ""}, False),
+            ({"t": "str"}, valid, False),
+            ({"t": "str", "v": ""}, valid, True),
+            ({"v": "50"}, valid, True),
+        )
         for nested in (False, True):
-            for cache in ({}, {"v": ""}, {"v": "50"}):
-                with self.subTest(nested=nested, cache=cache), tempfile.TemporaryDirectory() as tmp:
+            for repaired_cache, sibling_cache, accepted in cases:
+                with self.subTest(nested=nested, repaired_cache=repaired_cache,
+                                  sibling_cache=sibling_cache), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     artifact = root / ("bundle.zip" if nested else "calc.xlsx")
 
@@ -2510,12 +2554,16 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                         command = f"WRITE_B64 /app/{artifact.name} " + base64.b64encode(data).decode("ascii")
                         return make_tool_reply([("write", "bash", {"command": command})])
 
-                    accepted = cache == {"v": "50"}
-                    original = wrap(_div0_xlsx_bytes())
-                    repair = wrap(_build_xlsx_bytes([("Sheet1", [
-                        [{"ref": "B1", "v": "100"}],
-                        [{"ref": "B2", "f": "B1/2" if accepted else "B1/0", **cache}],
-                    ])]))
+                    def book(formula, cache, sibling):
+                        return wrap(_build_xlsx_bytes([("Sheet1", [
+                            [{"ref": "B1", "v": "100"}],
+                            [{"ref": "B2", "f": formula, **cache},
+                             {"ref": "C2", "f": "B1*2", **sibling}],
+                        ])]))
+
+                    original = book("B1/0", {"t": "e", "v": "#DIV/0!"}, valid)
+                    formula = 'IFERROR(B1/0,"")' if repaired_cache.get("t") == "str" else "B1/2"
+                    repair = book(formula, repaired_cache, sibling_cache)
                     client = ScriptedModelClient([
                         write(original), make_text_reply("Original summary"),
                         write(repair), make_text_reply("Repair summary"),
@@ -3483,6 +3531,10 @@ exec(compile(script, '<container-check>', 'exec'),
                         }
                         if not enabled:
                             expected.add(".fm_w16_initial_snapshot.json")
+                            readiness = acp_driver.run_container_readiness(
+                                "tb", "tc", str(workspace), tool_calls=0, host_backup=info["_host_backup"],
+                            )
+                            self.assertTrue(readiness["passed"])
                             (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
                             manifest = acp_driver.run_container_manifest(
                                 "tb", "tc", str(workspace), host_backup=info["_host_backup"],
@@ -3492,6 +3544,10 @@ exec(compile(script, '<container-check>', 'exec'),
                             (workspace / "calc.xlsx").unlink()
                         private = set()
                         if enabled:
+                            with self.assertRaisesRegex(ValueError, "helper backup is incomplete"):
+                                acp_driver.run_container_readiness(
+                                    "tb", "tc", str(workspace), tool_calls=0, host_backup=info["_host_backup"],
+                                )
                             private = {"d_evg.py", "snapshot.py"}
                             for name in private:
                                 self.assertEqual(

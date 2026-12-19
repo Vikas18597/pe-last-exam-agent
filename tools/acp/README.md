@@ -45,7 +45,7 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
   repair when concrete defects exist and remaining time is at least 180 s,
   binds the inspected files to a full-workspace snapshot without capturing
-  the legacy manifest. It
+  the legacy manifest or running legacy readiness checks. It
   validates post-Turn-2 outcomes with `d_evg.compare_repair_outcome`,
   and input preservation; rolls back byte-for-byte on rejection;
   and records a

@@ -294,7 +294,7 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     unreadable = set()
     present_sheets = set()
     populated_sheets = set()
-    formula_errors = set()
+    cached_formulas = set()
     uncached_formulas = set()
     invalid = None
     unverified = None
@@ -536,9 +536,9 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                                 ("XLSX_DEFECT", sname, cell_ref, issue),
                             ))
                         if "f" in children:
-                            if cell_type == "e" or value.upper() in EXCEL_ERROR_VALUES:
-                                formula_errors.add((*identity, cell_ref))
-                            elif not raw_value.strip():
+                            if "v" in children and (cell_type == "str" or raw_value.strip()):
+                                cached_formulas.add((*identity, cell_ref))
+                            else:
                                 uncached_formulas.add((*identity, cell_ref))
 
                 return populated_cells
@@ -591,7 +591,7 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     if unverified is not None:
         findings.append((f"UNVERIFIED_XLSX: {label} ({unverified})",
                          ("UNVERIFIED_XLSX", unverified)))
-    return findings, unreadable, present_sheets, populated_sheets, verified, formula_errors, uncached_formulas
+    return findings, unreadable, present_sheets, populated_sheets, verified, cached_formulas, uncached_formulas
 
 
 def _structured_issues(raw, label, ext, templates):
@@ -658,8 +658,19 @@ def _json_children(items, location, display):
 def _csv_issues(raw, label, delimiter, templates):
     findings = []
     try:
-        rows = [r for r in csv.reader(io.StringIO(raw.decode("utf-8-sig")), delimiter=delimiter)
-                if any(c.strip() for c in r)]
+        text = raw.decode("utf-8-sig")
+        if '"' in text:
+            field = re.compile(rf'(?:"(?:[^"]++|"")*+"|[^{delimiter}"\r\n]*+)(?:[{delimiter}\r\n]|\Z)')
+            pos = 0
+            while pos < len(text):
+                match = field.match(text, pos)
+                if match is None:
+                    raise csv.Error("malformed quoting")
+                pos = match.end()
+        rows = [
+            row for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+            if any(cell.strip() for cell in row)
+        ]
     except (ValueError, csv.Error) as exc:
         return [(f"CSV_DEFECT: {label} (parse error: {exc})", ("CSV_PARSE", str(exc)))], True
     if len(rows) < 2:
@@ -794,8 +805,8 @@ def _citations(final_reply: str, roots: Sequence[str]) -> set[tuple[str, str]]:
     }
     prefix = "|".join(sorted(prefixes, key=lambda item: (-len(item), item)))
     pattern = re.compile(
-        rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^\r\n])+)(?P=quote)"""
-        rf"""|(?<![\w./\\])(?P<bare>(?:{prefix})[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{{1,8}})"""
+        rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^\r\n])+)(?P=quote)(?![\w/\\])"""
+        rf"""|(?<![\w./\\`'"])(?P<bare>(?:{prefix})[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{{1,8}})"""
     )
     citations = set()
     for match in pattern.finditer(final_reply):
@@ -966,7 +977,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     present_sheets = []
     populated_sheets = []
     readable_workbook_parts = []
-    formula_errors = []
+    cached_formulas = []
     uncached_formulas = []
 
     def record(path, member, text, identity):
@@ -980,12 +991,12 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         if path is not None:
             defective_files.add(path)
 
-    def track_workbook(path, member, unreadable, present, populated, readable, errors, uncached):
+    def track_workbook(path, member, unreadable, present, populated, readable, cached, uncached):
         unreadable_workbook_parts.extend([path, member, part] for part in sorted(unreadable))
         present_sheets.extend([path, member, *sheet] for sheet in sorted(present))
         populated_sheets.extend([path, member, *sheet] for sheet in sorted(populated))
         readable_workbook_parts.extend([path, member, part] for part in sorted(readable))
-        formula_errors.extend([path, member, *cell] for cell in sorted(errors))
+        cached_formulas.extend([path, member, *cell] for cell in sorted(cached))
         uncached_formulas.extend([path, member, *cell] for cell in sorted(uncached))
 
     def missing(path, member=None):
@@ -1083,7 +1094,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "inspected_archive_members": inspected_archive_members,
         "present_sheets": present_sheets,
         "populated_sheets": populated_sheets,
-        "formula_errors": formula_errors,
+        "cached_formulas": cached_formulas,
         "uncached_formulas": uncached_formulas,
         "invalid_archive_members": invalid_archive_members,
         "clean_archive_members": clean_archive_members,
@@ -1165,7 +1176,7 @@ def compare_repair_outcome(
     }
     before_defects = Counter(before_result.get("defect_counts", {}))
     after_defects = Counter(after_result.get("defect_counts", {}))
-    lost_formula_caches = set(map(tuple, before_result.get("formula_errors", ()))) & set(
+    lost_formula_caches = set(map(tuple, before_result.get("cached_formulas", ()))) & set(
         map(tuple, after_result.get("uncached_formulas", ()))
     )
     accepted = False
