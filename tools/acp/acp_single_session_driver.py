@@ -473,9 +473,7 @@ def _run_container_check(
     helper_names = _BACKUP_NAMES
     if action == "d_evg":
         helper_names = _D_EVG_BACKUP_NAMES
-    elif (action == "snapshot" and d_evg_mode) or (
-        action == "rollback" and payload["expected_snapshot"].get("full_workspace") is True
-    ):
+    elif d_evg_mode and action in ("snapshot", "rollback"):
         helper_names = _BACKUP_NAMES | {"snapshot.py"}
     helpers = {name: encoded for name, encoded in host_backup.items() if name in helper_names}
     return _docker_exec_in_task(

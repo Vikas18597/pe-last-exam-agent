@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import posixpath
@@ -15,7 +16,9 @@ import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness import d_evg, pre_exit_gate
-from harness.snapshot import RELAY_MAX_ARG_BYTES, _PATH_SCRIPT, _is_directory_record
+from harness.snapshot import (
+    RELAY_MAX_ARG_BYTES, _PATH_SCRIPT, _inventory_children, _is_directory_record, _with_directory_access,
+)
 import protocol
 import taskbridge
 
@@ -39,7 +42,9 @@ class _WorkspaceReadError(RuntimeError):
     """Raised when one workspace file cannot be transferred for inspection."""
 
 
-_PROBE = _PATH_SCRIPT + """
+_PROBE = _PATH_SCRIPT + "\n" + "\n".join(
+    inspect.getsource(fn) for fn in (_inventory_children, _with_directory_access)
+) + """
 import json, os, stat, sys
 req = json.loads(sys.argv[1])
 offset = req["offset"]
@@ -47,6 +52,7 @@ limit = req["limit"]
 prune = set(req["prune"])
 strict = req.get("strict", False)
 full = req.get("full", False)
+rollback = req.get("rollback", False)
 def fail(exc):
     raise exc
 def stat_entry(fp):
@@ -86,26 +92,40 @@ def stream():
         active_roots += 1
         if full:
             yield ("w", root)
+            pending = [Path(root)]
+            while pending:
+                directory = pending.pop()
+                try:
+                    children = (_with_directory_access(directory, _inventory_children, directory)
+                                if rollback else _inventory_children(directory))
+                except OSError:
+                    if not rollback:
+                        raise
+                    yield ("e", str(directory))
+                    continue
+                subdirs = []
+                for child in children:
+                    try:
+                        is_directory = _entry_kind(child) == "directory"
+                    except OSError:
+                        if not rollback:
+                            raise
+                        yield ("e", str(child))
+                        continue
+                    if is_directory:
+                        subdirs.append(child)
+                    yield ("w", str(child))
+                pending.extend(reversed(subdirs))
+            continue
         for dp, dns, fns in os.walk(root, onerror=fail):
             if strict:
                 _check_parents(Path(dp))
                 if _entry_kind(Path(dp)) != "directory":
                     raise ValueError("invalid workspace directory")
-            if full:
-                kept = []
-                for d in sorted(dns):
-                    if d == ".git":
-                        continue
-                    fp = os.path.join(dp, d)
-                    if _entry_kind(Path(fp)) == "directory":
-                        kept.append(d)
-                    yield ("w", fp)
-                dns[:] = kept
-            else:
-                dns[:] = sorted(d for d in dns if d not in prune and not d.startswith(".")
-                                and (not strict or _entry_kind(Path(dp) / d) == "directory"))
+            dns[:] = sorted(d for d in dns if d not in prune and not d.startswith(".")
+                            and (not strict or _entry_kind(Path(dp) / d) == "directory"))
             for fn in sorted(fns):
-                if (full and fn != ".git") or not fn.startswith("."):
+                if not fn.startswith("."):
                     yield ("w", os.path.join(dp, fn))
     if strict and not active_roots:
         raise ValueError("workspace roots are unavailable")
@@ -122,7 +142,12 @@ for kind, fp in stream():
     if idx < offset:
         idx += 1
         continue
-    item = [kind, fp, stat_entry(fp)]
+    try:
+        item = [kind, fp, None if kind == "e" else stat_entry(fp)]
+    except OSError:
+        if not rollback:
+            raise
+        item = ["e", fp, None]
     item_bytes = len(json.dumps(item).encode("utf-8")) + 2
     if size + item_bytes > limit:
         if not entries:
@@ -501,6 +526,7 @@ class PreExitGateBridge:
         *,
         strict: bool = False,
         full: bool = False,
+        rollback_failures: list[str] | None = None,
     ) -> tuple[list[str], dict[str, list[Any]]]:
         walked: list[str] = []
         files: dict[str, list[Any]] = {}
@@ -520,6 +546,7 @@ class PreExitGateBridge:
                     "limit": page_limit,
                     "strict": strict,
                     "full": full,
+                    "rollback": rollback_failures is not None,
                 },
                 deadline,
                 timeout_sec,
@@ -540,12 +567,15 @@ class PreExitGateBridge:
                 if (
                     not isinstance(item, list)
                     or len(item) != 3
-                    or item[0] not in ("w", "c")
                     or not isinstance(item[1], str)
-                    or (item[2] is not None and not _is_valid_stat_info(item[2], full))
                 ):
                     raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
                 kind, fp, info = item
+                if kind == "e" and rollback_failures is not None and info is None:
+                    rollback_failures.append(fp)
+                    continue
+                if kind not in ("w", "c") or (info is not None and not _is_valid_stat_info(info, full)):
+                    raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
                 if kind == "w":
                     walked.append(fp)
                 if info is not None:
@@ -872,13 +902,17 @@ class PreExitGateBridge:
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
         *,
         deadline: float | None = None,
+        roots: list[str] | None = None,
+        rollback_failures: list[str] | None = None,
     ) -> dict[str, str]:
-        """Returns a complete workspace inventory across the allowed roots."""
-        roots = list(_roots_for(getattr(session, "workdir", None)))
+        """Returns the workspace inventory, recording skipped subtrees during rollback."""
+        if roots is None:
+            roots = list(_roots_for(getattr(session, "workdir", None)))
         gate_deadline = asyncio.get_running_loop().time() + timeout_sec
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         walked, files = await self._collect_metadata(
             session, roots, [], deadline, timeout_sec, strict=True, full=True,
+            rollback_failures=rollback_failures,
         )
         if set(walked) != files.keys():
             raise RuntimeError("workspace inventory is incomplete")

@@ -398,7 +398,9 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   them. Reinspection includes exact paths and explicit
   `archive.zip::member` references under the configured workspace root from
   both summaries, distinguishing unreadable archives from confirmed missing
-  members and preserving spaces and colons in quoted POSIX paths. A citation
+  members and preserving spaces and colons in quoted POSIX paths. Explicitly
+  cited hidden members receive the same bounded content checks as visible
+  members in the [shared verifier](../harness/d_evg.py). A citation
   does not turn an unchanged input or a pre-existing hidden input into a deliverable.
   The comparison uses exact defect
   locations and occurrence counts, independent of the prompt display limit. On rejection it
@@ -406,6 +408,9 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   possible. It restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
   symlinks in container file operations, then compares complete inventories.
+  [Rollback](../harness/snapshot.py) retries permission-denied operations with
+  temporary owner access and continues restoring accessible siblings if a
+  subtree cannot be recovered.
   If evaluator cancellation prevents further file RPCs,
   Stage-2 returns the pre-repair summary and logs whether rollback was
   unattempted, interrupted, or completed but unverified instead of claiming

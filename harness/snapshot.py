@@ -187,6 +187,22 @@ def _set_directory_mode(path: Path, mode: int | None = None):
                 os.chmod(name, desired)
 
 
+def _with_directory_access(directory, operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except PermissionError:
+        _set_directory_mode(directory)
+        return operation(*args, **kwargs)
+
+
+def _inventory_children(directory):
+    with _parent_directory(directory / ".inventory") as (_, fd):
+        if fd is not None:
+            os.stat(".", dir_fd=fd)
+        names = os.listdir(directory if fd is None else fd)
+    return [directory / name for name in sorted(names) if os.path.normcase(name) != ".git"]
+
+
 def _is_directory_record(entry: str) -> bool:
     if not isinstance(entry, str):
         return False
@@ -370,20 +386,34 @@ def _match_root_and_check_regular(
     return matched_root, rel, leaf
 
 
-def _walk_inventory(root: Path) -> dict[str, str]:
+def _walk_inventory(
+    root: Path, *, failures: list[str] | None = None, recover: bool = False,
+) -> dict[str, str]:
     """Returns the workspace inventory (excluding .git) without following links."""
     records = {".": _entry_record(root)}
     stack: list[Path] = [root]
     while stack:
         current = stack.pop()
-        _check_parents(current)
-        if _entry_kind(current) != "directory":
-            raise ValueError("workspace directory changed during inventory")
-        for child in sorted(current.iterdir(), key=lambda p: p.name):
-            if os.path.normcase(child.name) == ".git":
-                continue
-            kind = _entry_record(child)
+        try:
+            _check_parents(current)
+            if _entry_kind(current) != "directory":
+                raise ValueError("workspace directory changed during inventory")
+            children = (_with_directory_access(current, _inventory_children, current)
+                        if recover else _inventory_children(current))
+        except OSError:
+            if failures is None:
+                raise
+            failures.append(current.relative_to(root).as_posix())
+            continue
+        for child in children:
             rel = child.relative_to(root).as_posix()
+            try:
+                kind = _entry_record(child)
+            except OSError:
+                if failures is None:
+                    raise
+                failures.append(rel)
+                continue
             records[rel] = kind
             if _is_directory_record(kind):
                 stack.append(child)
@@ -489,17 +519,23 @@ async def snapshot_via_session(
 
 _SESSION_FILES = _PATH_SCRIPT + "\nimport base64, hashlib, json, sys, uuid\n" + "\n".join(
     inspect.getsource(fn)
-    for fn in (_workspace_root_path, _prepare_workspace_root, _walk_inventory,
+    for fn in (_workspace_root_path, _prepare_workspace_root, _with_directory_access,
                _ensure_directory, _remove_entry,
                _create_regular, _replace_leaf, _pending_name,
                _regular_matches, _restore_link)
 ) + """
+def open_chunk(path, req):
+    with _parent_directory(path) as (name, fd):
+        pending = _pending_name(path, req["token"], fd)
+        return _open_leaf(pending, fd, writable=True) if req["offset"] else _create_regular(pending, fd)
+
 req = json.loads(sys.argv[1])
 if req["op"] == "unlink":
     removed = []
     for raw, kind in req["entries"].items():
+        path = Path(raw)
         try:
-            _remove_entry(Path(raw), kind)
+            _with_directory_access(path.parent, _remove_entry, path, kind)
         except (OSError, ValueError):
             continue
         removed.append(raw)
@@ -507,7 +543,7 @@ if req["op"] == "unlink":
 else:
     path = Path(req["path"])
     if req["op"] == "mkdir":
-        _ensure_directory(path)
+        _with_directory_access(path.parent, _ensure_directory, path)
         _set_directory_mode(path)
         print("{}")
     elif req["op"] == "prepare_root":
@@ -519,7 +555,7 @@ else:
     elif req["op"] == "entry":
         print(json.dumps({"entry": _entry_record(path)}))
     elif req["op"] == "restore_link":
-        _restore_link(path, req["entry"])
+        _with_directory_access(path.parent, _restore_link, path, req["entry"])
         print("{}")
     elif req["op"] == "matches":
         print(json.dumps({"matches": _regular_matches(path, req["sha256"], req["size"], req["mode"])}))
@@ -534,21 +570,20 @@ else:
             if identity != _file_version(os.fstat(handle.fileno())):
                 raise ValueError("file changed during read")
             print(json.dumps({"identity": identity, "data": base64.b64encode(raw).decode("ascii")}))
+    elif req["op"] == "write":
+        with _with_directory_access(path.parent, open_chunk, path, req) as handle:
+            offset = req["offset"]
+            st = os.fstat(handle.fileno())
+            identity = [st.st_dev, st.st_ino]
+            if st.st_size != offset or (offset and req["identity"] != identity):
+                raise ValueError("restore staging size changed")
+            handle.seek(offset)
+            handle.write(base64.b64decode(req["data"], validate=True))
+        print(json.dumps({"identity": identity}))
     else:
         with _parent_directory(path) as (name, fd):
             pending = _pending_name(path, req["token"], fd)
-            if req["op"] == "write":
-                offset = req["offset"]
-                handle = _open_leaf(pending, fd, writable=True) if offset else _create_regular(pending, fd)
-                with handle:
-                    st = os.fstat(handle.fileno())
-                    identity = [st.st_dev, st.st_ino]
-                    if st.st_size != offset or (offset and req["identity"] != identity):
-                        raise ValueError("restore staging size changed")
-                    handle.seek(offset)
-                    handle.write(base64.b64decode(req["data"], validate=True))
-                print(json.dumps({"identity": identity}))
-            elif req["op"] == "finish":
+            if req["op"] == "finish":
                 actual = _replace_leaf(pending, name, fd, req["sha256"], req["size"], req["mode"], req["identity"])
                 print(json.dumps({"sha256": actual}))
             elif req["op"] == "discard":
@@ -679,7 +714,12 @@ async def rollback_via_session(
     try:
         from harness.gate_bridge import PreExitGateBridge
 
-        post_inventory = await PreExitGateBridge().list_workspace_files(session)
+        post_inventory = await PreExitGateBridge().list_workspace_files(
+            session,
+            roots=sorted({_validate_posix_session_path(root, allowed_roots, allow_root=True)
+                          for root in allowed_roots}),
+            rollback_failures=failures,
+        )
     except Exception as exc:
         if _is_cancelled_exc(exc):
             raise
@@ -699,12 +739,6 @@ async def rollback_via_session(
             else:
                 new_paths[norm] = kind.partition(":")[0]
 
-    async def ensure_directory_writable(path: str) -> None:
-        await _session_file_command(
-            session, {"op": "directory_mode", "path": path, "mode": None},
-            on_dispatch=on_mutation,
-        )
-
     batches: list[dict[str, str]] = []
     batch: dict[str, str] = {}
     size = 0
@@ -719,8 +753,6 @@ async def rollback_via_session(
         batches.append(batch)
     for batch in batches:
         try:
-            for parent in sorted({posixpath.dirname(path) for path in batch} - {""}):
-                await ensure_directory_writable(parent)
             receipt = await _session_file_command(
                 session, {"op": "unlink", "entries": batch}, on_dispatch=on_mutation,
             )
@@ -750,7 +782,6 @@ async def rollback_via_session(
         if entry.startswith("link:") and post_inventory.get(path) != entry:
             try:
                 _validate_posix_session_path(path, allowed_roots)
-                await ensure_directory_writable(posixpath.dirname(path))
                 await _session_file_command(
                     session, {"op": "restore_link", "path": path, "entry": entry},
                     on_dispatch=on_mutation,
@@ -786,7 +817,6 @@ async def rollback_via_session(
             if match["matches"] is True:
                 actual_sha = expected_sha
             else:
-                await ensure_directory_writable(posixpath.dirname(fp))
                 for offset in range(0, max(1, len(raw_bytes)), _SESSION_CHUNK_BYTES):
                     written = await _session_file_command(session, {
                         **request, "op": "write", "offset": offset,

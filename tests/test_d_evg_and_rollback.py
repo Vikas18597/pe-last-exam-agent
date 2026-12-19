@@ -254,8 +254,43 @@ def _deny_edited_file_read(name, edited_size):
     return open_file
 
 
+@contextmanager
+def _enforce_directory_permissions():
+    import os
+    from contextlib import ExitStack
+    from pathlib import Path
+    from unittest.mock import patch
+
+    real_open, real_chmod = os.open, os.chmod
+
+    def open_path(path, flags, *args, dir_fd=None):
+        if flags & os.O_DIRECTORY and Path(path).name in ("blocked", "sealed"):
+            if os.stat(path, dir_fd=dir_fd).st_mode & 0o500 != 0o500:
+                raise PermissionError(path)
+        return real_open(path, flags, *args, dir_fd=dir_fd)
+
+    def chmod(path, mode, **kwargs):
+        if Path(path).name in ("sealed", "sealed-parent"):
+            raise PermissionError(path)
+        return real_chmod(path, mode, **kwargs)
+
+    def check_write(operation):
+        def mutate(path, *args, dir_fd=None, **kwargs):
+            if dir_fd is not None and os.fstat(dir_fd).st_mode & 0o300 != 0o300:
+                raise PermissionError(path)
+            return operation(path, *args, dir_fd=dir_fd, **kwargs)
+        return mutate
+
+    with ExitStack() as stack:
+        for name, operation in (("open", open_path), ("chmod", chmod),
+                                ("mkdir", check_write(os.mkdir)), ("unlink", check_write(os.unlink))):
+            stack.enter_context(patch.object(os, name, operation))
+        yield
+
+
 def _run_gate_command_in_workspace(
     cmd: str, cwd: Path, workdir: str = "/app", *, deny_read=None, deny_chmod=False,
+    enforce_modes=False,
 ) -> dict[str, Any]:
     """Execute read-only gate probe/chunk command mapping `/app` -> `cwd` and `/workspace` -> absent dir."""
     argv = shlex.split(cmd.split(" && ", 1)[1])
@@ -317,9 +352,16 @@ exec(compile(program, "<container-probe>", "exec"))
             "import os\n" + inspect.getsource(_deny_edited_file_read)
             + f"\nos.open = _deny_edited_file_read(*{deny_read!r})\n" + program
         )
+    if enforce_modes:
+        program = (
+            "from contextlib import contextmanager\n"
+            + inspect.getsource(_enforce_directory_permissions)
+            + "\nwith _enforce_directory_permissions():\n"
+            + "\n".join(f"    {line}" for line in program.splitlines())
+        )
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-c", runner,
-         "deny_chmod" if deny_chmod else "mutating" if request.get("op") in (
+         "deny_chmod" if deny_chmod else "mutating" if request.get("rollback") or request.get("op") in (
              "directory_mode", "mkdir", "prepare_root", "unlink", "write", "finish",
              "discard", "restore_link",
          )
@@ -491,6 +533,13 @@ class _DiskSession:
         return self.workspace.joinpath(*PurePosixPath(path).relative_to(self.workdir).parts).read_bytes()
 
 
+class _PermissionSession(_DiskSession):
+    async def exec(self, command, timeout_sec=30):
+        return _run_gate_command_in_workspace(
+            command, self.workspace, self.workdir, enforce_modes=True,
+        )
+
+
 class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_cited_hidden_input_is_not_a_deliverable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -521,8 +570,13 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             empty, blocked = root / "empty", root / "blocked"
             empty.mkdir(mode=0o750)
             blocked.mkdir(mode=0o751)
+            readonly = root / "readonly"
+            readonly.mkdir()
+            removed = readonly / "removed"
+            removed.mkdir()
+            readonly.chmod(0o555)
             (blocked / "data.bin").write_bytes(b"original")
-            session, bridge = _DiskSession(root), PreExitGateBridge()
+            session, bridge = _PermissionSession(root), PreExitGateBridge()
             pre = await bridge.list_workspace_files(session)
             snap = await snapshot_via_session(session, ["/app/blocked/data.bin"],
                                               allowed_roots=["/app"], pre_repair_inventory=pre)
@@ -533,6 +587,9 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 (blocked / "data.bin").write_bytes(b"changed")
                 (blocked / "junk").write_bytes(b"new")
                 blocked.chmod(0)
+                readonly.chmod(0o700)
+                removed.rmdir()
+                readonly.chmod(0o555)
                 result = await rollback_via_session(session, snap, allowed_roots=["/app"])
                 self.assertTrue(result["rollback_complete"], result)
                 self.assertEqual(await bridge.list_workspace_files(session), pre)
@@ -542,6 +599,39 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 blocked.chmod(0o700)
                 empty.chmod(0o700)
+                readonly.chmod(0o700)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
+    async def test_unrestorable_directory_does_not_block_sibling_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sealed = root / "sealed"
+            sealed.mkdir(mode=0o700)
+            sealed_parent = root / "sealed-parent"
+            sealed_parent.mkdir(mode=0o700)
+            report = root / "report.bin"
+            report.write_bytes(b"before")
+            session = _PermissionSession(root)
+            before = await PreExitGateBridge().list_workspace_files(session)
+            snap = await snapshot_via_session(
+                session, ["/app/report.bin"], allowed_roots=["/app"], pre_repair_inventory=before,
+            )
+            try:
+                sealed.chmod(0)
+                (sealed_parent / "junk").touch()
+                sealed_parent.chmod(0o555)
+                report.write_bytes(b"after")
+                junk = root / "junk"
+                junk.touch()
+                result = await rollback_via_session(session, snap, allowed_roots=["/app"])
+                self.assertFalse(result["rollback_complete"], result)
+                self.assertIn("/app/sealed", result["failures"])
+                self.assertIn("/app/sealed-parent/junk", result["failures"])
+                self.assertFalse(junk.exists())
+                self.assertEqual(report.read_bytes(), b"before")
+            finally:
+                sealed.chmod(0o700)
+                sealed_parent.chmod(0o700)
 
     async def test_rollback_replaces_unreadable_deliverable(self) -> None:
         edited = b"unreadable"
@@ -1267,6 +1357,29 @@ class DEvgUnitTests(unittest.TestCase):
                     self.assertIn(member, after["invalid_archive_members"][str(path)])
                     self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                                      "deliverable_integrity_regression")
+
+    def test_repair_preserves_cited_hidden_archive_workbook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.zip"
+            hidden = ".calculation.xlsx"
+            citation = f"See `{path}::{hidden}`."
+            valid = _valid_xlsx_bytes()
+
+            def inspect(visible_book, hidden_book, reply=citation):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("report.xlsx", visible_book)
+                    archive.writestr(hidden, hidden_book)
+                return d_evg.inspect_deliverables_extended([tmp], final_reply=reply)
+
+            before = inspect(_div0_xlsx_bytes(), valid)
+            self.assertIn(hidden, before["clean_archive_members"][str(path)])
+            self.assertTrue(d_evg.compare_repair_outcome(before, inspect(valid, valid))["accepted"])
+            for content, code in ((b"", "MISSING_OR_EMPTY"), (b"not an XLSX", "INVALID_XLSX")):
+                with self.subTest(code=code):
+                    after = inspect(valid, content)
+                    self.assertTrue(any(f.startswith(f"{code}: {path}::{hidden}") for f in after["findings"]))
+                    self.assertTrue(d_evg.compare_repair_outcome(before, after)["should_rollback"])
+                    self.assertEqual(inspect(valid, content, "")["findings"], [])
 
     def test_typed_cell_values_and_strings_reject_unexpected_children(self) -> None:
         raw = _build_xlsx_bytes(
@@ -2990,6 +3103,50 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AcpDriverDEvgTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
+    def test_full_workspace_rollback_recovers_access_and_keeps_partial_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, backup = root / "work", root / "backup"
+            blocked, sealed, readonly = (workspace / name for name in ("blocked", "sealed", "readonly"))
+            for folder in (blocked, sealed, readonly):
+                folder.mkdir(mode=0o750, parents=True)
+            removed = readonly / "removed"
+            removed.mkdir()
+            original = blocked / "source.bin"
+            original.write_bytes(b"before")
+            with patch.dict(sys.modules, {"snapshot": snapshot_helpers}):
+                snap = acp_driver.wm.snapshot_episode_outputs(
+                    workspace, backup, owner="d" * 32, full_workspace=True,
+                )
+                try:
+                    original.write_bytes(b"after")
+                    junk = blocked / "junk"
+                    junk.touch()
+                    sibling_junk = workspace / "junk"
+                    sibling_junk.touch()
+                    removed.rmdir()
+                    readonly.chmod(0o555)
+                    blocked.chmod(0)
+                    sealed.chmod(0)
+                    with _enforce_directory_permissions():
+                        result = acp_driver.wm.rollback_outputs(
+                            workspace, backup, expected_snapshot=snap,
+                        )
+                    self.assertFalse(result["rollback_complete"], result)
+                    self.assertEqual(result["failures"], ["sealed"])
+                    self.assertEqual(result["deleted_new_files"], ["blocked/junk", "junk"])
+                    self.assertEqual(original.read_bytes(), b"before")
+                    self.assertFalse(junk.exists())
+                    self.assertFalse(sibling_junk.exists())
+                    self.assertTrue(removed.is_dir())
+                    self.assertEqual(blocked.stat().st_mode & 0o777, 0o750)
+                    self.assertEqual(readonly.stat().st_mode & 0o777, 0o750)
+                finally:
+                    sealed.chmod(0o700)
+                    blocked.chmod(0o700)
+                    readonly.chmod(0o700)
+
     def test_rollback_replaces_unreadable_deliverable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -3296,18 +3453,20 @@ exec(compile(script, '<container-check>', 'exec'),
             return_value=subprocess.CompletedProcess([], 0, "", ""),
         ) as execute:
             for action in ("snapshot", "rollback", "cleanup"):
-                payload = (
-                    {"expected_snapshot": {"full_workspace": True}}
-                    if action == "rollback" else {}
-                )
-                acp_driver._run_container_check(
-                    "tb", "tc", workdir, legacy_backup, action, "snapshot-dir", **payload,
-                )
-                self.assertEqual(execute.call_args.args[2], workdir)
-                acp_driver._run_container_check(
-                    "tb", "tc", workdir, d_evg_backup, action, "snapshot-dir", **payload,
-                )
-                self.assertEqual(execute.call_args.args[2], "/")
+                for d_evg_mode, backup in ((False, legacy_backup), (True, d_evg_backup)):
+                    payload = ({"expected_snapshot": {"full_workspace": True} if d_evg_mode else {}}
+                               if action == "rollback" else {})
+                    acp_driver._run_container_check(
+                        "tb", "tc", workdir, backup, action, "snapshot-dir", **payload,
+                    )
+                    self.assertEqual(execute.call_args.args[2], "/" if d_evg_mode else workdir)
+                    staged = json.loads(execute.call_args.kwargs["stdin_text"])["helpers"]
+                    expected = acp_driver._BACKUP_NAMES
+                    if d_evg_mode:
+                        expected = expected - {".fm_w16_initial_snapshot.json"}
+                        if action != "cleanup":
+                            expected.add("snapshot.py")
+                    self.assertEqual(staged.keys(), expected)
 
     def test_run_acp_episode_d_evg_accept_and_rollback(self) -> None:
         class _FakeACPClient:

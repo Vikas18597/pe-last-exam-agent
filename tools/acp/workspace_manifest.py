@@ -864,11 +864,11 @@ def _restore_outputs(
         import snapshot
     paths = {_relative_path(rel, full_workspace=full_workspace) for rel in pre}
 
-    now = [(rel, _relative_path(rel, full_workspace=full_workspace), kind)
-           for rel, kind in sorted(_inventory(
-               root, full_workspace=full_workspace,
-           ).items(), reverse=True)]
     failures: list[str] = []
+    inventory = (snapshot._walk_inventory(root, failures=failures, recover=True)
+                 if full_workspace else _inventory(root))
+    now = [(rel, _relative_path(rel, full_workspace=full_workspace), kind)
+           for rel, kind in sorted(inventory.items(), reverse=True)]
     blocked: set[Path] = set()
     existing_directories: set[Path] = set()
     for relative in restore:
@@ -899,8 +899,7 @@ def _restore_outputs(
             path = root / relative
             try:
                 if full_workspace:
-                    snapshot._set_directory_mode(path.parent)
-                    snapshot._remove_entry(path, kind)
+                    snapshot._with_directory_access(path.parent, snapshot._remove_entry, path, kind)
                 elif kind in ("directory", "junction"):
                     path.rmdir()
                 else:
@@ -911,23 +910,19 @@ def _restore_outputs(
                 failures.append(rel_p)
 
     if full_workspace:
-        current = {rel: kind for rel, _, kind in now}
         for rel, kind in sorted(pre.items()):
-            if snapshot._is_directory_record(kind) and not snapshot._is_directory_record(current.get(rel, "")):
+            if snapshot._is_directory_record(kind) and not snapshot._is_directory_record(inventory.get(rel, "")):
                 try:
                     folder = root / _relative_path(rel, full_workspace=True)
-                    snapshot._set_directory_mode(folder.parent)
-                    snapshot._ensure_directory(folder)
+                    snapshot._with_directory_access(folder.parent, snapshot._ensure_directory, folder)
                     snapshot._set_directory_mode(folder)
                 except (OSError, ValueError):
                     failures.append(rel)
         for rel, entry in sorted(pre.items()):
-            if entry.startswith("link:") and current.get(rel) != entry:
+            if entry.startswith("link:") and inventory.get(rel) != entry:
                 try:
-                    snapshot._set_directory_mode(
-                        (root / _relative_path(rel, full_workspace=True)).parent
-                    )
-                    snapshot._restore_link(root / _relative_path(rel, full_workspace=True), entry)
+                    path = root / _relative_path(rel, full_workspace=True)
+                    snapshot._with_directory_access(path.parent, snapshot._restore_link, path, entry)
                 except (OSError, ValueError):
                     failures.append(rel)
 
@@ -944,12 +939,13 @@ def _restore_outputs(
                 if snapshot._regular_matches(dst, expected_sha, record["size_bytes"], record["mode"]):
                     actual_sha = expected_sha
                 else:
-                    snapshot._set_directory_mode(dst.parent)
                     data = snapshot._read_regular_bounded(
                         src.relative_to(snapshot_dir) if snapshot_dir is not None and anchor_fd is not None else src,
                         snapshot.MAX_SNAPSHOT_FILE_BYTES, anchor_fd,
                     )
-                    actual_sha = snapshot._restore_regular(dst, data, expected_sha, record["mode"])
+                    actual_sha = snapshot._with_directory_access(
+                        dst.parent, snapshot._restore_regular, dst, data, expected_sha, record["mode"],
+                    )
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
@@ -985,7 +981,8 @@ def _restore_outputs(
                 except (OSError, ValueError):
                     failures.append(rel)
 
-    final = _inventory(root, full_workspace=full_workspace)
+    final = (snapshot._walk_inventory(root, failures=failures)
+             if full_workspace else _inventory(root))
     failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
     all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)
     return {

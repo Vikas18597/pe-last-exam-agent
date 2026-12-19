@@ -681,7 +681,7 @@ def _csv_issues(raw, label, delimiter, templates):
     return findings, False
 
 
-def _inspect_zip_members(raw, path, templates, track_workbook):
+def _inspect_zip_members(raw, path, templates, track_workbook, cited_members):
     findings = []
     members = set()
     all_members = set()
@@ -703,11 +703,12 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
             )
             if visible:
                 members.add(name)
+            check_content = visible or (not info.is_dir() and name in cited_members)
             label = f"{path}::{name}"
             ext = posixpath.splitext(name)[1].lower()
             structured = ext in STRUCTURED_EXTS
             try:
-                if visible and info.file_size and (structured or ext == ".xlsx"):
+                if check_content and info.file_size and (structured or ext == ".xlsx"):
                     data = _read_zip_member_bounded(zf, info, workspace_file_read_limit(name), budget)
                 else:
                     _read_zip_member_bounded(zf, info, MAX_DECOMPRESSED_BYTES, budget, collect=False)
@@ -726,11 +727,11 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
                 unreadable_members.add(name)
                 invalid_members.add(name)
                 defective_members.add(name)
-                if visible and ext == ".xlsx" and info.file_size:
+                if check_content and ext == ".xlsx" and info.file_size:
                     findings.append((name, f"INVALID_XLSX: {label} (unreadable ZIP member)",
                                      ("INVALID_XLSX", "unreadable ZIP member")))
                 continue
-            if not visible:
+            if not check_content:
                 continue
             if not info.file_size:
                 issues, invalid = [(f"MISSING_OR_EMPTY: {label}", ("MISSING_OR_EMPTY",))], True
@@ -941,6 +942,10 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     deliverables = sorted(base["checked_files"])
     sizes = {path: files[path][0] for path in deliverables}
     direct_citations = {path for path, member in citations if not member}
+    archive_citations = {}
+    for path, member in citations:
+        if member:
+            archive_citations.setdefault(path, set()).add(member)
     checked = sizes.keys() | direct_citations
     inspection_sizes = sizes | {path: files[path][0] for path, member in citations
                                 if path in files and (member or not files[path][0])}
@@ -1017,7 +1022,9 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                     (
                         findings, members, all_members, inspected, invalid, defective,
                         unreadable, unverified_members,
-                    ) = _inspect_zip_members(raw, path, templates, track_workbook)
+                    ) = _inspect_zip_members(
+                        raw, path, templates, track_workbook, archive_citations.get(path, ()),
+                    )
                 except _BoundedReadError:
                     issue = (code, "byte limit exceeded")
                 except _ZIP_ERRORS as exc:
