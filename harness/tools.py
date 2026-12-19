@@ -29,6 +29,7 @@ import taskbridge
 
 MAX_BASH_CHARS = 30_000
 MAX_READ_CHARS = 60_000
+READ_LIMIT_GUIDANCE = "Use bash with sed, head, or tail for files over the 10 MB bridge limit."
 MCP_CATALOG_CHARS = 30_000
 MCP_LIST_DEFAULT_LIMIT = 50
 MCP_LIST_MAX_LIMIT = 100
@@ -87,6 +88,54 @@ BASE_TOOLS: tuple[dict[str, Any], ...] = (
     ),
 )
 
+SURGICAL_BASE_TOOLS: tuple[dict[str, Any], ...] = (
+    BASE_TOOLS[0],
+    _tool(
+        "read_file",
+        "Read a text file, optionally specifying an inclusive 1-indexed line"
+        " range (start_line, end_line). The bridge transfers the whole file first. "
+        + READ_LIMIT_GUIDANCE,
+        {
+            "path": {"type": "string"},
+            "start_line": {
+                "type": "integer",
+                "description": "Optional 1-indexed inclusive start line.",
+            },
+            "end_line": {
+                "type": "integer",
+                "description": "Optional 1-indexed inclusive end line.",
+            },
+        },
+        ["path"],
+    ),
+    BASE_TOOLS[2],
+    _tool(
+        "edit_file",
+        "Apply an exact-match text replacement to an existing UTF-8 file."
+        " Fails without modifying the file if the"
+        " actual match count does not satisfy expected_count.",
+        {
+            "path": {"type": "string"},
+            "old_str": {
+                "type": "string",
+                "description": "Non-empty exact substring to replace.",
+            },
+            "new_str": {
+                "type": "string",
+                "description": "Replacement text.",
+            },
+            "expected_count": {
+                "type": "integer",
+                "description": (
+                    "Exact expected match count (default 1; 0 replaces all"
+                    " occurrences and requires at least 1 match)."
+                ),
+            },
+        },
+        ["path", "old_str", "new_str"],
+    ),
+)
+
 MCP_TOOLS: tuple[dict[str, Any], ...] = (
     _tool(
         "mcp_list_tools",
@@ -131,15 +180,24 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
 class ToolRunner:
     """Executes tool calls against a `taskbridge.Session` with stable schemas."""
 
-    def __init__(self, session: Any, exec_timeout_sec: int = 120):
+    def __init__(
+        self,
+        session: Any,
+        exec_timeout_sec: int = 120,
+        enable_surgical_tools: bool = False,
+        written_paths: set[str] | None = None,
+    ):
         self.session = session
         self.exec_timeout_sec = exec_timeout_sec
+        self.enable_surgical_tools = bool(enable_surgical_tools)
+        self.written_paths = written_paths
         self._mcp: dict[str, taskbridge.MCPClient] = {}
         self._schemas = self._build_schemas()
 
     def _build_schemas(self) -> list[dict[str, Any]]:
         servers = getattr(self.session, "mcp_servers", None) or []
-        tools = [copy.deepcopy(t) for t in BASE_TOOLS]
+        base = SURGICAL_BASE_TOOLS if self.enable_surgical_tools else BASE_TOOLS
+        tools = [copy.deepcopy(t) for t in base]
         if servers:
             # Sort server names deterministically so tool definitions stay
             # byte-identical across turns for prompt-prefix caching.
@@ -217,18 +275,89 @@ class ToolRunner:
             head = f"exit code {result.get('exit_code')}"
             if result.get("timed_out"):
                 head += f" (timed out after {timeout} s)"
-            if result.get("truncated"):
+            evaluator_truncated = result.get("truncated")
+            if evaluator_truncated:
                 head += " (output truncated by the evaluator)"
-            return clip(f"{head}\n{result.get('output', '')}", MAX_BASH_CHARS)
+            body = result.get("output", "")
+            full = f"{head}\n{body}"
+            if not self.enable_surgical_tools:
+                return clip(full, MAX_BASH_CHARS)
+            size_label = "captured_chars" if evaluator_truncated else "total_chars"
+            if evaluator_truncated:
+                notice = f"[bash truncated=true by=evaluator captured_chars={len(body)}]"
+                full = f"{head}\n{notice}\n{body}"
+            if len(full) > MAX_BASH_CHARS:
+                notice = (
+                    f"[bash truncated=true by=harness {size_label}={len(body)} "
+                    f"limit_chars={MAX_BASH_CHARS}]"
+                )
+                prefix = f"{head}\n{notice}\n"
+                body_limit = max(1000, MAX_BASH_CHARS - len(prefix) - 128)
+                return prefix + clip(body, body_limit)
+            return full
         if name == "read_file":
-            data = await self.session.read_file(
-                self.resolve(self._text(args, "path"))
+            resolved = self.resolve(self._text(args, "path"))
+            if not self.enable_surgical_tools:
+                data = await self.session.read_file(resolved)
+                return clip(data.decode("utf-8", "replace"), MAX_READ_CHARS)
+            start_line, end_line = _parse_read_range_args(args)
+            try:
+                data = await self.session.read_file(resolved)
+            except taskbridge.TaskError as exc:
+                detail = str(exc)
+                if not detail.endswith("bytes, over the 10 MB a read returns; read it in parts"):
+                    raise
+                return (
+                    f"error: {detail.removesuffix('; read it in parts')}. "
+                    + READ_LIMIT_GUIDANCE
+                )
+            return _format_read_file_surgical(
+                resolved,
+                data.decode("utf-8", "replace"),
+                start_line=start_line,
+                end_line=end_line,
             )
-            return clip(data.decode("utf-8", "replace"), MAX_READ_CHARS)
+        if name == "edit_file" and self.enable_surgical_tools:
+            resolved = self.resolve(self._text(args, "path"))
+            old_str = self._text(args, "old_str")
+            if not old_str:
+                raise ValueError("old_str must be non-empty")
+            new_str = self._text(args, "new_str")
+            expected_count = _parse_expected_count(args.get("expected_count", 1))
+            data = await self.session.read_file(resolved)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                return f"error: edit_file requires UTF-8 text in {resolved} (file unchanged)"
+            actual = text.count(old_str)
+            if expected_count == 0:
+                if actual == 0:
+                    return (
+                        f"error: edit_file found 0 occurrences of old_str in"
+                        f" {resolved} (file unchanged)"
+                    )
+            elif actual != expected_count:
+                return (
+                    f"error: edit_file found {actual} occurrences of old_str in"
+                    f" {resolved}, expected {expected_count} (file unchanged)"
+                )
+            updated = text.replace(old_str, new_str)
+            old_lines = len(text.splitlines())
+            new_lines = len(updated.splitlines())
+            size = await self._write_file(resolved, updated)
+            return json.dumps(
+                {
+                    "path": resolved,
+                    "replacements": actual,
+                    "old_lines": old_lines,
+                    "new_lines": new_lines,
+                    "bytes": size,
+                }
+            )
         if name == "write_file":
             path = self.resolve(self._text(args, "path"))
             content = self._text(args, "content")
-            size = await self.session.write_file(path, content)
+            size = await self._write_file(path, content)
             return f"wrote {size} bytes to {path}"
         if name == "mcp_list_tools":
             server, offset, limit, query = _parse_mcp_list_args(args)
@@ -252,6 +381,12 @@ class ToolRunner:
             return clip(_mcp_text(result), MAX_BASH_CHARS)
         return f"error: there is no tool named {name!r}"
 
+    async def _write_file(self, path: str, content: str) -> int:
+        size = await self.session.write_file(path, content)
+        if self.written_paths is not None:
+            self.written_paths.add(path)
+        return size
+
     async def _client(self, server: str) -> taskbridge.MCPClient:
         if server in self._mcp:
             return self._mcp[server]
@@ -262,6 +397,84 @@ class ToolRunner:
                 self._mcp[server] = client
                 return client
         raise ValueError(f"no MCP server named {server!r}")
+
+
+def _parse_line_num(raw: Any, key: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError(f"{key} must be an integer")
+    if raw < 1:
+        raise ValueError(f"{key} must be >= 1")
+    return raw
+
+
+def _parse_read_range_args(
+    args: dict[str, Any],
+) -> tuple[int | None, int | None]:
+    start_line = (
+        _parse_line_num(args["start_line"], "start_line") if "start_line" in args else None
+    )
+    end_line = (
+        _parse_line_num(args["end_line"], "end_line") if "end_line" in args else None
+    )
+    if start_line is not None and end_line is not None and end_line < start_line:
+        raise ValueError("end_line must be >= start_line")
+    return start_line, end_line
+
+
+def _parse_expected_count(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError("expected_count must be an integer")
+    if raw < 0:
+        raise ValueError("expected_count must be >= 0")
+    return raw
+
+
+def _format_read_file_surgical(
+    path: str,
+    text: str,
+    *,
+    start_line: int | None,
+    end_line: int | None,
+) -> str:
+    lines = text.splitlines(keepends=True)
+    total_lines = len(lines)
+
+    if start_line is not None or end_line is not None:
+        if total_lines == 0:
+            return f"[read_file path={path} lines 0-0 of 0 truncated=false]\n"
+        start = 1 if start_line is None else start_line
+        end = total_lines if end_line is None else min(end_line, total_lines)
+        if start > total_lines:
+            return (
+                f"[read_file path={path} lines {start}-{start - 1} of"
+                f" {total_lines} truncated=false (start_line beyond EOF)]\n"
+            )
+        lines = lines[start - 1 : end]
+        text = "".join(lines)
+        header = f"[read_file path={path} lines {start}-{end} of {total_lines}"
+        if len(text) <= MAX_READ_CHARS:
+            return f"{header} truncated=false]\n{text}"
+        notice = f"{header} total_chars={len(text)} truncated=true;"
+    else:
+        if len(text) <= MAX_READ_CHARS:
+            return text
+        notice = (
+            f"[read_file truncated=true path={path} total_lines={total_lines}"
+            f" total_chars={len(text)};"
+        )
+
+    if any(len(line) > MAX_READ_CHARS for line in lines):
+        notice += (
+            " inspect omitted sections with bash using byte offsets (dd)"
+            " or character offsets (Python)]\n"
+        )
+    else:
+        notice += (
+            f" inspect omitted sections with"
+            f" read_file(path={path!r}, start_line=..., end_line=...)]\n"
+        )
+    body_limit = max(1000, MAX_READ_CHARS - len(notice) - 128)
+    return notice + clip(text, body_limit)
 
 
 def _parse_mcp_list_args(

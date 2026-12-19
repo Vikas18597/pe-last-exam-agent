@@ -12,6 +12,23 @@ DEFAULT_EFFORT = "high"
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 DEFAULT_WRAP_UP_SEC = 240.0
 DEFAULT_EXEC_TIMEOUT_SEC = 120
+DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
+
+
+def _parse_context_budget(raw: str | None) -> int:
+    if raw is None or not raw.strip():
+        return DEFAULT_CONTEXT_BUDGET_TOKENS
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid HARNESS_CONTEXT_BUDGET_TOKENS: {raw!r}"
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"HARNESS_CONTEXT_BUDGET_TOKENS must be positive: {raw!r}"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -23,6 +40,10 @@ class Settings:
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     wrap_up_sec: float = DEFAULT_WRAP_UP_SEC
     exec_timeout_sec: int = DEFAULT_EXEC_TIMEOUT_SEC
+    enable_overflow_elision: bool = False
+    enable_surgical_tools: bool = False
+    enable_time_pacing: bool = False
+    context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -32,4 +53,10 @@ class Settings:
         return cls(
             model=model,
             effort=effort,
+            enable_overflow_elision=env.get("HARNESS_OVERFLOW_ELISION") == "true",
+            enable_surgical_tools=env.get("HARNESS_SURGICAL_TOOLS") == "true",
+            enable_time_pacing=env.get("HARNESS_TIME_PACING") == "true",
+            context_budget_tokens=_parse_context_budget(
+                env.get("HARNESS_CONTEXT_BUDGET_TOKENS")
+            ),
         )

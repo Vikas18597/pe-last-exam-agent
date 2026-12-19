@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 CI fix).**
+**Last updated: 2026-12-19 (Wave 20 PR-2 runtime contract).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -10,7 +10,7 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (18 Dec 2026)
+## Status (19 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
@@ -29,11 +29,10 @@ Issues; each work item below becomes one Issue when it starts.
   Pre-Dec-22 engineering follows a 4-PR architectural sequence leading
   into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
   `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
-  19-C logging), **PR-2** (`HP-CTX` context compaction, file-spill execution,
-  surgical editing, and non-aborting overflow recovery), **PR-3** (`D-EVG`
-  byte-exact workspace snapshot/rollback), and **PR-4** (`CC-EVG` cold-context
-  executable verifier behind flags). See the [calendar](#4-calendar) for the
-  separate code and submission freezes.
+  19-C logging), **PR-2** ([opt-in harness features](competition-notes.md#opt-in-harness-features),
+  under review), **PR-3** (`D-EVG` byte-exact workspace snapshot/rollback),
+  and **PR-4** (`CC-EVG` cold-context executable verifier behind flags).
+  See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
 - **ACP practice tooling:** see the [local driver guide](../tools/acp/README.md)
@@ -270,7 +269,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - Cheap engineering helpers in `/opt/harness` (unit conversion, a
   calculator, file readers for drawings and spreadsheets) that fit in
   2 CPUs and 4 GB.
-- Context compaction tuned for 6-hour tasks.
+- Tune [opt-in context elision](competition-notes.md#opt-in-harness-features) for 6-hour tasks.
 - A Copilot-runtime harness (route B in
   [notes §11.5](competition-notes.md#115-ways-copilot-could-fit-ranked)).
   Unproven; removed from the critical path on 3 Dec.
@@ -403,7 +402,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   and added Opus [Stage-2 reference pricing](competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices)
   to local telemetry. No readiness gate or submission behavior changed.
 - 2026-12-18: logged Wave 19-B outcomes in the [run log](../runs.md), updated
-  [Wave 19-C status](#status-18-dec-2026), and clarified the two freezes in the
+  [Wave 19-C status](#status-19-dec-2026), and clarified the two freezes in the
   [calendar](#4-calendar). No readiness gate or submission behavior changed.
 - 2026-12-18: Wave 20 PR-1 (Stage-2 Neon foundation). Switched `submission.yaml`
   and `harness/config.py` to `google-cloud/gemini-4-neon` (`high`), generalized
@@ -425,3 +424,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   gate changed or evaluation run executed.
 - 2026-12-18: fixed the [offline Neon/high wire test](../tests/test_manifest_and_frozen.py)
   to use `httpx2`, the transport installed by the pinned OpenAI SDK.
+- 2026-12-19: Wave 20 PR-2 review tightened elision, exact-match edits,
+  truncation notices, and retry pacing. Added frozen baseline request and
+  `serve.py` WebSocket regression coverage. No readiness gate changed.
+- 2026-12-19: Wave 20 PR-2 follow-up review limited elision to paired tool
+  results and corrected truncation guidance for oversized lines.
+- 2026-12-19: documented the [PR-2 opt-ins](competition-notes.md#opt-in-harness-features)
+  and corrected the build sequence to reflect the decision to defer automatic
+  file spill.
