@@ -43,6 +43,7 @@ class Settings:
     enable_overflow_elision: bool = False
     enable_surgical_tools: bool = False
     enable_time_pacing: bool = False
+    enable_d_evg: bool = False
     context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
 
     @classmethod
@@ -56,6 +57,7 @@ class Settings:
             enable_overflow_elision=env.get("HARNESS_OVERFLOW_ELISION") == "true",
             enable_surgical_tools=env.get("HARNESS_SURGICAL_TOOLS") == "true",
             enable_time_pacing=env.get("HARNESS_TIME_PACING") == "true",
+            enable_d_evg=env.get("HARNESS_D_EVG") == "true",
             context_budget_tokens=_parse_context_budget(
                 env.get("HARNESS_CONTEXT_BUDGET_TOKENS")
             ),

@@ -313,7 +313,7 @@ For tooling outside the submission, see the
 ### Opt-in harness features
 
 In addition to `MODEL_NAME` and `REASONING_EFFORT`,
-[`Settings.from_env`](../harness/config.py) reads the three independent
+[`Settings.from_env`](../harness/config.py) reads the four independent
 switches below. Only the exact lowercase value `true` enables a switch.
 The [submission manifest](../submission.yaml) sets none of them, so the
 default model requests preserve the frozen S0 wire format. Output-token,
@@ -359,6 +359,22 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   requires both an initial time reading above the wrap-up threshold and a
   current reading above that threshold but at most 20% of the initial budget,
   while not already wrapping up. It logs `time_pacing: noticed remaining_sec=...`.
+- **`HARNESS_D_EVG`:** Replaces the single baseline pre-exit pass with the
+  shared [Deterministic Extended Verification Gate](../harness/d_evg.py) and
+  [byte-exact deliverable snapshot/rollback](../harness/snapshot.py). `D-EVG`
+  composes on top of the untouched frozen [`pre_exit_gate.py`](../harness/pre_exit_gate.py)
+  inside the read-only [gate bridge](../harness/gate_bridge.py) and adds
+  pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) integrity, non-empty
+  sheet/cell, formula-error (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
+  `#NUM!`, `#NULL!`), and placeholder checks. When defects are found and
+  remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
+  snapshots current deliverable bytes via `snapshot_via_session` (skipping
+  repair cleanly if snapshotting fails), runs at most one targeted repair
+  turn, re-inspects with `D-EVG`, and keeps the repair only under strict
+  monotonic improvement (`compare_repair_outcome`). Zero progress, a new
+  defect on a previously clean file, or a missing/emptied deliverable triggers
+  immediate byte-exact rollback and deletion of newly created post-repair
+  files, logged as `d_evg: ... rollback=true`.
 
 ## 7. Tasks and scoring
 

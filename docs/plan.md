@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-2 runtime contract).**
+**Last updated: 2026-12-19 (Wave 20 PR-3 D-EVG and byte-exact rollback).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -30,8 +30,10 @@ Issues; each work item below becomes one Issue when it starts.
   into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
   `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
   19-C logging), **PR-2** ([opt-in harness features](competition-notes.md#opt-in-harness-features),
-  under review), **PR-3** (`D-EVG` byte-exact workspace snapshot/rollback),
-  and **PR-4** (`CC-EVG` cold-context executable verifier behind flags).
+  merged), **PR-3** (shared `D-EVG` `.xlsx` verification gate and byte-exact
+  snapshot/rollback wired behind default-OFF `HARNESS_D_EVG` and ACP
+  `--mode d_evg`), and **PR-4** (`CC-EVG` cold-context executable verifier
+  behind flags).
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
@@ -432,3 +434,13 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-19: documented the [PR-2 opt-ins](competition-notes.md#opt-in-harness-features)
   and corrected the build sequence to reflect the decision to defer automatic
   file spill.
+- 2026-12-19: Wave 20 PR-3 (shared `D-EVG` + byte-exact deliverable
+  snapshot/rollback). Added pure-stdlib [`harness/snapshot.py`](../harness/snapshot.py)
+  and [`harness/d_evg.py`](../harness/d_evg.py) composing on top of untouched
+  frozen `pre_exit_gate.py`, wired behind default-OFF `HARNESS_D_EVG` in
+  Stage-2 (`serve.py` / `harness/agent.py` / `harness/gate_bridge.py`) and
+  opt-in `--mode d_evg` in [`tools/acp/acp_single_session_driver.py`](../tools/acp/acp_single_session_driver.py),
+  with offline unit and WebSocket end-to-end tests in
+  [`tests/test_d_evg_and_rollback.py`](../tests/test_d_evg_and_rollback.py).
+  Frozen artifacts and `submission.yaml` remain untouched; no readiness gate
+  changed or scored evaluation run executed.

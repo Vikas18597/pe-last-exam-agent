@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from harness import VENDOR_DIR  # noqa: F401
+from harness import d_evg
 from harness.config import Settings
 from harness.context_elision import (
     ElisionState,
@@ -21,9 +22,14 @@ from harness.context_elision import (
     message_char_length,
     proactive_stage_for,
 )
-from harness.gate_bridge import PreExitGateBridge, verify_pre_exit_gate_hash
+from harness.gate_bridge import (
+    PreExitGateBridge,
+    _roots_for,
+    verify_pre_exit_gate_hash,
+)
 from harness.model_client import ModelClient, ModelError, ModelReply, Usage
 from harness.model_rules import build_request, cache_mode_for
+from harness.snapshot import rollback_via_session, snapshot_via_session
 from harness.tools import ToolRunner
 import taskbridge
 
@@ -155,40 +161,43 @@ class Agent:
             final = await self._work(messages)
 
             if not self.session.cancelled.is_set() and not self._in_wrap_up():
-                gate_ok, findings, repair_prompt, meta = (
-                    await self.gate_bridge.inspect(
-                        self.session,
-                        input_snapshot,
-                        final,
-                        gate_turns_used=0,
-                    )
-                )
-                codes = sorted(
-                    {
-                        str(f).split(":", 1)[0].strip()
-                        for f in findings
-                        if str(f).strip()
-                    }
-                )
-                checked_count = len(meta.get("checked_files") or [])
-                if meta.get("gate_error"):
-                    error_type = str(meta["gate_error"]).split(":", 1)[0]
-                    await self.session.log(
-                        f"pre_exit_gate: gate_error={error_type}"
-                    )
-                elif meta.get("skipped"):
-                    await self.session.log(
-                        f"pre_exit_gate: skipped={meta['skipped']}"
-                    )
+                if self.settings.enable_d_evg:
+                    final = await self._run_d_evg(messages, input_snapshot, final)
                 else:
-                    await self.session.log(
-                        f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
-                        f"findings={len(findings)} "
-                        f"codes={','.join(codes) or 'none'}"
+                    gate_ok, findings, repair_prompt, meta = (
+                        await self.gate_bridge.inspect(
+                            self.session,
+                            input_snapshot,
+                            final,
+                            gate_turns_used=0,
+                        )
                     )
-                if not gate_ok and repair_prompt:
-                    messages.append({"role": "user", "content": repair_prompt})
-                    final = await self._work(messages)
+                    codes = sorted(
+                        {
+                            str(f).split(":", 1)[0].strip()
+                            for f in findings
+                            if str(f).strip()
+                        }
+                    )
+                    checked_count = len(meta.get("checked_files") or [])
+                    if meta.get("gate_error"):
+                        error_type = str(meta["gate_error"]).split(":", 1)[0]
+                        await self.session.log(
+                            f"pre_exit_gate: gate_error={error_type}"
+                        )
+                    elif meta.get("skipped"):
+                        await self.session.log(
+                            f"pre_exit_gate: skipped={meta['skipped']}"
+                        )
+                    else:
+                        await self.session.log(
+                            f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
+                            f"findings={len(findings)} "
+                            f"codes={','.join(codes) or 'none'}"
+                        )
+                    if not gate_ok and repair_prompt:
+                        messages.append({"role": "user", "content": repair_prompt})
+                        final = await self._work(messages)
 
             return final or self.last_text
         except ModelError as exc:
@@ -206,6 +215,132 @@ class Agent:
                 f"cache_write={self.usage.cache_write_tokens} "
                 f"cache_hit_rate={self.usage.cache_hit_rate:.3f}"
             )
+
+    async def _run_d_evg(
+        self,
+        messages: list[dict[str, Any]],
+        input_snapshot: dict[str, Any] | None,
+        final: str,
+    ) -> str:
+        """Runs shared D-EVG with pre-repair snapshot, 1 bounded repair turn, and rollback."""
+        d_evg_turns_used = 0
+        before = await self.gate_bridge.inspect_d_evg(
+            self.session, input_snapshot, final
+        )
+        if before.get("gate_error"):
+            error_type = str(before["gate_error"]).split(":", 1)[0]
+            await self.session.log(f"d_evg: gate_error={error_type} rollback=false")
+            return final
+        if before.get("skipped"):
+            await self.session.log(
+                f"d_evg: skipped={before['skipped']} rollback=false"
+            )
+            return final
+
+        findings = list(before.get("findings") or [])
+        checked_files = list(before.get("checked_files") or [])
+        workspace_files = list(before.get("workspace_files") or [])
+        codes = sorted(
+            {str(f).split(":", 1)[0].strip() for f in findings if str(f).strip()}
+        )
+        await self.session.log(
+            f"d_evg: ok={not findings} checked={len(checked_files)} "
+            f"findings={len(findings)} codes={','.join(codes) or 'none'}"
+        )
+        if (
+            not findings
+            or d_evg_turns_used >= d_evg.MAX_D_EVG_TURNS
+            or self.session.cancelled.is_set()
+            or self._in_wrap_up()
+        ):
+            return final
+
+        roots = list(_roots_for(getattr(self.session, "workdir", None)))
+        snap = await snapshot_via_session(
+            self.session,
+            checked_files,
+            allowed_roots=roots,
+            pre_repair_inventory=workspace_files,
+        )
+        if not snap.get("ok"):
+            await self.session.log(
+                f"d_evg: snapshot_failed={snap.get('error')} "
+                "repair_skipped=true rollback=false"
+            )
+            return final
+
+        pre_repair_final = final
+        pre_repair_last_text = self.last_text
+        pre_repair_session_final = self.session.final_message
+        d_evg_turns_used += 1
+
+        repair_prompt = d_evg.build_d_evg_repair_prompt(findings)
+        messages.append({"role": "user", "content": repair_prompt})
+
+        repair_error: Exception | None = None
+        repaired_final = ""
+        try:
+            repaired_final = await self._work(messages)
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            repair_error = exc
+
+        after = await self.gate_bridge.inspect_d_evg(
+            self.session, input_snapshot, repaired_final or pre_repair_final
+        )
+        if repair_error is not None:
+            verdict = {
+                "accepted": False,
+                "should_rollback": True,
+                "reason": f"repair_error:{type(repair_error).__name__}",
+                "before_findings_count": int(
+                    before.get("total_findings", len(findings))
+                ),
+                "after_findings_count": int(
+                    after.get("total_findings", len(after.get("findings") or []))
+                ),
+            }
+        else:
+            verdict = d_evg.compare_repair_outcome(before, after)
+
+        if verdict["should_rollback"]:
+            post_paths = sorted(
+                set(after.get("workspace_files") or [])
+                | set(after.get("checked_files") or [])
+            )
+            if not post_paths and after.get("gate_error"):
+                try:
+                    post_paths = await self.gate_bridge.list_workspace_files(
+                        self.session
+                    )
+                except (taskbridge.Cancelled, asyncio.CancelledError):
+                    raise
+                except Exception:  # pylint: disable=broad-exception-caught
+                    post_paths = []
+            rb = await rollback_via_session(
+                self.session, snap, post_paths, allowed_roots=roots
+            )
+            self.last_text = pre_repair_last_text
+            self.session.final_message = pre_repair_session_final
+            await self.session.log(
+                f"d_evg: accepted=false reason={verdict['reason']} "
+                f"before={verdict['before_findings_count']} "
+                f"after={verdict['after_findings_count']} "
+                f"rollback=true rollback_complete={rb['rollback_complete']} "
+                f"restored={len(rb['restored_files'])} "
+                f"deleted_new={len(rb['deleted_new_files'])} "
+                f"failures={len(rb['failures'])}"
+            )
+            return pre_repair_final
+
+        await self.session.log(
+            f"d_evg: accepted=true reason={verdict['reason']} "
+            f"before={verdict['before_findings_count']} "
+            f"after={verdict['after_findings_count']} "
+            "rollback=false"
+        )
+        return repaired_final or pre_repair_final
 
     async def _work(self, messages: list[dict[str, Any]]) -> str:
         wrap_up_prompted = False

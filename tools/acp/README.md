@@ -36,10 +36,19 @@ The offline tests require no credentials, helpers, task data or spend.
 ## Default-OFF Turn-2 Posture
 
 `--mode` defaults to **`control`** (single-turn baseline). The driver does not
-snapshot the workspace or run Turn 2 unless the caller opts in with
-`--mode verify` (or the legacy alias `--mode ic_w16_v`).
+snapshot the workspace or run Turn 2 unless the caller opts in with:
 
-In both modes, the driver keeps host-side copies of the three injected helpers,
+- `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
+  `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
+- `--mode d_evg` — injects shared `harness/d_evg.py` alongside the existing
+  helpers (preserving `FROZEN_PRE_EXIT_GATE_SHA256` verification), runs
+  `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
+  repair when concrete defects exist and remaining time is at least 180 s,
+  validates post-Turn-2 outcomes with both `d_evg.compare_repair_outcome` and
+  `validate_post_turn2`, rolls back byte-for-byte on rejection, and records a
+  structured `d_evg` block in the receipt.
+
+In every mode, the driver keeps host-side copies of the injected helpers,
 the boot manifest, and the initial inventory. Before the interlude, snapshot,
 post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
 atomically replaces missing or changed files without writing through symlinks.

@@ -19,6 +19,7 @@ import protocol
 import taskbridge
 
 PRE_EXIT_GATE_PATH = Path(__file__).resolve().parent / "pre_exit_gate.py"
+D_EVG_PATH = Path(__file__).resolve().parent / "d_evg.py"
 PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
 )
@@ -112,7 +113,7 @@ print(json.dumps({
 """
 
 _WORKER = """
-import base64, io, json, mmap, posixpath, sys, zipfile, zlib
+import base64, io, json, mmap, posixpath, sys, types, zipfile, zlib
 from types import SimpleNamespace
 
 class _GateResourceLimitError(BaseException):
@@ -165,9 +166,40 @@ def _apply_memory_limit(limit_bytes):
     except (OSError, ValueError):
         pass
 
+class _BoundedMemberStream:
+    def __init__(self, fh, owner):
+        self._fh = fh
+        self._owner = owner
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._fh.close()
+        return False
+
+    def read(self, n=-1):
+        chunk = self._fh.read(n)
+        if chunk:
+            self._owner._read_total += len(chunk)
+            if self._owner._read_total > self._owner._max_bytes:
+                raise _GateResourceLimitError(
+                    "zip archive exceeds decompressed byte limit"
+                )
+        return chunk
+
+    def close(self):
+        self._fh.close()
+
 class _BoundedZipFile:
     def __init__(self, raw, mode, max_bytes):
-        self._zf = zipfile.ZipFile(io.BytesIO(raw), mode)
+        if isinstance(raw, io.BytesIO):
+            stream = raw
+        elif isinstance(raw, (bytes, bytearray)):
+            stream = io.BytesIO(raw)
+        else:
+            stream = raw
+        self._zf = zipfile.ZipFile(stream, mode)
         self._max_bytes = max_bytes
         self._read_total = 0
         declared = sum(max(0, zi.file_size) for zi in self._zf.infolist())
@@ -184,6 +216,15 @@ class _BoundedZipFile:
 
     def infolist(self):
         return self._zf.infolist()
+
+    def namelist(self):
+        return self._zf.namelist()
+
+    def getinfo(self, name):
+        return self._zf.getinfo(name)
+
+    def open(self, name, mode="r"):
+        return _BoundedMemberStream(self._zf.open(name, mode), self)
 
     def testzip(self):
         tested = 0
@@ -239,17 +280,30 @@ def main():
             raise FileNotFoundError(fp)
         return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
 
+    def _zip_open(fp, mode="r"):
+        source = contents[fp] if isinstance(fp, str) else fp
+        return _BoundedZipFile(source, mode, max_decompressed)
+
     gate["os"] = SimpleNamespace(path=paths, stat=_stat)
     gate["_walk"] = lambda _roots: iter(walked)
     gate["Path"] = lambda fp: SimpleNamespace(read_bytes=lambda: contents[fp])
     gate["zipfile"] = SimpleNamespace(
         **{
             **vars(zipfile),
-            "ZipFile": lambda fp, mode="r": _BoundedZipFile(
-                contents[fp], mode, max_decompressed
-            ),
+            "ZipFile": _zip_open,
         }
     )
+
+    devg_ns = None
+    if req["action"] == "inspect_d_evg":
+        peg_mod = types.ModuleType("pre_exit_gate")
+        peg_mod.__dict__.update(gate)
+        sys.modules["pre_exit_gate"] = peg_mod
+        devg_ns = {"__name__": "d_evg_memory"}
+        exec(compile(req["d_evg_source"], "d_evg.py", "exec"), devg_ns)
+        devg_ns["os"] = gate["os"]
+        devg_ns["Path"] = gate["Path"]
+        devg_ns["zipfile"] = gate["zipfile"]
 
     _mem_hit = [False]
     mon = getattr(sys, "monitoring", None)
@@ -288,6 +342,10 @@ def main():
     try:
         if req["action"] == "snapshot":
             result = gate["snapshot_workspace"](req["roots"])
+        elif req["action"] == "inspect_d_evg":
+            result = devg_ns["inspect_deliverables_extended"](
+                req["roots"], req["input_snapshot"], req["final_reply"]
+            )
         else:
             result = gate["inspect_workspace"](
                 req["roots"], req["input_snapshot"], req["final_reply"]
@@ -391,6 +449,7 @@ class PreExitGateBridge:
 
     def __init__(self):
         self._gate_source = verify_pre_exit_gate_hash().decode("utf-8")
+        self._d_evg_source = D_EVG_PATH.read_text(encoding="utf-8")
 
     @staticmethod
     def _remaining(deadline: float, timeout_sec: float) -> float:
@@ -676,6 +735,12 @@ class PreExitGateBridge:
         total_read_bytes = 0
         previous = payload.get("input_snapshot", {}).get("files", {})
         snapshot = payload["action"] == "snapshot"
+        is_d_evg = payload["action"] == "inspect_d_evg"
+        inspect_exts = (
+            (".json", ".csv", ".tsv", ".zip", ".xlsx")
+            if is_d_evg
+            else (".json", ".csv", ".tsv", ".zip")
+        )
         for fp in dict.fromkeys([*walked, *cited]):
             info = files.get(fp)
             if info is None or not info[3] or info[0] == 0:
@@ -689,7 +754,7 @@ class PreExitGateBridge:
                     continue
             elif (
                 pre_exit_gate._is_scratch(fp)
-                or ext not in (".json", ".csv", ".tsv", ".zip")
+                or ext not in inspect_exts
                 or (info[2] in previous and previous[info[2]][:2] == info[:2])
             ):
                 continue
@@ -714,7 +779,62 @@ class PreExitGateBridge:
             "max_decompressed_bytes": MAX_DECOMPRESSED_BYTES,
             "worker_memory_bytes": WORKER_MEMORY_BYTES,
         }
+        if is_d_evg:
+            worker_request["d_evg_source"] = self._d_evg_source
         return await self._run_worker(session, worker_request, deadline, timeout_sec)
+
+    async def list_workspace_files(
+        self,
+        session: Any,
+        timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+    ) -> list[str]:
+        """Returns sorted visible workspace paths across gate roots (read-only)."""
+        roots = list(_roots_for(getattr(session, "workdir", None)))
+        deadline = asyncio.get_running_loop().time() + timeout_sec
+        walked, _ = await self._collect_metadata(
+            session, roots, [], deadline, timeout_sec
+        )
+        return sorted(dict.fromkeys(walked))
+
+    async def inspect_d_evg(
+        self,
+        session: Any,
+        input_snapshot: dict[str, Any] | None,
+        final_reply: str,
+    ) -> dict[str, Any]:
+        """Runs shared D-EVG (frozen pre_exit_gate + .xlsx checks) in bounded worker."""
+        if input_snapshot is None:
+            return {
+                "findings": [],
+                "total_findings": 0,
+                "checked_files": [],
+                "file_sizes": {},
+                "workspace_files": [],
+                "gate_error": None,
+                "skipped": "snapshot_unavailable",
+            }
+        roots = _roots_for(getattr(session, "workdir", None))
+        try:
+            return await self.exec_readonly(
+                session,
+                {
+                    "action": "inspect_d_evg",
+                    "roots": list(roots),
+                    "input_snapshot": input_snapshot,
+                    "final_reply": final_reply,
+                },
+            )
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            return {
+                "findings": [],
+                "total_findings": 0,
+                "checked_files": [],
+                "file_sizes": {},
+                "workspace_files": [],
+                "gate_error": f"{type(exc).__name__}: {exc}",
+            }
 
     async def snapshot(self, session: Any) -> dict[str, Any] | None:
         """Captures the initial read-only workspace snapshot before Turn 1."""
