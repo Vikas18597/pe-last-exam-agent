@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-3 repair checks and rollback inventory).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 stable snapshots and bounded verdicts).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -500,3 +500,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-3 [tracks empty formula errors, bounds finding
   display, and normalizes rollback inventory roots](competition-notes.md#opt-in-harness-features).
   [ACP D-EVG](../tools/acp/README.md) stages only the helpers each action uses.
+- 2026-12-20: Wave 20 PR-3 [rejects unstable snapshots, bounds defect identities,
+  preserves logical table columns, and counts unreadable ZIP members separately](competition-notes.md#opt-in-harness-features).
+  [ACP D-EVG](../tools/acp/README.md) no longer boots legacy readiness or installs public helpers.

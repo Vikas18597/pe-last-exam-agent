@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import hashlib
 import inspect
@@ -144,7 +144,8 @@ def _open_regular(path: Path, anchor_fd=None):
 
 
 def _file_version(st: os.stat_result) -> tuple[int, ...]:
-    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev,
+    changed = getattr(st, "st_birthtime_ns", st.st_ctime_ns) if os.name == "nt" else st.st_ctime_ns
+    return (st.st_size, st.st_mtime_ns, changed, st.st_dev,
             st.st_ino, stat.S_IMODE(st.st_mode))
 
 
@@ -152,7 +153,7 @@ def _read_regular_bounded(path: Path, limit: int, anchor_fd=None) -> bytes:
     return _capture_regular(path, limit, anchor_fd)[0]
 
 
-def _capture_regular(path: Path, limit: int, anchor_fd=None) -> tuple[bytes, int]:
+def _capture_regular(path: Path, limit: int, anchor_fd=None) -> tuple[bytes, tuple[int, ...]]:
     with _open_regular(path, anchor_fd) as handle:
         st = os.fstat(handle.fileno())
         if st.st_size > limit:
@@ -160,17 +161,21 @@ def _capture_regular(path: Path, limit: int, anchor_fd=None) -> tuple[bytes, int
         raw = handle.read(st.st_size + 1)
         if len(raw) != st.st_size or _file_version(st) != _file_version(os.fstat(handle.fileno())):
             raise OSError("file changed during read")
-        return raw, stat.S_IMODE(st.st_mode)
+        return raw, _file_version(st)
 
 
-def _entry_record(path: Path) -> str:
+def _entry_metadata(path: Path) -> tuple[os.stat_result, str]:
     with _parent_directory(path) as (name, fd):
         st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if not stat.S_ISLNK(st.st_mode):
             kind = _stat_kind(st)
-            return f"directory:{stat.S_IMODE(st.st_mode):04o}" if kind == "directory" else kind
+            return st, f"directory:{stat.S_IMODE(st.st_mode):04o}" if kind == "directory" else kind
         is_dir = bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0))
-        return f"link:{int(is_dir)}:{os.readlink(name, dir_fd=fd)}"
+        return st, f"link:{int(is_dir)}:{os.readlink(name, dir_fd=fd)}"
+
+
+def _entry_record(path: Path) -> str:
+    return _entry_metadata(path)[1]
 
 
 def _set_directory_mode(path: Path, mode: int | None = None):
@@ -320,7 +325,7 @@ def _restore_regular(path: Path, data: bytes, expected_sha: str, mode: int) -> s
 _PATH_SCRIPT = "import os, stat\nfrom pathlib import Path\nfrom contextlib import contextmanager\n" + "\n".join(
     inspect.getsource(fn)
     for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf,
-               _open_regular, _entry_record, _set_directory_mode, _file_version)
+               _open_regular, _entry_metadata, _entry_record, _set_directory_mode, _file_version)
 )
 
 
@@ -388,9 +393,10 @@ def _match_root_and_check_regular(
 
 def _walk_inventory(
     root: Path, *, failures: list[str] | None = None, recover: bool = False,
-) -> dict[str, str]:
+) -> dict[str, tuple[str, tuple[int, ...]]]:
     """Returns the workspace inventory (excluding .git) without following links."""
-    records = {".": _entry_record(root)}
+    root_stat, root_kind = _entry_metadata(root)
+    records = {".": (root_kind, _file_version(root_stat))}
     stack: list[Path] = [root]
     while stack:
         current = stack.pop()
@@ -408,13 +414,13 @@ def _walk_inventory(
         for child in children:
             rel = child.relative_to(root).as_posix()
             try:
-                kind = _entry_record(child)
+                st, kind = _entry_metadata(child)
             except OSError:
                 if failures is None:
                     raise
                 failures.append(rel)
                 continue
-            records[rel] = kind
+            records[rel] = (kind, _file_version(st))
             if _is_directory_record(kind):
                 stack.append(child)
     return dict(sorted(records.items()))
@@ -468,12 +474,10 @@ def _is_cancelled_exc(exc: BaseException) -> bool:
 
 async def snapshot_via_session(
     session: Any,
-    paths: Sequence[str],
     *,
     max_file_bytes: int = MAX_SESSION_SNAPSHOT_FILE_BYTES,
     max_total_bytes: int = MAX_SESSION_SNAPSHOT_TOTAL_BYTES,
     allowed_roots: Sequence[str],
-    pre_repair_inventory: Mapping[str, str],
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """Captures exact raw bytes + SHA-256 of deliverable files over a PLE Session.
@@ -484,25 +488,32 @@ async def snapshot_via_session(
     files: dict[str, dict[str, Any]] = {}
     total_bytes = 0
     try:
-        normalized_paths = {_validate_posix_session_path(p, allowed_roots) for p in paths}
+        from harness.gate_bridge import PreExitGateBridge
+
+        roots = list(dict.fromkeys(_validate_posix_session_path(root, allowed_roots, allow_root=True)
+                                   for root in allowed_roots))
+        bridge = PreExitGateBridge()
+        entries = await bridge._workspace_inventory(session, roots=roots, deadline=deadline)
         inventory = {_validate_posix_session_path(p, allowed_roots, allow_root=_is_directory_record(kind)): kind
-                     for p, kind in pre_repair_inventory.items()}
+                     for p, (kind, _) in entries.items()}
         if any(kind != "file" and not _is_directory_record(kind) and not kind.startswith(("link:0:", "link:1:"))
                for kind in inventory.values()):
             raise ValueError("snapshot contains an unsupported workspace entry")
-        if normalized_paths != {p for p, kind in inventory.items() if kind == "file"}:
-            raise ValueError("snapshot inventory is incomplete")
-        for fp in sorted(normalized_paths):
-            data, mode = await _session_read(
+        for fp in sorted(p for p, kind in inventory.items() if kind == "file"):
+            data, version = await _session_read(
                 session, fp, min(max_file_bytes, max_total_bytes - total_bytes), deadline,
             )
+            if version != entries[fp][1]:
+                raise ValueError("file changed before snapshot read")
             total_bytes += len(data)
             files[fp] = {
                 "data": data,
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "size_bytes": len(data),
-                "mode": mode,
+                "mode": version[-1],
             }
+        if await bridge._workspace_inventory(session, roots=roots, deadline=deadline) != entries:
+            raise ValueError("snapshot inventory changed during capture")
     except Exception as exc:
         if _is_cancelled_exc(exc):
             raise
@@ -630,7 +641,7 @@ async def _session_file_command(
 
 async def _session_read(
     session: Any, path: str, limit: int, deadline: float | None,
-) -> tuple[bytes, int]:
+) -> tuple[bytes, tuple[int, ...]]:
     identity = None
     data = bytearray()
     while True:
@@ -648,7 +659,7 @@ async def _session_read(
             raise ValueError("incomplete snapshot read")
         data.extend(chunk)
         if len(data) == size:
-            return bytes(data), current[5]
+            return bytes(data), tuple(current)
 
 
 async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bool:

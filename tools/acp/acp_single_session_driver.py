@@ -75,9 +75,8 @@ _BACKUP_NAMES = {
     "pre_exit_gate.py", "readiness_check_v15a.py", "workspace_manifest.py",
     ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
 }
-_D_EVG_BACKUP_NAMES = (_BACKUP_NAMES - {".fm_w16_initial_snapshot.json"}) | {
-    "d_evg.py",
-    "snapshot.py",
+_D_EVG_BACKUP_NAMES = {
+    "pre_exit_gate.py", "workspace_manifest.py", "d_evg.py", "snapshot.py",
     ".fm_d_evg_initial_snapshot.json",
 }
 
@@ -235,12 +234,12 @@ def inject_container_helpers(
     task_container: str,
     workdir: str,
     *,
-    readiness_path: Path,
+    readiness_path: Path | None = None,
     started_epoch: float,
     budget_sec: float,
     include_d_evg: bool = False,
 ) -> dict[str, Any]:
-    """Inject frozen pre_exit_gate.py, readiness_check_v15a.py, workspace_manifest.py (and optional d_evg.py)."""
+    """Prepare the selected verifier and capture its initial workspace snapshot."""
     peg_path = _resolve_helper_file("pre_exit_gate.py")
     wm_path = HERE / "workspace_manifest.py"
 
@@ -250,14 +249,59 @@ def inject_container_helpers(
         raise RuntimeError(
             f"Frozen pre_exit_gate.py SHA mismatch: {peg_sha} != {FROZEN_PRE_EXIT_GATE_SHA256}"
         )
-    rc_bytes = readiness_path.read_bytes()
     wm_bytes = wm_path.read_bytes()
 
     helpers = {
         "pre_exit_gate.py": base64.b64encode(peg_bytes).decode("ascii"),
-        "readiness_check_v15a.py": base64.b64encode(rc_bytes).decode("ascii"),
         "workspace_manifest.py": base64.b64encode(wm_bytes).decode("ascii"),
     }
+    if include_d_evg:
+        for name in ("d_evg.py", "snapshot.py"):
+            helpers[name] = base64.b64encode(_resolve_helper_file(name).read_bytes()).decode("ascii")
+        snapshot_script = _INSTALL_HELPERS + r"""
+d = json.load(sys.stdin)
+target = pathlib.Path('/tmp')
+with tempfile.TemporaryDirectory(dir=target) as tmp:
+    stage = pathlib.Path(tmp)
+    install(stage, target / '.fm_tool_calls', b'0\n')
+    for name, encoded in d['helpers'].items():
+        (stage / name).write_bytes(base64.b64decode(encoded))
+    sys.path.insert(0, tmp)
+    import d_evg
+    print(json.dumps(d_evg.snapshot_workspace([d['workdir']])))
+"""
+        initial = None
+        try:
+            proc = _docker_exec_in_task(
+                toolbox,
+                task_container,
+                workdir,
+                ["python3", "-I", "-c", snapshot_script],
+                stdin_text=json.dumps({
+                    "helpers": {name: helpers[name] for name in ("pre_exit_gate.py", "d_evg.py", "snapshot.py")},
+                    "workdir": workdir,
+                }),
+                timeout_s=45,
+            )
+            if proc.returncode == 0:
+                candidate = json.loads(proc.stdout)
+                if isinstance(candidate, dict):
+                    initial = candidate
+        except (OSError, ValueError, subprocess.SubprocessError):
+            initial = None
+        helpers[".fm_d_evg_initial_snapshot.json"] = base64.b64encode(
+            (json.dumps(initial) + "\n").encode("utf-8")
+        ).decode("ascii")
+        return {
+            "ok": initial is not None,
+            "pre_exit_gate_sha256": peg_sha,
+            "workspace_manifest_sha256": hashlib.sha256(wm_bytes).hexdigest(),
+            "_host_backup": helpers,
+        }
+
+    if readiness_path is None:
+        raise ValueError("Legacy verifier requires a readiness helper")
+    helpers["readiness_check_v15a.py"] = base64.b64encode(readiness_path.read_bytes()).decode("ascii")
     boot_script = _INSTALL_HELPERS + r"""
 import hashlib
 
@@ -288,16 +332,15 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         'workspace_manifest_sha256': hashlib.sha256(helpers['workspace_manifest.py']).hexdigest(),
         'boot_manifest_b64': base64.b64encode(boot).decode('ascii'),
     }
-    if not d['include_d_evg']:
-        import workspace_manifest as wm_mod
-        initial = wm_mod.capture_initial_snapshot(d['workdir'])
-        initial_bytes = (json.dumps(initial, sort_keys=True) + '\n').encode('utf-8')
-        install(stage, target / '.fm_w16_initial_snapshot.json', initial_bytes)
-        out.update({
-            'initial_inventory_complete': initial['inventory_complete'],
-            'initial_files_count': len(initial['files']) if initial['inventory_complete'] else None,
-            'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
-        })
+    import workspace_manifest as wm_mod
+    initial = wm_mod.capture_initial_snapshot(d['workdir'])
+    initial_bytes = (json.dumps(initial, sort_keys=True) + '\n').encode('utf-8')
+    install(stage, target / '.fm_w16_initial_snapshot.json', initial_bytes)
+    out.update({
+        'initial_inventory_complete': initial['inventory_complete'],
+        'initial_files_count': len(initial['files']) if initial['inventory_complete'] else None,
+        'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
+    })
     print(json.dumps(out))
 """
     envelope = json.dumps({
@@ -305,7 +348,6 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         "workdir": workdir,
         "started_epoch": started_epoch,
         "budget_sec": budget_sec,
-        "include_d_evg": include_d_evg,
     })
     proc = _docker_exec_in_task(
         toolbox,
@@ -318,48 +360,11 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     if proc.returncode != 0:
         raise RuntimeError(f"Container boot injection failed rc={proc.returncode}: {proc.stderr[:400]}")
     boot_info = json.loads(proc.stdout.strip().splitlines()[-1])
-    host_backup = {
+    boot_info["_host_backup"] = {
         **helpers,
         ".fm_boot_manifest.json": boot_info.pop("boot_manifest_b64"),
+        ".fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
     }
-    if not include_d_evg:
-        host_backup[".fm_w16_initial_snapshot.json"] = boot_info.pop("initial_snapshot_b64")
-    if include_d_evg:
-        for name in ("d_evg.py", "snapshot.py"):
-            host_backup[name] = base64.b64encode(_resolve_helper_file(name).read_bytes()).decode("ascii")
-        snapshot_script = _INSTALL_HELPERS + r"""
-d = json.load(sys.stdin)
-with tempfile.TemporaryDirectory(dir=pathlib.Path('/tmp')) as tmp:
-    stage = pathlib.Path(tmp)
-    for name, encoded in d['helpers'].items():
-        (stage / name).write_bytes(base64.b64decode(encoded))
-    sys.path.insert(0, tmp)
-    import d_evg
-    print(json.dumps(d_evg.snapshot_workspace([d['workdir']])))
-"""
-        initial = None
-        try:
-            proc = _docker_exec_in_task(
-                toolbox,
-                task_container,
-                workdir,
-                ["python3", "-I", "-c", snapshot_script],
-                stdin_text=json.dumps({
-                    "helpers": {name: host_backup[name] for name in ("pre_exit_gate.py", "d_evg.py", "snapshot.py")},
-                    "workdir": workdir,
-                }),
-                timeout_s=45,
-            )
-            if proc.returncode == 0:
-                candidate = json.loads(proc.stdout)
-                if isinstance(candidate, dict):
-                    initial = candidate
-        except (OSError, ValueError, subprocess.SubprocessError):
-            initial = None
-        host_backup[".fm_d_evg_initial_snapshot.json"] = base64.b64encode(
-            (json.dumps(initial) + "\n").encode("utf-8")
-        ).decode("ascii")
-    boot_info["_host_backup"] = host_backup
     return boot_info
 
 
@@ -374,8 +379,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     for name, encoded in d['helpers'].items():
         expected = base64.b64decode(encoded)
         (stage / name).write_bytes(expected)
-        if (action != 'cleanup'
-                and (not d['d_evg_mode'] or name in ('pre_exit_gate.py', 'workspace_manifest.py'))
+        if (action != 'cleanup' and not d['d_evg_mode']
                 and not matches(target / name, expected)):
             install(stage, target / name, expected)
     sys.path.insert(0, tmp)
@@ -1410,7 +1414,7 @@ def _run_acp_episode(
 
     copilot_exe = find_copilot_exe()
     mcp_script = _resolve_helper_file("task_container_mcp_v5.py").resolve()
-    readiness_path = _resolve_helper_file("readiness_check_v15a.py")
+    readiness_path = None if d_evg_mode else _resolve_helper_file("readiness_check_v15a.py")
     token = get_personal_token(gh_config_dir)
 
     episode_t0 = time.monotonic()
@@ -1418,12 +1422,13 @@ def _run_acp_episode(
     t_end = episode_t0 + float(wall_clock_cap_s)
 
     inject_kwargs: dict[str, Any] = {
-        "readiness_path": readiness_path,
         "started_epoch": episode_started_epoch,
         "budget_sec": float(wall_clock_cap_s),
     }
     if d_evg_mode:
         inject_kwargs["include_d_evg"] = True
+    else:
+        inject_kwargs["readiness_path"] = readiness_path
     boot_info = inject_container_helpers(
         toolbox,
         task_container,

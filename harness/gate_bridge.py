@@ -60,9 +60,11 @@ def stat_entry(fp):
         if strict:
             path = Path(fp)
             _check_parents(path)
+            if full:
+                st, kind = _entry_metadata(path)
+                return [st.st_size, st.st_mtime_ns, str(path), kind, _file_version(st)]
             st = path.lstat()
-            kind = _stat_kind(st)
-            return [st.st_size, st.st_mtime_ns, str(path), _entry_record(path) if full else kind == "file"]
+            return [st.st_size, st.st_mtime_ns, str(path), _stat_kind(st) == "file"]
         st = os.stat(fp)
     except (FileNotFoundError, ValueError):
         if full:
@@ -438,11 +440,19 @@ def verify_pre_exit_gate_hash() -> bytes:
     return data
 
 
-def _roots_for(workdir: str | None) -> tuple[str, ...]:
+def _roots_for(workdir: str | None, *, strict: bool = False) -> tuple[str, ...]:
     roots = list(pre_exit_gate.DEFAULT_ROOTS)
-    if workdir and workdir.startswith("/") and workdir not in ("/", *roots):
+    if workdir and workdir.startswith("/") and workdir not in ("/", *roots) and (
+        not strict or posixpath.normpath(workdir) != "/"
+    ):
         roots.append(workdir)
     return tuple(roots)
+
+
+def _canonical_workspace_roots(roots: list[str]) -> list[str]:
+    if any(".." in root.split("/") for root in roots):
+        raise ValueError("workspace root contains traversal")
+    return list(dict.fromkeys(posixpath.normpath(root) for root in roots))
 
 
 def _extract_json(output: str) -> dict[str, Any]:
@@ -462,7 +472,7 @@ def _extract_json(output: str) -> dict[str, Any]:
 def _is_valid_stat_info(info: Any, full: bool) -> bool:
     return (
         isinstance(info, list)
-        and len(info) == 4
+        and len(info) == (5 if full else 4)
         and type(info[0]) is int
         and info[0] >= 0
         and type(info[1]) is int
@@ -470,7 +480,9 @@ def _is_valid_stat_info(info: Any, full: bool) -> bool:
         and ((isinstance(info[3], str) and
               (info[3] in ("file", "link", "junction", "special")
                or _is_directory_record(info[3])
-               or info[3].startswith(("link:0:", "link:1:"))))
+               or info[3].startswith(("link:0:", "link:1:")))
+              and isinstance(info[4], list) and len(info[4]) == 6
+              and all(type(value) is int for value in info[4]))
              if full else isinstance(info[3], bool))
     )
 
@@ -536,10 +548,6 @@ class PreExitGateBridge:
         full: bool = False,
         rollback_failures: list[str] | None = None,
     ) -> tuple[list[str], dict[str, list[Any]]]:
-        if strict:
-            if any(".." in root.split("/") for root in roots):
-                raise ValueError("workspace root contains traversal")
-            roots = list(dict.fromkeys(posixpath.normpath(root) for root in roots))
         walked: list[str] = []
         files: dict[str, list[Any]] = {}
         offset = 0
@@ -802,7 +810,10 @@ class PreExitGateBridge:
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         self._remaining(deadline, timeout_sec)
         is_d_evg = payload["action"] == "inspect_d_evg"
+        strict = is_d_evg or payload.get("strict", False)
         roots = list(payload["roots"])
+        if strict:
+            roots = _canonical_workspace_roots(roots)
         if is_d_evg:
             citations = d_evg._citations(payload.get("final_reply", ""), roots)
         else:
@@ -813,7 +824,6 @@ class PreExitGateBridge:
                 and "/.../" not in match.group(1)
             }
         cited = sorted({path for path, _ in citations})
-        strict = is_d_evg or payload.get("strict", False)
         snapshot = payload["action"] == "snapshot"
         walked, files = await self._collect_metadata(
             session,
@@ -889,7 +899,7 @@ class PreExitGateBridge:
         worker_request = {
             "gate_source": self._gate_source,
             "action": payload["action"],
-            "roots": list(payload["roots"]),
+            "roots": roots,
             "walked": sorted(walked) if snapshot and strict else walked,
             "files": {fp: info for fp, info in files.items() if not strict or info[3]},
             "contents_b64": contents_b64,
@@ -919,7 +929,22 @@ class PreExitGateBridge:
     ) -> dict[str, str]:
         """Returns the workspace inventory, recording skipped subtrees during rollback."""
         if roots is None:
-            roots = list(_roots_for(getattr(session, "workdir", None)))
+            roots = list(_roots_for(getattr(session, "workdir", None), strict=True))
+        entries = await self._workspace_inventory(
+            session, roots=_canonical_workspace_roots(roots), timeout_sec=timeout_sec,
+            deadline=deadline, rollback_failures=rollback_failures,
+        )
+        return {path: kind for path, (kind, _) in entries.items()}
+
+    async def _workspace_inventory(
+        self,
+        session: Any,
+        *,
+        roots: list[str],
+        timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        deadline: float | None = None,
+        rollback_failures: list[str] | None = None,
+    ) -> dict[str, tuple[str, tuple[int, ...]]]:
         gate_deadline = asyncio.get_running_loop().time() + timeout_sec
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         walked, files = await self._collect_metadata(
@@ -928,7 +953,8 @@ class PreExitGateBridge:
         )
         if set(walked) != files.keys():
             raise RuntimeError("workspace inventory is incomplete")
-        return {path: info[3] for path, info in files.items()}
+        self._remaining(deadline, timeout_sec)
+        return {path: (info[3], tuple(info[4])) for path, info in files.items()}
 
     async def inspect_d_evg(
         self,
@@ -949,7 +975,7 @@ class PreExitGateBridge:
                 "gate_error": None,
                 "skipped": "snapshot_unavailable",
             }
-        roots = _roots_for(getattr(session, "workdir", None))
+        roots = _roots_for(getattr(session, "workdir", None), strict=True)
         try:
             return await self.exec_readonly(
                 session,
@@ -975,7 +1001,8 @@ class PreExitGateBridge:
 
     async def snapshot(self, session: Any, *, strict: bool = False) -> dict[str, Any] | None:
         """Captures the initial read-only workspace snapshot before Turn 1."""
-        roots = _roots_for(getattr(session, "workdir", None))
+        workdir = getattr(session, "workdir", None)
+        roots = _roots_for(workdir, strict=True) if strict else _roots_for(workdir)
         try:
             return await self.exec_readonly(
                 session,

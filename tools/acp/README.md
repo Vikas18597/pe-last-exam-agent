@@ -23,12 +23,11 @@ admission or acceptance regardless of the enrichment budget.
 
 ## Live prerequisites
 
-Even in control mode, the driver needs Copilot CLI, `gh`, Docker with the
-configured toolbox and Linux task container, and the trusted Step-0 parity
-helper bundle from the repo owner:
-`task_container_mcp_v5.py` and `readiness_check_v15a.py`. These two scripts are
-not shipped in this checkout; point `PLE_ACP_HELPER_DIR` at that bundle. The
-driver checks for both before requesting credentials and uses the frozen
+The driver needs Copilot CLI, `gh`, Docker with the configured toolbox and
+Linux task container, and the trusted `task_container_mcp_v5.py` from the
+repo owner. Legacy modes also need `readiness_check_v15a.py`. These scripts
+are not shipped in this checkout; point `PLE_ACP_HELPER_DIR` at the Step-0 parity
+helper bundle. The driver checks for the required scripts before requesting credentials and uses the frozen
 `harness/pre_exit_gate.py` from this repository. Before live use, follow the
 [data, runtime, model-access and budget gates](../../docs/readiness.md).
 The offline tests require no credentials, helpers, task data or spend.
@@ -40,8 +39,8 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
-- `--mode d_evg` — injects shared `harness/d_evg.py` and `harness/snapshot.py` alongside the existing
-  helpers (preserving `FROZEN_PRE_EXIT_GATE_SHA256` verification), runs
+- `--mode d_evg` — privately stages shared `harness/d_evg.py`, `harness/snapshot.py`,
+  and the helpers they need (preserving `FROZEN_PRE_EXIT_GATE_SHA256` verification), runs
   `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
   repair when concrete defects exist and remaining time is at least 180 s,
   binds the inspected files to a full-workspace snapshot without capturing
@@ -55,16 +54,14 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   Partial improvements use the same verifier and input-preservation checks as
   complete repairs.
 
-In every mode, the driver keeps host-side copies of the injected helpers,
-the boot manifest, and each mode's initial inventory. Interlude, snapshot,
-post-Turn-2 and rollback checks leave intact `/tmp` copies of their staged
-public helpers alone and atomically replace missing or changed copies without
-writing through symlinks.
-Checks use `python3 -I` and freshly staged backup files rather than importing
-from the public `/tmp` paths. Backup bytes are not included in receipts.
-D-EVG actions stage only the files they consume, excluding the legacy readiness
-script and boot manifest. D-EVG's input-template metadata and its `d_evg.py`
-and `snapshot.py` helpers are never installed at public `/tmp` paths. If the
+In legacy modes, the driver keeps host-side copies of the injected helpers,
+the boot manifest, and the initial inventory. Legacy checks leave intact
+public `/tmp` copies alone and atomically replace missing or changed copies.
+All checks use `python3 -I` and freshly staged backup files. Backup bytes
+are not included in receipts.
+D-EVG does not require the legacy readiness script or create a boot manifest.
+Its helpers and initial inventory are staged privately and are never installed
+at public `/tmp` paths. If the
 initial D-EVG snapshot fails (including a timeout or a symlinked workspace root),
 Turn 1 still runs and D-EVG reports
 `snapshot_unavailable`. It leaves workbook parsing to the bounded shared verifier.
@@ -77,8 +74,9 @@ workspace and has its write bits removed. After a rejected Turn 2, once ACP has
 stopped, rollback restores file contents without copying the snapshot's
 read-only modes. Legacy rollback covers only the manifest's visible workspace
 scope. D-EVG captures all regular workspace files, including hidden entries,
-except `.git`; the harness helpers and manifests are staged outside the
-workspace. Its rollback leaves matching files in place and restores changed
+except `.git`, and rechecks the full inventory before publishing the snapshot.
+The harness helpers and manifests are staged outside the workspace.
+D-EVG rollback leaves matching files in place and restores changed
 file modes, symlink targets, directory modes, and directory shapes.
 ACP runs snapshot, rollback, and cleanup helpers from `/`, so recovery does not
 depend on the mutable workspace root. Stage-2 `Session.exec` has no cwd override

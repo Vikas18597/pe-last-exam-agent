@@ -389,11 +389,8 @@ def _entry_kind(path: Path) -> str:
     return "file" if stat.S_ISREG(info.st_mode) else "special"
 
 
-def _inventory(root: Path, *, full_workspace: bool = False) -> dict[str, str]:
+def _inventory(root: Path) -> dict[str, str]:
     """Inventory the visible workspace scope, skipping hidden entries and pruned directories."""
-    if full_workspace:
-        import snapshot
-        return snapshot._walk_inventory(root)
     records: dict[str, str] = {}
     pending = [root]
     while pending:
@@ -675,7 +672,11 @@ def _write_snapshot(
     else:
         files_dir.mkdir()
 
-    pre_turn2_entries = _inventory(root, full_workspace=full_workspace)
+    if full_workspace:
+        captured_entries = snapshot._walk_inventory(root)
+        pre_turn2_entries = {rel: kind for rel, (kind, _) in captured_entries.items()}
+    else:
+        pre_turn2_entries = _inventory(root)
     for relpath in pre_turn2_entries:
         _relative_path(relpath, full_workspace=full_workspace)
     if full_workspace:
@@ -699,9 +700,11 @@ def _write_snapshot(
         src = _regular_path(root, relative)
         dest = files_dir / relative
         if full_workspace:
-            data, mode = snapshot._capture_regular(
+            data, version = snapshot._capture_regular(
                 src, min(snapshot.MAX_SNAPSHOT_FILE_BYTES, remaining)
             )
+            if version != captured_entries[rel_p][1]:
+                raise ValueError("File changed before snapshot read")
             target = dest.relative_to(snap_root) if anchor_fd is not None else dest
             for parent in reversed(list(dest.parents)[:len(relative.parts) - 1]):
                 snapshot._ensure_directory(parent.relative_to(snap_root) if anchor_fd is not None else parent,
@@ -723,9 +726,11 @@ def _write_snapshot(
             "sha256": digest,
         }
         if full_workspace:
-            record["mode"] = mode
+            record["mode"] = version[-1]
         snapshotted.append(record)
 
+    if full_workspace and snapshot._walk_inventory(root) != captured_entries:
+        raise ValueError("Snapshot inventory changed during capture")
     meta = {
         "schema_version": SCHEMA_VERSION,
         "workspace_real": str(root),
@@ -865,7 +870,8 @@ def _restore_outputs(
     paths = {_relative_path(rel, full_workspace=full_workspace) for rel in pre}
 
     failures: list[str] = []
-    inventory = (snapshot._walk_inventory(root, failures=failures, recover=True)
+    inventory = ({rel: kind for rel, (kind, _) in
+                  snapshot._walk_inventory(root, failures=failures, recover=True).items()}
                  if full_workspace else _inventory(root))
     now = [(rel, _relative_path(rel, full_workspace=full_workspace), kind)
            for rel, kind in sorted(inventory.items(), reverse=True)]
@@ -981,7 +987,7 @@ def _restore_outputs(
                 except (OSError, ValueError):
                     failures.append(rel)
 
-    final = (snapshot._walk_inventory(root, failures=failures)
+    final = ({rel: kind for rel, (kind, _) in snapshot._walk_inventory(root, failures=failures).items()}
              if full_workspace else _inventory(root))
     failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
     all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)

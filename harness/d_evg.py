@@ -12,9 +12,10 @@ from collections import Counter
 from collections.abc import Sequence
 import csv
 from datetime import date, datetime
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import io
+from itertools import groupby
 import json
 import math
 import ntpath
@@ -55,6 +56,7 @@ MAX_ZIP_MEMBERS = 4096
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 MAX_WORKSPACE_READ_BYTES = 128 * 1024 * 1024
 MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
+MAX_DEFECT_IDENTITIES = 8192
 STRUCTURED_EXTS = (".json", ".csv", ".tsv")
 _READ_CHUNK_BYTES = 65536
 _ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError, ValueError)
@@ -654,6 +656,10 @@ def _json_children(items, location, display):
         yield value, (*location, key), display + part
 
 
+def _identity_digest(value):
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
 def _csv_issues(raw, label, delimiter, templates, report):
     try:
         text = raw.decode("utf-8-sig")
@@ -676,6 +682,7 @@ def _csv_issues(raw, label, delimiter, templates, report):
         report(f"CSV_DEFECT: {label} (fewer than 2 non-empty rows)", ("CSV_EMPTY",))
         return False
     header = [c.strip() for c in rows[0]]
+    header_identity = lru_cache(maxsize=128)(_identity_digest)
     for row_index, row in enumerate(rows[1:], start=2):
         if len(row) != len(header):
             report(
@@ -686,7 +693,8 @@ def _csv_issues(raw, label, delimiter, templates, report):
             if cell.strip().lower() in PLACEHOLDERS:
                 report(
                     f"CSV_DEFECT: {label} (placeholder/NaN at row {row_index} col {column})",
-                    ("CSV_PLACEHOLDER", row_index, column),
+                    ("CSV_PLACEHOLDER", row_index, column,
+                     header_identity(header[column - 1] if column <= len(header) else None)),
                 )
     if templates:
         match = pre_exit_gate._match_tmpl(set(header), label, {k: set(v) for k, v in templates.items()})
@@ -705,7 +713,6 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members, re
     defective_members = set()
     unreadable_members = set()
     unverified_members = set()
-    crc_failed = False
 
     def report(name, text, identity):
         defective_members.add(name)
@@ -737,17 +744,11 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members, re
                 report(name, f"UNVERIFIED_ZIP_MEMBER: {label} ({exc})", ("UNVERIFIED_ZIP_MEMBER",))
                 continue
             except _ZIP_ERRORS as exc:
-                if isinstance(exc, _InvalidZipMember):
-                    report(name, f"INVALID_ZIP_MEMBER: {label} ({exc})",
-                           ("INVALID_ZIP_MEMBER", str(exc)))
-                else:
-                    crc_failed = True
+                reason = str(exc) if isinstance(exc, _InvalidZipMember) else "integrity check failed"
+                report(name, f"INVALID_ZIP_MEMBER: {label} ({reason})",
+                       ("INVALID_ZIP_MEMBER", reason))
                 unreadable_members.add(name)
                 invalid_members.add(name)
-                defective_members.add(name)
-                if check_content and ext == ".xlsx" and info.file_size:
-                    report(name, f"INVALID_XLSX: {label} (unreadable ZIP member)",
-                           ("INVALID_XLSX", "unreadable ZIP member"))
                 continue
             if not check_content:
                 continue
@@ -763,9 +764,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook, cited_members, re
                 continue
             if invalid:
                 invalid_members.add(name)
-    if crc_failed:
-        record(None, f"INVALID_ZIP: {path} (CRC error)", ("INVALID_ZIP", "CRC error"))
-    elif not has_content and not defective_members:
+    if not has_content and not defective_members:
         record(None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive"))
     return (
         all_members, inspected_members, invalid_members, defective_members,
@@ -958,7 +957,11 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     inspection_sizes = sizes | {path: files[path][0] for path, member in citations
                                 if path in files and (member or not files[path][0])}
     display = set()
+    examples = {}
     defects = Counter()
+    defect_total = 0
+    artifact_identity = lru_cache(maxsize=64)(_identity_digest)
+    identity_overflow = set()
     unverified = 0
     defective_files = set()
     templates = input_snapshot.get("templates") or {}
@@ -978,16 +981,37 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     cached_formulas = []
     uncached_formulas = []
 
-    def record(path, member, text, identity):
-        nonlocal incomplete, unverified
+    def show(path, member, text, unverified=False):
+        source = (path, member, unverified)
+        if source in examples:
+            examples[source] = min(text, examples[source])
+        elif len(examples) < MAX_FINDINGS:
+            examples[source] = text
+        else:
+            last = max(examples, key=examples.__getitem__)
+            if text < examples[last]:
+                del examples[last]
+                examples[source] = text
         display.add(text)
         if len(display) > MAX_FINDINGS:
             display.remove(max(display))
+
+    def record(path, member, text, identity):
+        nonlocal incomplete, unverified, defect_total
         if identity[0].startswith("UNVERIFIED_"):
             incomplete = True
             unverified += 1
+            show(path, member, text, unverified=True)
         else:
-            defects[json.dumps((path, member, identity))] += 1
+            defect_total += 1
+            show(path, member, text)
+            if len(defects) < MAX_DEFECT_IDENTITIES:
+                defects[_identity_digest((artifact_identity((path, member)), identity))] += 1
+            elif path not in identity_overflow:
+                incomplete = True
+                identity_overflow.add(path)
+                show(path, None, f"UNVERIFIED_DEFECT_IDENTITIES: {path} (identity limit exceeded)",
+                     unverified=True)
         if path is not None:
             defective_files.add(path)
 
@@ -996,8 +1020,9 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         present_sheets.extend([path, member, *sheet] for sheet in sorted(present))
         populated_sheets.extend([path, member, *sheet] for sheet in sorted(populated))
         readable_workbook_parts.extend([path, member, part] for part in sorted(readable))
-        cached_formulas.extend([path, member, *cell] for cell in sorted(cached))
-        uncached_formulas.extend([path, member, *cell] for cell in sorted(uncached))
+        for groups, cells in ((cached_formulas, cached), (uncached_formulas, uncached)):
+            groups.extend([path, member, *sheet, [cell[-1] for cell in group]]
+                          for sheet, group in groupby(sorted(cells), key=lambda cell: cell[:2]))
 
     def missing(path, member=None):
         label = f"{path}::{member}" if member else path
@@ -1069,12 +1094,16 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     if not sizes:
         for finding in base["findings"]:
             record(None, None, finding, ("NO_DELIVERABLES",))
+    if identity_overflow:
+        representatives = set(examples.values())
+        remaining = MAX_FINDINGS - len(representatives)
+        display = representatives.union(sorted(display - representatives)[:remaining])
     display = sorted(display)
     return {
         "findings": display,
         "repair_findings": [f for f in display if not f.startswith("UNVERIFIED_")],
         "defect_counts": dict(defects),
-        "total_findings": sum(defects.values()) + unverified,
+        "total_findings": defect_total + unverified,
         "checked_files": deliverables,
         "file_sizes": inspection_sizes,
         "file_sha256": hashes,
@@ -1170,8 +1199,10 @@ def compare_repair_outcome(
     }
     before_defects = Counter(before_result.get("defect_counts", {}))
     after_defects = Counter(after_result.get("defect_counts", {}))
-    lost_formula_caches = set(map(tuple, before_result.get("cached_formulas", ()))) & set(
-        map(tuple, after_result.get("uncached_formulas", ()))
+    cached = {tuple(group[:-1]): set(group[-1]) for group in before_result.get("cached_formulas", ())}
+    lost_formula_caches = any(
+        not cached[tuple(group[:-1])].isdisjoint(group[-1])
+        for group in after_result.get("uncached_formulas", ()) if tuple(group[:-1]) in cached
     )
     accepted = False
     if before_result.get("gate_error") or after_result.get("gate_error"):

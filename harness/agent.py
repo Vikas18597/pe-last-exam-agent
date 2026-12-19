@@ -24,7 +24,6 @@ from harness.context_elision import (
 )
 from harness.gate_bridge import (
     PreExitGateBridge,
-    _roots_for,
     verify_pre_exit_gate_hash,
 )
 from harness.model_client import ModelClient, ModelError, ModelReply, Usage
@@ -262,15 +261,10 @@ class Agent:
         ):
             return final
 
-        roots = list(_roots_for(getattr(self.session, "workdir", None)))
+        roots = before["workspace_roots"]
         try:
-            inventory = await self.gate_bridge.list_workspace_files(
-                self.session, roots=roots, deadline=deadline,
-            )
-            regular = {p for p, kind in inventory.items() if kind == "file"}
             snap = await snapshot_via_session(
-                self.session, sorted(regular), allowed_roots=roots,
-                pre_repair_inventory=inventory, deadline=deadline,
+                self.session, allowed_roots=roots, deadline=deadline,
             )
             if snap.get("ok") and not d_evg.captured_generation_matches(before, snap["files"]):
                 snap = {"ok": False}

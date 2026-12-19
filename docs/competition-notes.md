@@ -370,22 +370,27 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   or duplicate worksheet coordinates is an integrity failure, including data
   nodes hidden outside their expected parents. The
   [shared verifier](../harness/d_evg.py) also
-  rejects malformed CSV and TSV quoting in both files and ZIP members. It
+  rejects malformed CSV and TSV quoting and binds placeholders to their column
+  headers in both files and ZIP members. It
   checks readable JSON, CSV, and TSV members when another ZIP member fails
   CRC, stream completion, or its declared length, or is ambiguous or uses an
-  unsupported compression method. It checks workbook part
+  unsupported compression method. Each unreadable ZIP member counts once, so
+  fixing one member can count as progress while another remains unreadable.
+  It checks workbook part
   readability even when workbook XML is invalid or declares an unsupported
   encoding, retains verified sheet defects, and binds unresolved
   workbook integrity findings to the inspected bytes.
   Files and archive members beyond the shared read limits are unverified
-  without suppressing verified sibling defects. Only concrete defects admit repair. When defects are found and
+  without suppressing verified sibling defects. The exact defect identity
+  budget also marks inspection incomplete without dropping the total count.
+  Only concrete defects admit repair. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
   snapshots regular file bytes, file and directory modes, and symlink targets, including
   hidden workspace entries outside `.git`.
   Pre-repair inspection, including [worker startup](../harness/gate_bridge.py),
   inventory, and capture share the Stage-2 pre-wrap-up deadline.
-  [Snapshot reads](../harness/snapshot.py) reject a file that changes while its
-  bytes are captured.
+  [Snapshot capture](../harness/snapshot.py) checks file versions during reads
+  and rechecks the full inventory before admitting repair.
   It skips repair if capture fails, the
   [visible files or absent citations change](../harness/d_evg.py), or too little
   time remains. It keeps at most
@@ -397,7 +402,7 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   leaving an artifact unverified, or changing pre-repair inputs, including
   empty directories and unchanged inputs inspected only because a summary cited
   them. Reinspection includes exact paths and explicit
-  `archive.zip::member` references under the configured workspace root from
+  `archive.zip::member` references under canonical workspace roots from
   both summaries, distinguishing unreadable archives from confirmed missing
   members and preserving spaces and colons in quoted POSIX paths. Explicitly
   cited hidden members receive the same bounded content checks as visible
