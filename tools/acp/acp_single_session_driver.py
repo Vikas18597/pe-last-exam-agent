@@ -989,20 +989,67 @@ def _is_late_turn1_usage(ev: dict[str, Any] | None, turn1_ids: list[Any]) -> boo
     )
 
 
+def _turn_start_ids(events: list[dict[str, Any] | None]) -> list[Any]:
+    return [
+        ev["data"]["turnId"]
+        for ev in events
+        if ev is not None and ev.get("type") == "assistant.turn_start"
+        and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
+    ]
+
+
+def _d_evg_followup_reply(
+    turn1_events: list[dict[str, Any] | None],
+    route_events: list[dict[str, Any] | None],
+    turn1_reply: str,
+    workspace: str,
+) -> tuple[str, str | None]:
+    ambiguous = "turn_attribution_unverified"
+    if not route_events or None in turn1_events:
+        return "", ambiguous
+    turn1_ids = _turn_start_ids(turn1_events)
+    roots = [workspace]
+    citations = d_evg._citations(turn1_reply, roots)
+    active = None
+    reply = ""
+    for event in route_events:
+        if event is None:
+            return "", ambiguous
+        kind = event.get("type")
+        if kind not in ("assistant.turn_start", "assistant.turn_end", "assistant.message"):
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return "", ambiguous
+        turn_id = data.get("turnId")
+        if kind == "assistant.turn_start":
+            if active is not None or not isinstance(turn_id, str) or not turn_id or turn_id in turn1_ids:
+                return "", ambiguous
+            active = turn_id
+        elif kind == "assistant.turn_end":
+            if active is None or turn_id != active:
+                return "", ambiguous
+            active = None
+        else:
+            content = data.get("content", "")
+            if not isinstance(content, str):
+                return "", ambiguous
+            if turn_id in turn1_ids:
+                if content.strip() and d_evg._citations(content, roots) != citations:
+                    return "", "turn1_reply_changed"
+            elif active is None or turn_id not in (None, active):
+                return "", ambiguous
+            elif content.strip():
+                reply = content
+    return (reply, None) if active is None else ("", ambiguous)
+
+
 def _attribute_late_turn1_usage(
     turn1_events: list[dict[str, Any] | None],
     route_events: list[dict[str, Any] | None],
 ) -> tuple[list[dict[str, Any] | None], list[dict[str, Any] | None]]:
-    def start_ids(events: list[dict[str, Any] | None]) -> list[Any]:
-        return [
-            ev["data"]["turnId"]
-            for ev in events
-            if ev is not None and ev.get("type") == "assistant.turn_start"
-            and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
-        ]
-
-    turn1_ids = start_ids(turn1_events)
-    followup_ids = start_ids(route_events)
+    turn1_ids = _turn_start_ids(turn1_events)
+    followup_ids = _turn_start_ids(route_events)
     distinct_turn1_ids = [turn_id for turn_id in turn1_ids if turn_id not in followup_ids]
     reused_id = len(distinct_turn1_ids) != len(turn1_ids)
     late_usage = []
@@ -1736,9 +1783,10 @@ def _run_acp_episode(
                             turn2_cancel_reason = client.last_cancel_reason
                             turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
                         shutdown_confirmed = client.close() is not None
+                        reply_error = None
                         if shutdown_confirmed:
                             followup_events = _read_session_events(cop_home, session_id)
-                            _, legacy_events = _split_followup_events(turn1_events, followup_events)
+                            route_events, legacy_events = _split_followup_events(turn1_events, followup_events)
                             legacy_summary = _summarize_events_slice(
                                 legacy_events or [], turn2_resp, followup=True, requested_model=model,
                             )
@@ -1753,10 +1801,17 @@ def _run_acp_episode(
                                     turn1_summary = _summarize_events_slice(
                                         [], turn1_resp, requested_model=model,
                                     )
+                            if d_evg_mode and turn2_status == "ok":
+                                assert snapshot_meta is not None
+                                turn2_reply, reply_error = _d_evg_followup_reply(
+                                    turn1_events, route_events, turn1_reply, snapshot_meta["workspace_real"],
+                                )
                         if not shutdown_confirmed:
                             post_valid_reason = "acp_shutdown_unconfirmed"
                         elif turn2_status != "ok":
                             post_valid_reason = f"turn2_status_{turn2_status}"
+                        elif reply_error is not None:
+                            post_valid_reason = reply_error
                         elif turn2_summary["served_models"] != [model]:
                             post_valid_reason = "turn2_model_unverified"
                         else:
@@ -1764,9 +1819,7 @@ def _run_acp_episode(
                                 assert interlude_d_evg is not None
                                 after_d_evg = run_container_d_evg(
                                     toolbox, task_container, workdir, host_backup=host_backup,
-                                    final_reply="\n".join((
-                                        turn1_reply, _assistant_summary(legacy_events or []),
-                                    )),
+                                    final_reply="\n".join((turn1_reply, turn2_reply)),
                                     protected_inputs=protected_inputs,
                                 )
                                 d_evg_verdict = d_evg.compare_repair_outcome(

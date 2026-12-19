@@ -690,6 +690,7 @@ async def rollback_via_session(
     *,
     allowed_roots: Sequence[str],
     on_mutation: Callable[[], None] | None = None,
+    on_restored: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Restores exact pre-repair bytes and workspace directory shapes."""
     if (
@@ -728,11 +729,10 @@ async def rollback_via_session(
     try:
         from harness.gate_bridge import PreExitGateBridge
 
-        post_inventory = await PreExitGateBridge().list_workspace_files(
-            session,
-            roots=[_validate_posix_session_path(root, allowed_roots, allow_root=True)
-                   for root in roots],
-            rollback_failures=failures,
+        bridge = PreExitGateBridge()
+        roots = [_validate_posix_session_path(root, allowed_roots, allow_root=True) for root in roots]
+        post_inventory = await bridge.list_workspace_files(
+            session, roots=roots, rollback_failures=failures,
         )
     except Exception as exc:
         if _is_cancelled_exc(exc):
@@ -884,7 +884,23 @@ async def rollback_via_session(
                     raise
                 failures.append(path)
 
-    all_hashes_verified = all(item["sha256_match"] for item in restored_files)
+    all_hashes_verified = False
+    if not failures:
+        if on_restored is not None:
+            on_restored()
+        try:
+            generation = await bridge._workspace_inventory(session, roots=roots)
+            all_hashes_verified = (
+                {path: kind for path, (kind, _) in generation.items()} == pre_inventory
+                and await session_inputs_unchanged(session, snapshot_record, ())
+                and generation == await bridge._workspace_inventory(session, roots=roots)
+            )
+            if not all_hashes_verified:
+                failures.append("post_rollback_inventory_changed")
+        except Exception as exc:
+            if _is_cancelled_exc(exc):
+                raise
+            failures.append("post_rollback_inventory_unavailable")
     unique_failures = sorted(set(failures))
     return {
         "rollback_complete": all_hashes_verified and not unique_failures,

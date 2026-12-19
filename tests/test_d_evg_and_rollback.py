@@ -662,6 +662,33 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(path.stat().st_mode, mode)
 
+    async def test_session_rollback_hashes_cover_the_final_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "a.bin", root / "b.bin"
+            for path in (first, second):
+                path.write_bytes(b"before")
+            session = _DiskSession(root)
+            snap = await snapshot_via_session(session, allowed_roots=["/app"])
+            for path in (first, second):
+                path.write_bytes(b"repair")
+            execute = session.exec
+
+            async def export_during_second_restore(command, timeout_sec=30):
+                response = await execute(command, timeout_sec)
+                request = json.loads(shlex.split(command)[-1])
+                if request.get("op") == "finish" and request["path"] == "/app/b.bin":
+                    self.assertEqual(first.read_bytes(), b"before")
+                    first.write_bytes(b"export")
+                return response
+
+            with patch.object(session, "exec", side_effect=export_during_second_restore):
+                result = await rollback_via_session(session, snap, allowed_roots=["/app"])
+            self.assertEqual(second.read_bytes(), b"before")
+            self.assertEqual(first.read_bytes(), b"export")
+            self.assertFalse(result["rollback_complete"], result)
+            self.assertFalse(result["all_hashes_verified"], result)
+
     async def test_rollback_preserves_unchanged_inode_and_restores_link_and_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2044,6 +2071,67 @@ class DEvgUnitTests(unittest.TestCase):
                 self.assertEqual(d_evg.compare_repair_outcome(before, edited_b)["reason"],
                                  "new_defects_introduced")
 
+    def test_fixing_one_missing_sheet_relationship_keeps_the_other_defect(self) -> None:
+        raw = _build_xlsx_bytes([("A", [[{"v": "1"}]]), ("B", [[{"v": "2"}]])])
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def inspect(relationships):
+                    output = io.BytesIO()
+                    with zipfile.ZipFile(io.BytesIO(raw)) as source, zipfile.ZipFile(output, "w") as archive:
+                        for member in source.namelist():
+                            data = source.read(member)
+                            if member == "xl/_rels/workbook.xml.rels":
+                                data = (
+                                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                                    f"{relationships}</Relationships>"
+                                ).encode("ascii")
+                            archive.writestr(member, data)
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("book.xlsx", output.getvalue())
+                    else:
+                        (root / "book.xlsx").write_bytes(output.getvalue())
+                    return d_evg.inspect_deliverables_extended([str(root)], {})
+
+                before = inspect("")
+                self.assertEqual(before["total_findings"], 2)
+                relation_a = (
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+                    'officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                )
+                after = inspect(relation_a)
+                self.assertEqual(after["total_findings"], 1)
+                self.assertIn("!B", after["findings"][0])
+                self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"], "strict_improvement")
+                edited_b = inspect(relation_a + '<Relationship Id="rId2" Type="unexpected" Target="sheet2.xml"/>')
+                self.assertEqual(d_evg.compare_repair_outcome(after, edited_b)["reason"], "new_defects_introduced")
+
+    def test_deep_json_display_path_stays_bounded_without_losing_sibling_findings(self) -> None:
+        long_key = "k" * (256 * 1024)
+        raw = '{"' + long_key + '":' + "[" * 400 + '"TBD"' + "]" * 400 + "}"
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if nested:
+                    with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                        archive.writestr("data.json", raw)
+                else:
+                    (root / "data.json").write_text(raw, encoding="utf-8")
+                (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+                tracemalloc.start()
+                try:
+                    result = d_evg.inspect_deliverables_extended([str(root)], {})
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 16 * 1024 * 1024)
+                self.assertEqual([f.split(":")[0] for f in result["repair_findings"]],
+                                 ["NULL_OR_NAN", "XLSX_DEFECT"])
+                self.assertIn("#DIV/0!", result["repair_findings"][1])
+                self.assertTrue(all(len(f) <= d_evg.MAX_FINDING_CHARS for f in result["repair_findings"]))
+
     def test_oversized_finding_text_is_bounded_but_compared_exactly(self) -> None:
         long_value = "#" + "X" * 300_000
         with tempfile.TemporaryDirectory() as tmp:
@@ -3211,7 +3299,7 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
                 server, url = await _start_serve_ws(client, env={"HARNESS_D_EVG": "true"}, gate=gate)
                 try:
-                    with (patch("harness.agent.session_inputs_unchanged", side_effect=inventory),
+                    with (patch.object(snapshot_helpers, "session_inputs_unchanged", side_effect=inventory),
                           patch.object(snapshot_helpers, "_session_file_command", side_effect=file_command)):
                         evaluator = _WorkspaceMockEvaluator(root)
                         done = await evaluator.run_task(url, "Build calc")
@@ -3592,6 +3680,22 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AcpDriverDEvgTests(unittest.TestCase):
+    def test_legacy_rollback_hashes_the_destination_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, backup = root / "work", root / "backup"
+            report = workspace / "output" / "report.csv"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"a,b\r\n1,2\r\n")
+            acp_driver.wm.snapshot_outputs(workspace, backup)
+            report.write_bytes(b"edited")
+            with patch.object(acp_driver.wm, "_sha256_file", wraps=acp_driver.wm._sha256_file) as digest:
+                result = acp_driver.wm.rollback_outputs(workspace, backup)
+            self.assertTrue(result["rollback_complete"], result)
+            self.assertTrue(result["all_hashes_verified"], result)
+            self.assertEqual(report.read_bytes(), b"a,b\r\n1,2\r\n")
+            self.assertEqual(sum(call.args == (report,) for call in digest.call_args_list), 1)
+
     def test_only_legacy_rollback_accepts_a_snapshot_without_episode_identity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -3706,6 +3810,7 @@ class AcpDriverDEvgTests(unittest.TestCase):
                 with patch.object(snapshot_helpers, "_walk_inventory", side_effect=export_after_final_walk):
                     result = acp_driver.wm.rollback_outputs(workspace, target, expected_snapshot=snap)
             self.assertFalse(result["rollback_complete"], result)
+            self.assertFalse(result["all_hashes_verified"], result)
             self.assertIn("report.xlsx", result["failures"])
 
     def test_rollback_restores_replaced_workspace_root(self) -> None:
@@ -4126,7 +4231,11 @@ exec(compile(script, '<container-check>', 'exec'),
         read_session_events = acp_driver._read_session_events
         accepted = {
             "accept", "compressed", "hidden_output", "csv_row_removal", "outside_root",
-            "partial",
+            "partial", "unlabelled_turn2_reply",
+        }
+        unattributed_replies = {
+            "late_turn1_citation": "turn1_reply_changed",
+            "unframed_reply": "turn_attribution_unverified",
         }
         for scenario in ("accept", "verdict_generation_mismatch", "input_changed",
                          "directory_changed", "link_changed",
@@ -4134,7 +4243,8 @@ exec(compile(script, '<container-check>', 'exec'),
                          "partial", "control", "late_first_output", "template_budget",
                          "snapshot_permission", "symlink_workdir", "turn1_citation",
                          "turn2_citation", "compressed", "hidden_output", "csv_row_removal",
-                         "outside_root", "template_timeout", "turn1_reply_refresh"):
+                         "outside_root", "template_timeout", "turn1_reply_refresh",
+                         "unlabelled_turn2_reply", *unattributed_replies):
             if scenario.endswith("_mode") and os.name != "posix":
                 continue
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
@@ -4280,11 +4390,19 @@ exec(compile(script, '<container-check>', 'exec'),
                 def read_events(cop_home, session_id):
                     events = read_session_events(cop_home, session_id)
                     event_reads.append(session_id)
+                    late = {"type": "assistant.message", "data": {
+                        "turnId": "t1", "content": f"Also see `{ws / 'missing.xlsx'}`.",
+                    }}
                     if scenario == "turn1_reply_refresh" and len(event_reads) > 1:
-                        late = {"type": "assistant.message", "data": {
-                            "turnId": "t1", "content": f"Also see `{ws / 'missing.xlsx'}`.",
-                        }}
-                        events = [*events[:-1], late, events[-1]]
+                        events.insert(len(events) - 1, late)
+                    if len(event_reads) == 3:
+                        if scenario == "late_turn1_citation":
+                            events.insert(len(events) - 2, late)
+                        elif scenario == "unframed_reply":
+                            late["data"].pop("turnId")
+                            events.insert(len(events) - 4, late)
+                        elif scenario == "unlabelled_turn2_reply":
+                            events[-2]["data"].pop("turnId")
                     return events
 
                 with (
@@ -4311,6 +4429,13 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertFalse(receipt["turn2"]["executed"])
                     self.assertEqual(receipt["interlude"]["trigger_reason"], "turn1_reply_changed")
                     self.assertEqual((ws / "calc.xlsx").read_bytes(), broken)
+                    continue
+                if scenario in unattributed_replies:
+                    self.assertTrue(receipt["turn2"]["executed"])
+                    self.assertFalse(receipt["post_turn2"]["validated"])
+                    self.assertEqual(receipt["post_turn2"]["reason"], unattributed_replies[scenario])
+                    self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+                    self.assertEqual(output.read_bytes(), broken)
                     continue
                 if citation_turn:
                     self.assertTrue(receipt["turn2"]["executed"])

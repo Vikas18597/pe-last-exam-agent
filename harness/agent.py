@@ -297,6 +297,10 @@ class Agent:
                 raise taskbridge.Cancelled()
             cancel_status = "interrupted_cancelled"
 
+        def mark_rollback_restored():
+            nonlocal cancel_status
+            cancel_status = "completed_unverified_cancelled"
+
         try:
             after_count = 0
             repaired_final = final
@@ -331,27 +335,8 @@ class Agent:
                 rb = await rollback_via_session(
                     self.session, snap, allowed_roots=roots,
                     on_mutation=mark_rollback_mutation,
+                    on_restored=mark_rollback_restored,
                 )
-                if rb["rollback_complete"]:
-                    cancel_status = "completed_unverified_cancelled"
-                    try:
-                        final_generation = await self.gate_bridge._workspace_inventory(
-                            self.session, roots=roots,
-                        )
-                        if (
-                            {path: kind for path, (kind, _) in final_generation.items()}
-                            != snap["pre_repair_inventory"]
-                            or not await session_inputs_unchanged(self.session, snap, ())
-                            or final_generation != await self.gate_bridge._workspace_inventory(
-                                self.session, roots=roots,
-                            )
-                        ):
-                            rb["failures"].append("post_rollback_inventory_changed")
-                    except (taskbridge.Cancelled, asyncio.CancelledError):
-                        raise
-                    except Exception:
-                        rb["failures"].append("post_rollback_inventory_unavailable")
-                    rb["rollback_complete"] = not rb["failures"]
                 self.last_text = pre_repair_last_text
                 self.session.final_message = pre_repair_session_final
                 await self.session.log(

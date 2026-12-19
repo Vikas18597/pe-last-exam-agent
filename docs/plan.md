@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-3 repair verdict binding).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 rollback and citation binding).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -34,7 +34,8 @@ Issues; each work item below becomes one Issue when it starts.
   snapshot/rollback wired behind default-OFF `HARNESS_D_EVG` and ACP
   `--mode d_evg`), and **PR-4** (`CC-EVG` cold-context executable verifier
   behind flags). PR-3 repair admission preserves formula caches and rejects
-  malformed CSV/TSV output in both runtimes.
+  malformed CSV/TSV output in both runtimes. D-EVG rollback reports success
+  only after checking the final workspace generation.
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
@@ -506,3 +507,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-3 [binds repair acceptance to the inspected workspace,
   keeps workbook-part findings independent, and prioritizes actionable defects](competition-notes.md#opt-in-harness-features).
   Full-workspace ACP rollback requires the episode snapshot identity.
+- 2026-12-20: Wave 20 PR-3 [verifies final D-EVG rollback bytes and modes,
+  isolates sheet mapping defects, and bounds JSON path display during traversal](competition-notes.md#opt-in-harness-features).
+  [ACP](../tools/acp/README.md) rejects late Turn-1 citation changes and keeps
+  legacy rollback on its existing per-file hash checks.

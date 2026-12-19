@@ -85,10 +85,12 @@ replaces that root so the evaluator cannot start another command, Stage-2
 rollback transport cannot run and the agent reports rollback incomplete.
 Repair is skipped if the bounded snapshot fails, and any change
 to a pre-repair input rejects the repair. Blocked files do not prevent
-unrelated restores. Rollback reports completion only after every restored
+unrelated restores. D-EVG rollback reports completion only after every restored
 file's digest and mode match the snapshot within one unchanged final
-inventory. In D-EVG mode, Turn 2 is skipped (`turn1_reply_changed`) if the
-Turn-1 reply changes after the baseline inspection.
+inventory. Legacy rollback retains its per-file hash checks without a final
+rehash. In D-EVG mode, Turn 2 is skipped (`turn1_reply_changed`) if the
+Turn-1 reply changes before dispatch. After dispatch, a late Turn-1 citation
+change or ambiguous message attribution rejects the repair and triggers rollback.
 
 The driver attempts ownership-checked cleanup on episode exit, even if the
 snapshot command did not return a receipt. In returned receipts,

@@ -416,6 +416,9 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   does not turn an unchanged input or a pre-existing hidden input into a deliverable.
   The comparison uses exact defect locations and occurrence counts, independent
   of the bounded display list; table placeholders are tracked by row and column.
+  The [shared verifier](../harness/d_evg.py) bounds JSON path display as it
+  traverses, without truncating comparison identity, and tracks sheet mapping
+  defects independently in standalone and ZIP-contained workbooks.
   Removing a cached result or observed error from a still-present formula
   without supplying a valid result leaves the repair unverified. An explicit
   cached empty string is a result, not a missing cache.
@@ -424,7 +427,9 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   possible. It restores changed bytes, modes, symlinks,
   and directory shapes without following workspace
   symlinks in container file operations, restores the absence of initially
-  missing roots, then compares complete inventories with canonical root keys.
+  missing roots, then verifies bytes and modes between matching final
+  inventories with canonical root keys in
+  [Stage-2](../harness/snapshot.py) and [ACP D-EVG](../tools/acp/workspace_manifest.py).
   [Rollback](../harness/snapshot.py) retries permission-denied operations with
   temporary owner access and continues restoring accessible siblings if a
   subtree cannot be recovered.

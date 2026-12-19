@@ -360,10 +360,12 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                     raise ValueError("duplicate or invalid content types declaration")
                 target[key] = value
 
-            def require_type(part: str, expected: str) -> None:
+            def content_type(part: str) -> str | None:
                 part = part.lower()
-                actual = overrides.get("/" + part, defaults.get(part.rsplit(".", 1)[-1]))
-                if actual != expected:
+                return overrides.get("/" + part, defaults.get(part.rsplit(".", 1)[-1]))
+
+            def require_type(part: str, expected: str) -> None:
+                if content_type(part) != expected:
                     raise ValueError("incorrect or missing part content type")
 
             def target_of(rel: ET.Element, source: str) -> str:
@@ -412,7 +414,6 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
             if sheets or rel_part in zf.NameToInfo:
                 require_type(rel_part, rel_type)
                 rels = _relationships(read_xml(rel_part))
-            package_identity = _identity_digest(sorted(part_digests.items()))
             shared_strings: list[str] | None = []
             shared = [rel for rel in rels.values() if rel.get("Type") == rel_ns + "/sharedStrings"]
             if shared:
@@ -446,20 +447,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
 
             sheet_parts = set()
 
-            def inspect_sheet(sheet):
-                rel = rels[sheet.attrib[f"{{{rel_ns}}}id"]]
-                sheet_type = rel.get("Type")
-                if sheet_type not in (rel_ns + "/worksheet", rel_ns + "/chartsheet"):
-                    raise ValueError("invalid sheet relationship")
-                sname, kind = sheet.attrib["name"], sheet_type.rsplit("/", 1)[1]
-                identity = (kind, sname.casefold())
-                present_sheets.add(identity)
-                part = target_of(rel, workbook)
-                if part.lower() in sheet_parts:
-                    raise ValueError("multiple sheets reference the same part")
-                sheet_parts.add(part.lower())
-                require_type(part, _XLSX_TYPE + kind + "+xml")
-                ws_root = read_xml(part)
+            def inspect_sheet(sname, kind, identity, ws_root):
                 if ws_root.tag != ns + kind:
                     raise ValueError("invalid sheet part")
                 if kind == "chartsheet":
@@ -577,19 +565,36 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
 
             populated = 0
             for sheet in sheets:
-                read_before = len(part_digests)
+                sname, rel_id = sheet.attrib["name"], sheet.attrib[f"{{{rel_ns}}}id"]
+                rel, part, mapping, data = None, None, None, None
                 try:
-                    populated += inspect_sheet(sheet)
+                    rel = rels[rel_id]
+                    sheet_type = rel.get("Type")
+                    if sheet_type not in (rel_ns + "/worksheet", rel_ns + "/chartsheet"):
+                        raise ValueError("invalid sheet relationship")
+                    kind = sheet_type.rsplit("/", 1)[1]
+                    identity = (kind, sname.casefold())
+                    present_sheets.add(identity)
+                    part = target_of(rel, workbook)
+                    if part.lower() in sheet_parts:
+                        raise ValueError("multiple sheets reference the same part")
+                    sheet_parts.add(part.lower())
+                    mapping = content_type(part)
+                    if mapping != _XLSX_TYPE + kind + "+xml":
+                        raise ValueError("incorrect or missing part content type")
+                    data = read_part(part)
+                    populated += inspect_sheet(sname, kind, identity, parse_xml(data))
                 except _BoundedReadError as exc:
                     unverified = unverified or str(exc)
                 except _InvalidZipMember:
                     continue
                 except (ET.ParseError, KeyError, *_ZIP_ERRORS) as exc:
                     part_invalid = True
-                    read = list(part_digests.items())[read_before:]
-                    part, digest = read[0] if read else (None, package_identity)
-                    report(f"INVALID_XLSX: {label}!{part or sheet.get('name')} ({exc})",
-                           ("INVALID_XLSX_PART", part, sheet.get("name"), str(exc), digest))
+                    digest = (part_digests[part] if data is not None else _identity_digest(
+                        (workbook, rel_id, sorted(rel.attrib.items()) if rel is not None else None, mapping)
+                    ))
+                    report(f"INVALID_XLSX: {label}!{part or sname} ({exc})",
+                           ("INVALID_XLSX_PART", part, sname, str(exc), digest))
             return populated
 
         with _BoundedZipFile(raw) as zf:
@@ -673,24 +678,30 @@ def _json_issues(raw, label, templates, record):
             name, keys = match
             info = templates[name]
             for key in keys - obj.keys():
-                report("MISSING_KEY", (key,), key, f"vs {name}")
+                report("MISSING_KEY", (_json_key_identity(key),), _bounded_text(key), f"vs {name}")
             for key in info.get("non_null", []):
                 if key in obj and obj[key] is None:
-                    report("NULL_OR_NAN", (key,), f"$.{key}", f"null for template key in {name}")
+                    report("NULL_OR_NAN", (_json_key_identity(key),), f"$.{_bounded_text(key)}",
+                           f"null for template key in {name}")
             for key, sub in (info.get("nested") or {}).items():
                 child = obj.get(key)
                 if isinstance(child, dict):
                     overlap = len(set(sub) & child.keys())
                     if overlap >= 2 and overlap / len(sub) >= 0.50:
                         for missing in set(sub) - child.keys():
-                            report("MISSING_KEY", (key, missing), f"{key}.{missing}", f"vs {name}")
+                            report("MISSING_KEY", (_json_key_identity(key), _json_key_identity(missing)),
+                                   f"{_bounded_text(key)}.{_bounded_text(missing)}", f"vs {name}")
     return False
 
 
 def _json_children(items, location, display):
     for key, value in items:
-        part = f"[{key}]" if isinstance(key, int) else f".{key}"
-        yield value, (*location, key), display + part
+        part = f"[{key}]" if isinstance(key, int) else f".{_bounded_text(key)}"
+        yield value, (*location, _json_key_identity(key)), _bounded_text(display + part)
+
+
+def _json_key_identity(key):
+    return (_identity_digest(key),) if isinstance(key, str) and len(key) > MAX_FINDING_CHARS else key
 
 
 def _identity_digest(value):
@@ -738,7 +749,8 @@ def _csv_issues(raw, label, delimiter, templates, report):
         if match:
             name, keys = match
             for missing in keys - set(header):
-                report(f"MISSING_KEY: {label}:{missing} (vs {name})", ("MISSING_KEY", missing, name))
+                report(f"MISSING_KEY: {label}:{_bounded_text(missing)} (vs {name})",
+                       ("MISSING_KEY", missing, name))
     return False
 
 

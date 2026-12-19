@@ -113,7 +113,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   corruption of cited hidden ZIP members, erased formula errors or caches,
   malformed CSV/TSV quotes, displaced table defects, and unstable snapshots
   that could lose pre-repair inputs, including empty directories. It also
-  rejects repairs if the workspace changes during post-repair verification.
+  rejects repairs if the workspace changes during post-repair verification
+  and reports rollback incomplete when restored bytes do not stay verified.
 - Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See

@@ -987,26 +987,28 @@ def _restore_outputs(
                 except (OSError, ValueError):
                     failures.append(rel)
 
-    final_versions = snapshot._walk_inventory(root, failures=failures) if full_workspace else None
-    final = ({rel: kind for rel, (kind, _) in final_versions.items()}
-             if full_workspace else _inventory(root))
-    failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
-    for relative, (_, expected_sha) in restore.items():
-        try:
-            if full_workspace:
+    all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)
+    if full_workspace:
+        verification_failures: list[str] = []
+        final_versions = snapshot._walk_inventory(root, failures=verification_failures)
+        final = {rel: kind for rel, (kind, _) in final_versions.items()}
+        for relative, (_, expected_sha) in restore.items():
+            try:
                 record = records[relative.as_posix()]
                 same = snapshot._regular_matches(
                     root / relative, expected_sha, record["size_bytes"], record["mode"],
                 )
-            else:
-                same = _sha256_file(_regular_path(root, relative)) == expected_sha
-        except (OSError, ValueError):
-            same = False
-        if not same:
-            failures.append(relative.as_posix())
-    if full_workspace and final_versions != snapshot._walk_inventory(root, failures=failures):
-        failures.append("post_rollback_inventory_changed")
-    all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)
+            except (OSError, ValueError):
+                same = False
+            if not same:
+                verification_failures.append(relative.as_posix())
+        if final_versions != snapshot._walk_inventory(root, failures=verification_failures):
+            verification_failures.append("post_rollback_inventory_changed")
+        failures.extend(verification_failures)
+        all_hashes_verified = all_hashes_verified and not verification_failures and final == pre
+    else:
+        final = _inventory(root)
+    failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
     return {
         "schema_version": SCHEMA_VERSION,
         "workspace_real": str(root),
