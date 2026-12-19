@@ -85,7 +85,10 @@ replaces that root so the evaluator cannot start another command, Stage-2
 rollback transport cannot run and the agent reports rollback incomplete.
 Repair is skipped if the bounded snapshot fails, and any change
 to a pre-repair input rejects the repair. Blocked files do not prevent
-unrelated restores.
+unrelated restores. Rollback reports completion only after every restored
+file's digest and mode match the snapshot within one unchanged final
+inventory. In D-EVG mode, Turn 2 is skipped (`turn1_reply_changed`) if the
+Turn-1 reply changes after the baseline inspection.
 
 The driver attempts ownership-checked cleanup on episode exit, even if the
 snapshot command did not return a receipt. In returned receipts,

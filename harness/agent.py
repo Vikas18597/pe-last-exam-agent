@@ -335,8 +335,17 @@ class Agent:
                 if rb["rollback_complete"]:
                     cancel_status = "completed_unverified_cancelled"
                     try:
-                        remaining = await self.gate_bridge.list_workspace_files(self.session, roots=roots)
-                        if remaining != snap["pre_repair_inventory"]:
+                        final_generation = await self.gate_bridge._workspace_inventory(
+                            self.session, roots=roots,
+                        )
+                        if (
+                            {path: kind for path, (kind, _) in final_generation.items()}
+                            != snap["pre_repair_inventory"]
+                            or not await session_inputs_unchanged(self.session, snap, ())
+                            or final_generation != await self.gate_bridge._workspace_inventory(
+                                self.session, roots=roots,
+                            )
+                        ):
                             rb["failures"].append("post_rollback_inventory_changed")
                     except (taskbridge.Cancelled, asyncio.CancelledError):
                         raise

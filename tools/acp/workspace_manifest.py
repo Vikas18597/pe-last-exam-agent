@@ -987,9 +987,25 @@ def _restore_outputs(
                 except (OSError, ValueError):
                     failures.append(rel)
 
-    final = ({rel: kind for rel, (kind, _) in snapshot._walk_inventory(root, failures=failures).items()}
+    final_versions = snapshot._walk_inventory(root, failures=failures) if full_workspace else None
+    final = ({rel: kind for rel, (kind, _) in final_versions.items()}
              if full_workspace else _inventory(root))
     failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))
+    for relative, (_, expected_sha) in restore.items():
+        try:
+            if full_workspace:
+                record = records[relative.as_posix()]
+                same = snapshot._regular_matches(
+                    root / relative, expected_sha, record["size_bytes"], record["mode"],
+                )
+            else:
+                same = _sha256_file(_regular_path(root, relative)) == expected_sha
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            failures.append(relative.as_posix())
+    if full_workspace and final_versions != snapshot._walk_inventory(root, failures=failures):
+        failures.append("post_rollback_inventory_changed")
     all_hashes_verified = not blocked and all(item["sha256_match"] for item in restored_files)
     return {
         "schema_version": SCHEMA_VERSION,

@@ -1697,6 +1697,8 @@ def _run_acp_episode(
                     trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
                     if turn1_summary["served_models"] != [model]:
                         trigger_bool, trigger_reason = False, "turn1_model_unverified"
+                    elif d_evg_mode and _assistant_summary(turn1_events) != turn1_reply:
+                        trigger_bool, trigger_reason = False, "turn1_reply_changed"
                 if trigger_bool:
                     manifest_block = (
                         ""

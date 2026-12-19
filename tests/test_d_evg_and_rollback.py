@@ -701,7 +701,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             (root / "broken.xlsx").write_bytes(broken)
             with patch.object(d_evg, "MAX_XLSX_BYTES", limit):
                 stage2 = await PreExitGateBridge().inspect_d_evg(_DiskSession(root), {}, "")
-                local = d_evg.inspect_deliverables_extended([str(root)])
+                local = d_evg.inspect_deliverables_extended([str(root)], {})
             for result in (stage2, local):
                 self.assertIsNone(result["gate_error"])
                 self.assertTrue(result["inspection_incomplete"])
@@ -727,7 +727,7 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(d_evg, "MAX_WORKSPACE_READ_BYTES", budget):
                 stage2 = await PreExitGateBridge().inspect_d_evg(_DiskSession(root), {}, "")
                 with patch.object(os, "walk", reverse_walk):
-                    local = d_evg.inspect_deliverables_extended([str(root)])
+                    local = d_evg.inspect_deliverables_extended([str(root)], {})
             for result, expected_archive in (
                 (stage2, "/app/a/report.zip"), (local, str(root / "a" / "report.zip")),
             ):
@@ -773,10 +773,10 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             with (root / "results.csv").open("wb") as csv_file:
                 csv_file.truncate(9 * 1024 * 1024)
             stage2 = await bridge.inspect_d_evg(session, {}, "")
-            local = d_evg.inspect_deliverables_extended([str(root)])
+            local = d_evg.inspect_deliverables_extended([str(root)], {})
             workbook.write_bytes(_valid_xlsx_bytes())
             stage2_after = await bridge.inspect_d_evg(session, {}, "")
-            local_after = d_evg.inspect_deliverables_extended([str(root)])
+            local_after = d_evg.inspect_deliverables_extended([str(root)], {})
 
             for before, after in ((stage2, stage2_after), (local, local_after)):
                 self.assertIsNone(before["gate_error"])
@@ -862,9 +862,9 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(bridge, "_read_file_bounded", side_effect=fail_stage2):
                 stage2 = await bridge.inspect_d_evg(session, {}, "")
             with patch.object(snapshot_helpers, "_read_regular_bounded", side_effect=fail_local):
-                local = d_evg.inspect_deliverables_extended([str(root)])
+                local = d_evg.inspect_deliverables_extended([str(root)], {})
             stage2_after = await bridge.inspect_d_evg(session, {}, "")
-            local_after = d_evg.inspect_deliverables_extended([str(root)])
+            local_after = d_evg.inspect_deliverables_extended([str(root)], {})
             for before, after in ((stage2, stage2_after), (local, local_after)):
                 self.assertTrue(before["inspection_incomplete"])
                 self.assertFalse(after["inspection_incomplete"])
@@ -1323,14 +1323,23 @@ class DEvgUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / label.rsplit("/", 1)[-1]
             path.write_bytes(raw)
-            report = d_evg.inspect_deliverables_extended([str(path.parent)])
+            report = d_evg.inspect_deliverables_extended([str(path.parent)], {})
             return [finding.replace(str(path), label, 1) for finding in report["findings"]]
 
     def test_local_verifier_requires_explicit_nonempty_roots(self) -> None:
         with self.assertRaises(TypeError):
             d_evg.inspect_deliverables_extended()
         with self.assertRaises(ValueError):
-            d_evg.inspect_deliverables_extended([])
+            d_evg.inspect_deliverables_extended([], {})
+
+    def test_local_verifier_requires_an_explicit_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "input.csv").write_bytes(b"a,b\n1,2\n")
+            with self.assertRaises(TypeError):
+                d_evg.inspect_deliverables_extended([tmp])
+            baseline = d_evg.snapshot_workspace([tmp])
+            self.assertEqual(d_evg.inspect_deliverables_extended([tmp], baseline)["checked_files"], [])
+            self.assertEqual(len(d_evg.inspect_deliverables_extended([tmp], {})["checked_files"]), 1)
 
     def test_repair_cannot_hide_second_crc_failure_behind_existing_one(self) -> None:
         broken = _build_xlsx_bytes([("S", [[{"t": "e", "v": "#REF!"}, {"t": "e", "v": "#DIV/0!"}]])])
@@ -1361,7 +1370,7 @@ class DEvgUnitTests(unittest.TestCase):
                 if corrupt_hidden:
                     data = data.replace(b"original hidden metadata", b"corrupt! hidden metadata")
                 path.write_bytes(data)
-                return d_evg.inspect_deliverables_extended([tmp])
+                return d_evg.inspect_deliverables_extended([tmp], {})
 
             before = inspect(broken)
             clean_repair = inspect(fixed)
@@ -1379,7 +1388,7 @@ class DEvgUnitTests(unittest.TestCase):
             )
             inspect(fixed)
             hidden_citation = d_evg.inspect_deliverables_extended(
-                [tmp], final_reply=f"See `{path}::.metadata`.",
+                [tmp], {}, final_reply=f"See `{path}::.metadata`.",
             )
             self.assertNotIn(f"MISSING_OR_EMPTY: {path}::.metadata", hidden_citation["findings"])
             self.assertIn(".metadata", hidden_citation["archive_members"][str(path)])
@@ -1417,7 +1426,7 @@ class DEvgUnitTests(unittest.TestCase):
                 with zipfile.ZipFile(path, "w") as archive:
                     archive.writestr("report.xlsx", visible_book)
                     archive.writestr(hidden, hidden_book)
-                return d_evg.inspect_deliverables_extended([tmp], final_reply=reply)
+                return d_evg.inspect_deliverables_extended([tmp], {}, final_reply=reply)
 
             before = inspect(_div0_xlsx_bytes(), valid)
             self.assertIn(hidden, before["clean_archive_members"][str(path)])
@@ -1438,7 +1447,7 @@ class DEvgUnitTests(unittest.TestCase):
                 with zipfile.ZipFile(path, "w") as archive:
                     archive.writestr(".report.xlsx", raw)
                     archive.writestr("__MACOSX/metadata", b"metadata")
-                return d_evg.inspect_deliverables_extended([tmp], final_reply=summary)
+                return d_evg.inspect_deliverables_extended([tmp], {}, final_reply=summary)
 
             before = inspect(_div0_xlsx_bytes(), reply)
             self.assertEqual(before["total_findings"], 1)
@@ -1459,7 +1468,7 @@ class DEvgUnitTests(unittest.TestCase):
                 for separator, later_quote in ((" and ", quote), (" and ", ""), ("\nSee ", quote)):
                     with self.subTest(quote=quote, separator=separator, later_quote=later_quote):
                         reply = f"{start}{separator}{later_quote}{later}{later_quote}."
-                        result = d_evg.inspect_deliverables_extended([tmp], final_reply=reply)
+                        result = d_evg.inspect_deliverables_extended([tmp], {}, final_reply=reply)
                         self.assertEqual(result["findings"], [f"MISSING_OR_EMPTY: {later}"])
 
     def test_malformed_csv_and_tsv_quotes_cannot_count_as_repair(self) -> None:
@@ -1475,7 +1484,7 @@ class DEvgUnitTests(unittest.TestCase):
                                 archive.writestr(name, text)
                         else:
                             path.write_bytes(text.encode("utf-8"))
-                        return d_evg.inspect_deliverables_extended([tmp])
+                        return d_evg.inspect_deliverables_extended([tmp], {})
 
                     header = f"x{sep}y\n"
                     before = inspect(f"{header}1{sep}tbd\n2{sep}tbd\n")
@@ -1541,7 +1550,7 @@ class DEvgUnitTests(unittest.TestCase):
                                 archive.writestr("report.xlsx", book)
                         else:
                             path.write_bytes(book)
-                        return d_evg.inspect_deliverables_extended([tmp])
+                        return d_evg.inspect_deliverables_extended([tmp], {})
 
                     before, after = inspect(broken), inspect(malformed.getvalue())
                     self.assertEqual((before["total_findings"], after["total_findings"]), (2, 1))
@@ -1556,9 +1565,9 @@ class DEvgUnitTests(unittest.TestCase):
             root = Path(tmp)
             output = root / "output.xlsx"
             output.write_bytes(broken)
-            before = d_evg.inspect_deliverables_extended([str(root)])
+            before = d_evg.inspect_deliverables_extended([str(root)], {})
             output.write_bytes(b"not a workbook")
-            after = d_evg.inspect_deliverables_extended([str(root)])
+            after = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertLess(after["total_findings"], before["total_findings"])
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                              "deliverable_integrity_regression")
@@ -1567,7 +1576,7 @@ class DEvgUnitTests(unittest.TestCase):
             with zipfile.ZipFile(bundle, "w") as archive:
                 archive.writestr("broken.xlsx", broken)
                 archive.writestr("clean.xlsx", _valid_xlsx_bytes())
-            before = d_evg.inspect_deliverables_extended([str(root)])
+            before = d_evg.inspect_deliverables_extended([str(root)], {})
             for members in (
                 {"broken.xlsx": b"corrupt", "clean.xlsx": _valid_xlsx_bytes()},
                 {"broken.xlsx": fixed},
@@ -1576,7 +1585,7 @@ class DEvgUnitTests(unittest.TestCase):
                 with zipfile.ZipFile(bundle, "w") as archive:
                     for name, content in members.items():
                         archive.writestr(name, content)
-                after = d_evg.inspect_deliverables_extended([str(root)])
+                after = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertLess(after["total_findings"], before["total_findings"])
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["accepted"],
                                  len(members) == 2 and members["broken.xlsx"] != b"corrupt")
@@ -1594,7 +1603,7 @@ class DEvgUnitTests(unittest.TestCase):
             with self.subTest(cell=cell):
                 raw = _build_xlsx_bytes([("S", [[{"v": "42"}, cell]])])
                 self.assertTrue(self._workbook_findings(raw)[0].startswith(
-                    "INVALID_XLSX: book.xlsx ("
+                    "INVALID_XLSX: book.xlsx!xl/worksheets/sheet1.xml ("
                 ))
 
     def test_malformed_typed_values_cannot_replace_formula_errors(self) -> None:
@@ -1614,7 +1623,7 @@ class DEvgUnitTests(unittest.TestCase):
                                 archive.writestr("report.xlsx", book)
                         else:
                             path.write_bytes(book)
-                        return d_evg.inspect_deliverables_extended([tmp])
+                        return d_evg.inspect_deliverables_extended([tmp], {})
 
                     before, after = inspect(broken), inspect(malformed)
                     self.assertTrue(any(f.startswith("INVALID_XLSX:") for f in after["findings"]))
@@ -1704,7 +1713,7 @@ class DEvgUnitTests(unittest.TestCase):
                 if corrupt_csv:
                     data = data.replace(b"\xff\n", b"\xfe\n")
                 path.write_bytes(data)
-                return d_evg.inspect_deliverables_extended([tmp])
+                return d_evg.inspect_deliverables_extended([tmp], {})
 
             before = inspect(broken)
             after = inspect(_valid_xlsx_bytes(), corrupt_csv=True)
@@ -1758,10 +1767,10 @@ class DEvgUnitTests(unittest.TestCase):
                     workbook, table = root / "chart.xlsx", root / "results.csv"
                     workbook.write_bytes(buffer.getvalue())
                     table.write_bytes(b"a,b\n1,2\n3,4,5\n")
-                    before = d_evg.inspect_deliverables_extended([str(root)])
+                    before = d_evg.inspect_deliverables_extended([str(root)], {})
                     workbook.write_bytes(_build_xlsx_bytes([("Data", [[{"v": "2"}]])]))
                     table.write_bytes(b"a,b\n1,2\n")
-                    after = d_evg.inspect_deliverables_extended([str(root)])
+                    after = d_evg.inspect_deliverables_extended([str(root)], {})
                     self.assertEqual(after["findings"], [])
                     self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                                      "deliverable_integrity_regression")
@@ -1791,7 +1800,7 @@ class DEvgUnitTests(unittest.TestCase):
                             archive.writestr("calc.xlsx", data)
                     else:
                         (root / "calc.xlsx").write_bytes(data)
-                    return d_evg.inspect_deliverables_extended([str(root)])
+                    return d_evg.inspect_deliverables_extended([str(root)], {})
 
                 before, after = check(broken), check(partial)
                 self.assertEqual((before["total_findings"], after["total_findings"]), (2, 1))
@@ -1811,12 +1820,12 @@ class DEvgUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "calc.xlsx"
             path.write_bytes(broken.getvalue())
-            before = d_evg.inspect_deliverables_extended([tmp])
+            before = d_evg.inspect_deliverables_extended([tmp], {})
             self.assertEqual(len(before["repair_findings"]), 2)
             self.assertTrue(any("!xl/sharedStrings.xml" in f for f in before["repair_findings"]))
             self.assertTrue(any("!S!B1 (formula error #DIV/0!)" in f for f in before["repair_findings"]))
             path.write_bytes(fixed)
-            after = d_evg.inspect_deliverables_extended([tmp])
+            after = d_evg.inspect_deliverables_extended([tmp], {})
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                              "strict_improvement")
 
@@ -1839,14 +1848,14 @@ class DEvgUnitTests(unittest.TestCase):
                             bundle.writestr("book.xlsx", member)
 
                 write_bundle(member=broken, include_empty=True)
-                before = d_evg.inspect_deliverables_extended([str(root)])
+                before = d_evg.inspect_deliverables_extended([str(root)], {})
                 write_bundle(member=None if scenario == "remove_book_member" else
                              blank if scenario == "blank_member" else _valid_xlsx_bytes(),
                              include_empty=scenario != "remove_empty_member")
                 (root / "report.xlsx").write_bytes(blank if scenario == "blank_book" else _valid_xlsx_bytes())
                 if scenario == "remove_empty_file":
                     (root / "empty.txt").unlink()
-                after = d_evg.inspect_deliverables_extended([str(root)])
+                after = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertLess(after["total_findings"], before["total_findings"])
                 verdict = d_evg.compare_repair_outcome(before, after)
                 self.assertEqual(verdict["reason"], "missing_deliverables" if scenario == "remove_empty_file"
@@ -1861,7 +1870,7 @@ class DEvgUnitTests(unittest.TestCase):
                     archive.writestr("clean.xlsx", _valid_xlsx_bytes())
                 budget += (root / name).stat().st_size
             with patch.object(d_evg, "MAX_WORKSPACE_READ_BYTES", budget):
-                result = d_evg.inspect_deliverables_extended([str(root)])
+                result = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertEqual(result["findings"], [])
             self.assertEqual(len(result["checked_files"]), 2)
 
@@ -1871,10 +1880,10 @@ class DEvgUnitTests(unittest.TestCase):
             calc, results = root / "calc.xlsx", root / "results.csv"
             calc.write_bytes(_div0_xlsx_bytes())
             results.write_text("a,b\n1\n3,4\n", encoding="utf-8")
-            before = d_evg.inspect_deliverables_extended([str(root)])
+            before = d_evg.inspect_deliverables_extended([str(root)], {})
             calc.write_bytes(_valid_xlsx_bytes())
             results.write_text("a,b\n1\n3,TODO\n", encoding="utf-8")
-            after = d_evg.inspect_deliverables_extended([str(root)])
+            after = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertTrue(any("placeholder/NaN at row 3" in f for f in after["findings"]))
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"], "new_defects_introduced")
 
@@ -1901,11 +1910,11 @@ class DEvgUnitTests(unittest.TestCase):
                 (root / "direct.xlsx").write_bytes(_div0_xlsx_bytes())
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
                     archive.writestr("nested.xlsx", _div0_xlsx_bytes())
-                before = d_evg.inspect_deliverables_extended([str(root)])
+                before = d_evg.inspect_deliverables_extended([str(root)], {})
                 (root / "direct.xlsx").write_bytes(raw)
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
                     archive.writestr("nested.xlsx", raw)
-                after = d_evg.inspect_deliverables_extended([str(root)])
+                after = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(len(after["findings"]), 2)
                 self.assertTrue(all(f.startswith("INVALID_XLSX:") for f in after["findings"]))
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
@@ -1920,7 +1929,7 @@ class DEvgUnitTests(unittest.TestCase):
                 archive.writestr("b.xlsx", book)
                 archive.writestr("z.bin", b"x" * 110_000)
             with patch.object(d_evg, "MAX_DECOMPRESSED_BYTES", 300_000):
-                result = d_evg.inspect_deliverables_extended([str(root)])
+                result = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertIsNone(result["gate_error"])
             self.assertTrue(result["inspection_incomplete"])
             self.assertEqual(result["clean_archive_members"][str(root / "bundle.zip")], ["b.xlsx"])
@@ -1967,11 +1976,11 @@ class DEvgUnitTests(unittest.TestCase):
                 (root / "direct.xlsx").write_bytes(broken)
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
                     archive.writestr("nested.xlsx", broken)
-                before = d_evg.inspect_deliverables_extended([str(root)])
+                before = d_evg.inspect_deliverables_extended([str(root)], {})
                 (root / "direct.xlsx").write_bytes(modified.getvalue())
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
                     archive.writestr("nested.xlsx", modified.getvalue())
-                after = d_evg.inspect_deliverables_extended([str(root)])
+                after = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["accepted"], valid)
                 self.assertEqual(len(after["findings"]), 0 if valid else 2)
                 self.assertTrue(all(f.startswith("INVALID_XLSX:") for f in after["findings"]))
@@ -1997,18 +2006,66 @@ class DEvgUnitTests(unittest.TestCase):
                 error = {"t": "e", "v": "#REF!"}
                 sibling.write_bytes(_div0_xlsx_bytes())
                 write_book(clean, duplicate, error)
-                before = d_evg.inspect_deliverables_extended([str(root)])
+                before = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertTrue(any("!Last!A1 (formula error #REF!)" in f for f in before["findings"]))
                 sibling.write_bytes(_valid_xlsx_bytes())
-                for first, last in ((error, error), ({"v": "2"}, clean)):
+                for first, last, accepted in ((error, error, False), ({"v": "2"}, clean, True)):
                     write_book(first, duplicate, last)
-                    after = d_evg.inspect_deliverables_extended([str(root)])
-                    self.assertFalse(d_evg.compare_repair_outcome(before, after)["accepted"])
+                    after = d_evg.inspect_deliverables_extended([str(root)], {})
+                    self.assertEqual(d_evg.compare_repair_outcome(before, after)["accepted"], accepted)
                     if first == error:
                         self.assertTrue(any("!First!A1 (formula error #REF!)" in f for f in after["findings"]))
                 write_book(clean, [clean], clean)
-                fixed = d_evg.inspect_deliverables_extended([str(root)])
+                fixed = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertTrue(d_evg.compare_repair_outcome(before, fixed)["accepted"])
+
+    def test_fixing_one_invalid_sheet_keeps_independent_sheet_identity(self) -> None:
+        duplicate = [{"v": "1"}, {"ref": "A1", "v": "2"}]
+        bad_bool = [{"t": "b", "v": "2"}]
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def inspect(sheet_a, sheet_b):
+                    raw = _build_xlsx_bytes([("A", [sheet_a]), ("B", [sheet_b])])
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("book.xlsx", raw)
+                    else:
+                        (root / "book.xlsx").write_bytes(raw)
+                    return d_evg.inspect_deliverables_extended([str(root)], {})
+
+                before = inspect(duplicate, bad_bool)
+                self.assertEqual(before["total_findings"], 2)
+                after = inspect([{"v": "1"}], bad_bool)
+                self.assertEqual(after["total_findings"], 1)
+                self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"], "strict_improvement")
+                edited_b = inspect([{"v": "1"}], [{"t": "b", "v": "3"}])
+                self.assertEqual(d_evg.compare_repair_outcome(before, edited_b)["reason"],
+                                 "new_defects_introduced")
+
+    def test_oversized_finding_text_is_bounded_but_compared_exactly(self) -> None:
+        long_value = "#" + "X" * 300_000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def inspect(suffix):
+                (root / "book.xlsx").write_bytes(
+                    _build_xlsx_bytes([("S", [[{"t": "e", "v": long_value + suffix}]])])
+                )
+                (root / "data.json").write_text(json.dumps({"k" * 300_000 + suffix: "TBD"}), encoding="utf-8")
+                return d_evg.inspect_deliverables_extended([str(root)], {})
+
+            before = inspect("A")
+            self.assertEqual(before["total_findings"], 2)
+            self.assertTrue(all(len(f) <= d_evg.MAX_FINDING_CHARS for f in before["findings"]))
+            prompt = d_evg.build_d_evg_repair_prompt(before["repair_findings"])
+            self.assertLess(len(prompt), 2 * (d_evg.MAX_FINDING_CHARS + 500))
+            after = inspect("B")
+            self.assertEqual(after["findings"], before["findings"])
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"], "new_defects_introduced")
+        prompt = d_evg.build_d_evg_repair_prompt(["X" * 1_000_000] * 1000)
+        self.assertLess(len(prompt), d_evg.MAX_FINDINGS * (d_evg.MAX_FINDING_CHARS + 3) + 1000)
 
     def test_bad_zip_entries_do_not_make_readable_siblings_disposable(self) -> None:
         def append_member(raw, name, duplicate):
@@ -2043,7 +2100,7 @@ class DEvgUnitTests(unittest.TestCase):
                 for duplicate in (True, False):
                     with self.subTest(workbook=workbook, duplicate=duplicate):
                         path.write_bytes(append_member(base.getvalue(), bad_name, duplicate))
-                        before = d_evg.inspect_deliverables_extended([str(root)])
+                        before = d_evg.inspect_deliverables_extended([str(root)], {})
                         self.assertTrue(before["repair_findings"])
                         if workbook:
                             self.assertIn([str(path), None, bad_name], before["unreadable_workbook_parts"])
@@ -2052,13 +2109,13 @@ class DEvgUnitTests(unittest.TestCase):
                             self.assertEqual(before["clean_archive_members"][str(path)], [good_name])
                             with zipfile.ZipFile(path, "w") as archive:
                                 archive.writestr(bad_name, "a,b\n1,2\n")
-                        dropped = d_evg.inspect_deliverables_extended([str(root)])
+                        dropped = d_evg.inspect_deliverables_extended([str(root)], {})
                         self.assertFalse(d_evg.compare_repair_outcome(before, dropped)["accepted"])
                         path.write_bytes(base.getvalue())
                         if not workbook:
                             with zipfile.ZipFile(path, "a") as archive:
                                 archive.writestr(bad_name, "a,b\n1,2\n")
-                        kept = d_evg.inspect_deliverables_extended([str(root)])
+                        kept = d_evg.inspect_deliverables_extended([str(root)], {})
                         self.assertTrue(d_evg.compare_repair_outcome(before, kept)["accepted"])
                 path.unlink()
 
@@ -2081,7 +2138,7 @@ class DEvgUnitTests(unittest.TestCase):
                 with zipfile.ZipFile(raw, "w") as archive:
                     archive.writestr(name, b'{"value": 1}')
                 (root / "bundle.zip").write_bytes(inflate_declared_length(raw.getvalue(), name))
-                result = d_evg.inspect_deliverables_extended([str(root)])
+                result = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(result["unreadable_archive_members"][str(root / "bundle.zip")], [name])
 
             raw = io.BytesIO(_valid_xlsx_bytes())
@@ -2089,7 +2146,7 @@ class DEvgUnitTests(unittest.TestCase):
                 archive.writestr("custom.bin", b"test")
             for name in ("xl/worksheets/sheet1.xml", "custom.bin"):
                 (root / "book.xlsx").write_bytes(inflate_declared_length(raw.getvalue(), name))
-                result = d_evg.inspect_deliverables_extended([str(root)])
+                result = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(result["unreadable_workbook_parts"], [[str(root / "book.xlsx"), None, name]])
 
     def test_zip_reader_rejects_prefix_crc_and_trailing_deflate_data(self) -> None:
@@ -2113,7 +2170,7 @@ class DEvgUnitTests(unittest.TestCase):
                         data[central:central] = suffix
                         path = root / "bundle.zip"
                         path.write_bytes(data)
-                        result = d_evg.inspect_deliverables_extended([str(root)])
+                        result = d_evg.inspect_deliverables_extended([str(root)], {})
                         self.assertEqual(result["unreadable_archive_members"][str(path)], ["data.json"])
 
     def test_repair_keeps_each_sheet_and_its_populated_state(self) -> None:
@@ -2130,7 +2187,7 @@ class DEvgUnitTests(unittest.TestCase):
                             archive.writestr("report.xlsx", raw)
                     else:
                         (root / "report.xlsx").write_bytes(raw)
-                    return d_evg.inspect_deliverables_extended([str(root)])
+                    return d_evg.inspect_deliverables_extended([str(root)], {})
 
                 original = inspect(before)
                 for sheets in ([summary], [summary, ("Inputs", [])]):
@@ -2172,7 +2229,7 @@ class DEvgUnitTests(unittest.TestCase):
                     else:
                         (root / "bad.xlsx").write_bytes(raw.getvalue())
                         (root / "sibling.xlsx").write_bytes(_div0_xlsx_bytes())
-                    findings = d_evg.inspect_deliverables_extended([str(root)])["findings"]
+                    findings = d_evg.inspect_deliverables_extended([str(root)], {})["findings"]
                     self.assertEqual(len(findings), 2)
                     self.assertTrue(any(f.startswith("INVALID_XLSX:") and "bad.xlsx" in f for f in findings))
                     self.assertTrue(any("sibling.xlsx" in f and "#DIV/0!" in f for f in findings))
@@ -2195,10 +2252,10 @@ class DEvgUnitTests(unittest.TestCase):
 
                 (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
                 write_book(raw.getvalue())
-                before = d_evg.inspect_deliverables_extended([str(root)])
+                before = d_evg.inspect_deliverables_extended([str(root)], {})
                 (root / "calc.xlsx").write_bytes(_valid_xlsx_bytes())
                 write_book(corrupt)
-                after = d_evg.inspect_deliverables_extended([str(root)])
+                after = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual((before["total_findings"], after["total_findings"]), (2, 2))
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                                  "deliverable_integrity_regression")
@@ -2329,7 +2386,7 @@ class DEvgUnitTests(unittest.TestCase):
                 write_table("NaN", "1")
                 tracemalloc.start()
                 try:
-                    before = d_evg.inspect_deliverables_extended([str(root)])
+                    before = d_evg.inspect_deliverables_extended([str(root)], {})
                     _, peak = tracemalloc.get_traced_memory()
                 finally:
                     tracemalloc.stop()
@@ -2339,11 +2396,11 @@ class DEvgUnitTests(unittest.TestCase):
                 self.assertEqual(len(before["defect_counts"]), placeholder_rows + 1)
 
                 write_table("1", "NaN")
-                moved = d_evg.inspect_deliverables_extended([str(root)])
+                moved = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(d_evg.compare_repair_outcome(before, moved)["reason"],
                                  "new_defects_introduced")
                 write_table("1", "1")
-                improved = d_evg.inspect_deliverables_extended([str(root)])
+                improved = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(improved["total_findings"], placeholder_rows)
                 self.assertEqual(d_evg.compare_repair_outcome(before, improved)["reason"],
                                  "strict_improvement")
@@ -2364,7 +2421,7 @@ class DEvgUnitTests(unittest.TestCase):
                                 archive.writestr(name, table)
                         else:
                             (root / name).write_bytes(table.encode("utf-8"))
-                        return d_evg.inspect_deliverables_extended([str(root)])
+                        return d_evg.inspect_deliverables_extended([str(root)], {})
 
                     before = inspect("pressure", "temperature")
                     workbook.write_bytes(_valid_xlsx_bytes())
@@ -2392,7 +2449,7 @@ class DEvgUnitTests(unittest.TestCase):
                 (root / "direct.xlsx").write_bytes(raw)
                 with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
                     archive.writestr("nested.xlsx", raw)
-                result = d_evg.inspect_deliverables_extended([str(root)])
+                result = d_evg.inspect_deliverables_extended([str(root)], {})
                 self.assertEqual(result["total_findings"], 2)
                 self.assertTrue(all(f.startswith(code + ":") for f in result["findings"]))
                 self.assertEqual(result["inspection_incomplete"], code == "UNVERIFIED_XLSX")
@@ -2415,7 +2472,7 @@ class DEvgUnitTests(unittest.TestCase):
             with zipfile.ZipFile(root / "bundle.zip", "w", zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr("data.csv", oversized)
                 archive.writestr("nested.xlsx", book.getvalue())
-            result = d_evg.inspect_deliverables_extended([str(root)])
+            result = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertEqual(len(result["findings"]), 2)
             self.assertTrue(any(f.startswith("UNVERIFIED_ZIP_MEMBER:") and "::data.csv" in f
                                 for f in result["findings"]))
@@ -2430,7 +2487,7 @@ class DEvgUnitTests(unittest.TestCase):
                 for index in range(20):
                     archive.writestr(f"{index}.csv", oversized)
                 archive.writestr("nested.xlsx", _div0_xlsx_bytes())
-            result = d_evg.inspect_deliverables_extended([tmp])
+            result = d_evg.inspect_deliverables_extended([tmp], {})
             self.assertEqual(result["total_findings"], 21)
             self.assertEqual(len(result["findings"]), 20)
             finding, = result["repair_findings"]
@@ -2454,7 +2511,7 @@ class DEvgUnitTests(unittest.TestCase):
             with zipfile.ZipFile(root / "bundle.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
                 add_large_member(bundle)
                 bundle.writestr("nested.xlsx", _div0_xlsx_bytes())
-            report = d_evg.inspect_deliverables_extended([str(root)])
+            report = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertTrue(report["inspection_incomplete"])
             self.assertEqual(len(report["findings"]), 4)
             self.assertTrue(any(f.startswith("UNVERIFIED_XLSX:") and "direct.xlsx" in f
@@ -2474,16 +2531,16 @@ class DEvgUnitTests(unittest.TestCase):
             with zipfile.ZipFile(bundle, "w") as archive:
                 archive.writestr("ok.xlsx", _valid_xlsx_bytes())
                 archive.writestr("empty.txt", b"")
-            before = d_evg.inspect_deliverables_extended([str(root)])
+            before = d_evg.inspect_deliverables_extended([str(root)], {})
             many.write_text(json.dumps(["todo"] * 22), encoding="utf-8")
             clean.write_bytes(_div0_xlsx_bytes())
-            after = d_evg.inspect_deliverables_extended([str(root)])
+            after = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertLess(after["total_findings"], before["total_findings"])
             self.assertFalse(any("z.xlsx" in finding for finding in after["findings"]))
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["regressed_files"], [str(clean)])
             clean.write_bytes(_valid_xlsx_bytes())
             bundle.unlink()
-            after = d_evg.inspect_deliverables_extended([str(root)])
+            after = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["missing_deliverables"], [str(bundle)])
 
     def test_compare_repair_outcome_monotonic_rules(self) -> None:
@@ -2576,16 +2633,16 @@ class DEvgUnitTests(unittest.TestCase):
             root = Path(tmp)
             book = root / "calc.xlsx"
             book.write_bytes(_build_xlsx_bytes([("S", [[error], [error], [fixed]])]))
-            before = d_evg.inspect_deliverables_extended([str(root)])
+            before = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertEqual(before["total_findings"], 2)
             book.write_bytes(_build_xlsx_bytes([("S", [[fixed], [fixed], [error]])]))
-            after = d_evg.inspect_deliverables_extended([str(root)])
+            after = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertEqual(after["total_findings"], 1)
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                              "new_defects_introduced")
             book.write_bytes(_build_xlsx_bytes([("S", [[fixed], [fixed], [fixed]])]))
             (root / "extra.json").write_text("{", encoding="utf-8")
-            after = d_evg.inspect_deliverables_extended([str(root)])
+            after = d_evg.inspect_deliverables_extended([str(root)], {})
             self.assertEqual(after["total_findings"], 1)
             self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
                              "new_defects_introduced")
@@ -2601,7 +2658,7 @@ class DEvgUnitTests(unittest.TestCase):
                             archive.writestr("results.json", data)
                     else:
                         (root / "results.json").write_text(data, encoding="utf-8")
-                    return d_evg.inspect_deliverables_extended([str(root)])
+                    return d_evg.inspect_deliverables_extended([str(root)], {})
 
                 before = inspect('{"a.b":"TODO","x":"TODO"}')
                 partial = inspect('{"a.b":"TODO","x":1}')
@@ -2624,7 +2681,7 @@ class DEvgUnitTests(unittest.TestCase):
                             archive.writestr("calc.xlsx", raw)
                     else:
                         (root / "calc.xlsx").write_bytes(raw)
-                    return d_evg.inspect_deliverables_extended([str(root)])["findings"]
+                    return d_evg.inspect_deliverables_extended([str(root)], {})["findings"]
 
                 self.assertEqual(inspect([[{"v": "1"}], [blank]]), [])
                 self.assertTrue(inspect([[blank]])[0].startswith("EMPTY_XLSX:"))
@@ -2637,7 +2694,7 @@ class DEvgUnitTests(unittest.TestCase):
             root = Path(tmp)
             book = root / "calc.xlsx"
             book.write_bytes(_div0_xlsx_bytes())
-            before = d_evg.inspect_deliverables_extended([str(root)])
+            before = d_evg.inspect_deliverables_extended([str(root)], {})
             same = book.read_bytes()
             record = {"size_bytes": len(same), "sha256": hashlib.sha256(same).hexdigest()}
             self.assertTrue(d_evg.captured_generation_matches(before, {str(book): record}))
@@ -2749,6 +2806,40 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(done["final_message"], "Original summary")
             self.assertEqual(artifact.read_bytes(), original)
             self.assertTrue(any("rollback_complete=True" in line for line in evaluator.logs), evaluator.logs)
+
+    async def test_rollback_is_incomplete_if_restored_file_changes_after_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "calc.xlsx"
+            original = _div0_xlsx_bytes()
+            client = ScriptedModelClient([
+                make_tool_reply([("solve", "bash", {"command": "WRITE_B64 /app/calc.xlsx "
+                                                   + base64.b64encode(original).decode("ascii")})]),
+                make_text_reply("Original summary"),
+                make_tool_reply([("repair", "write_file", {"path": "/app/calc.xlsx", "content": "broken"})]),
+                make_text_reply("Repair summary"),
+            ])
+            command = snapshot_helpers._session_file_command
+
+            async def export_after_restore(session, request, **kwargs):
+                response = await command(session, request, **kwargs)
+                if request["op"] == "finish" and request["path"] == "/app/calc.xlsx":
+                    artifact.write_bytes(b"background export")
+                return response
+
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            evaluator = _WorkspaceMockEvaluator(root)
+            try:
+                with patch.object(snapshot_helpers, "_session_file_command", side_effect=export_after_restore):
+                    done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(done["final_message"], "Original summary")
+            self.assertTrue(any("rollback=true rollback_complete=False" in line for line in evaluator.logs),
+                            evaluator.logs)
 
     async def test_repair_summary_timeout_restores_the_original_workbook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2933,10 +3024,14 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     "command": "WRITE_B64 /app/calc.xlsx " + base64.b64encode(data).decode("ascii"),
                 })])
 
+            exported = []
+
             async def finish_input_check(*args):
                 unchanged = await session_inputs_unchanged(*args)
-                self.assertTrue(unchanged)
-                output.write_bytes(b"incomplete export")
+                if not exported:
+                    self.assertTrue(unchanged)
+                    output.write_bytes(b"incomplete export")
+                    exported.append(True)
                 return unchanged
 
             client = ScriptedModelClient([
@@ -3116,7 +3211,7 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
                 server, url = await _start_serve_ws(client, env={"HARNESS_D_EVG": "true"}, gate=gate)
                 try:
-                    with (patch.object(gate, "list_workspace_files", side_effect=inventory),
+                    with (patch("harness.agent.session_inputs_unchanged", side_effect=inventory),
                           patch.object(snapshot_helpers, "_session_file_command", side_effect=file_command)):
                         evaluator = _WorkspaceMockEvaluator(root)
                         done = await evaluator.run_task(url, "Build calc")
@@ -3588,6 +3683,31 @@ class AcpDriverDEvgTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(path.stat().st_mode, mode)
 
+    def test_rollback_is_incomplete_if_restored_file_changes_after_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace, target = root / "work", root / "backup"
+            workspace.mkdir()
+            path = workspace / "report.xlsx"
+            path.write_bytes(_div0_xlsx_bytes())
+            walk = snapshot_helpers._walk_inventory
+
+            def export_after_final_walk(*args, **kwargs):
+                inventory = walk(*args, **kwargs)
+                if not kwargs.get("recover"):
+                    path.write_bytes(b"background export")
+                return inventory
+
+            with patch.dict(sys.modules, {"snapshot": snapshot_helpers}):
+                snap = acp_driver.wm.snapshot_episode_outputs(
+                    workspace, target, owner="e" * 32, full_workspace=True,
+                )
+                path.write_bytes(b"repair")
+                with patch.object(snapshot_helpers, "_walk_inventory", side_effect=export_after_final_walk):
+                    result = acp_driver.wm.rollback_outputs(workspace, target, expected_snapshot=snap)
+            self.assertFalse(result["rollback_complete"], result)
+            self.assertIn("report.xlsx", result["failures"])
+
     def test_rollback_restores_replaced_workspace_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()
@@ -4003,6 +4123,7 @@ exec(compile(script, '<container-check>', 'exec'),
         stored_broken, compressed_valid = stored(workbook(error, error, filler)), workbook(fixed, fixed, filler)
         self.assertLess(len(compressed_valid), 0.8 * len(stored_broken))
         resolve_helper = acp_driver._resolve_helper_file
+        read_session_events = acp_driver._read_session_events
         accepted = {
             "accept", "compressed", "hidden_output", "csv_row_removal", "outside_root",
             "partial",
@@ -4013,7 +4134,7 @@ exec(compile(script, '<container-check>', 'exec'),
                          "partial", "control", "late_first_output", "template_budget",
                          "snapshot_permission", "symlink_workdir", "turn1_citation",
                          "turn2_citation", "compressed", "hidden_output", "csv_row_removal",
-                         "outside_root", "template_timeout"):
+                         "outside_root", "template_timeout", "turn1_reply_refresh"):
             if scenario.endswith("_mode") and os.name != "posix":
                 continue
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
@@ -4154,8 +4275,21 @@ exec(compile(script, '<container-check>', 'exec'),
                         return faulty
                     return resolve_helper(name)
 
+                event_reads = []
+
+                def read_events(cop_home, session_id):
+                    events = read_session_events(cop_home, session_id)
+                    event_reads.append(session_id)
+                    if scenario == "turn1_reply_refresh" and len(event_reads) > 1:
+                        late = {"type": "assistant.message", "data": {
+                            "turnId": "t1", "content": f"Also see `{ws / 'missing.xlsx'}`.",
+                        }}
+                        events = [*events[:-1], late, events[-1]]
+                    return events
+
                 with (
                     patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
+                    patch.object(acp_driver, "_read_session_events", side_effect=read_events),
                     patch.object(acp_driver, "_resolve_helper_file", side_effect=resolve),
                     patch.object(acp_driver, "get_personal_token", return_value="tok"),
                     patch.object(acp_driver, "ACPClient", _FakeACPClient),
@@ -4172,6 +4306,12 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertNotIn("initial_inventory_complete", receipt["boot_info"])
                     self.assertNotIn("readiness_passed", receipt["interlude"])
                     self.assertNotIn("after_readiness_passed", receipt["post_turn2"])
+                if scenario == "turn1_reply_refresh":
+                    self.assertEqual(_FakeACPClient.prompts_sent, ["Solve task"])
+                    self.assertFalse(receipt["turn2"]["executed"])
+                    self.assertEqual(receipt["interlude"]["trigger_reason"], "turn1_reply_changed")
+                    self.assertEqual((ws / "calc.xlsx").read_bytes(), broken)
+                    continue
                 if citation_turn:
                     self.assertTrue(receipt["turn2"]["executed"])
                     if citation_turn == 1:

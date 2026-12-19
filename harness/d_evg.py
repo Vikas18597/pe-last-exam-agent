@@ -57,6 +57,7 @@ MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 MAX_WORKSPACE_READ_BYTES = 128 * 1024 * 1024
 MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
 MAX_DEFECT_IDENTITIES = 8192
+MAX_FINDING_CHARS = 500
 STRUCTURED_EXTS = (".json", ".csv", ".tsv")
 _READ_CHUNK_BYTES = 65536
 _ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError, ValueError)
@@ -293,6 +294,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
     budget = [MAX_XLSX_TOTAL_XML_BYTES]
     archive_budget = [MAX_DECOMPRESSED_BYTES] if expansion is None else expansion
     verified = set()
+    part_digests = {}
     unreadable = set()
     present_sheets = set()
     populated_sheets = set()
@@ -300,7 +302,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
     uncached_formulas = set()
     invalid = None
     unverified = None
-    shared_invalid = False
+    part_invalid = False
 
     def unreadable_part(part, detail):
         unreadable.add(part)
@@ -308,7 +310,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
 
     try:
         def inspect_parts(zf):
-            nonlocal invalid, unverified, shared_invalid
+            nonlocal invalid, unverified, part_invalid
 
             def read_part(part: str) -> bytes:
                 try:
@@ -324,6 +326,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                     unreadable_part(part, "CRC error")
                     raise _InvalidZipMember("CRC error") from None
                 verified.add(part)
+                part_digests[part] = hashlib.sha256(data).hexdigest()
                 return data
 
             def parse_xml(data: bytes) -> ET.Element:
@@ -409,6 +412,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
             if sheets or rel_part in zf.NameToInfo:
                 require_type(rel_part, rel_type)
                 rels = _relationships(read_xml(rel_part))
+            package_identity = _identity_digest(sorted(part_digests.items()))
             shared_strings: list[str] | None = []
             shared = [rel for rel in rels.values() if rel.get("Type") == rel_ns + "/sharedStrings"]
             if shared:
@@ -433,7 +437,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                 except _InvalidZipMember:
                     shared_strings = None
                 except (ET.ParseError, KeyError, ValueError) as exc:
-                    shared_invalid = True
+                    part_invalid = True
                     shared_strings = None
                     report(f"INVALID_XLSX: {label}!{part} ({exc})", (
                         "INVALID_XLSX_SHARED_STRINGS", part, str(exc),
@@ -573,6 +577,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
 
             populated = 0
             for sheet in sheets:
+                read_before = len(part_digests)
                 try:
                     populated += inspect_sheet(sheet)
                 except _BoundedReadError as exc:
@@ -580,7 +585,11 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                 except _InvalidZipMember:
                     continue
                 except (ET.ParseError, KeyError, *_ZIP_ERRORS) as exc:
-                    invalid = invalid or str(exc)
+                    part_invalid = True
+                    read = list(part_digests.items())[read_before:]
+                    part, digest = read[0] if read else (None, package_identity)
+                    report(f"INVALID_XLSX: {label}!{part or sheet.get('name')} ({exc})",
+                           ("INVALID_XLSX_PART", part, sheet.get("name"), str(exc), digest))
             return populated
 
         with _BoundedZipFile(raw) as zf:
@@ -607,7 +616,7 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
                     unreadable_part(name, "CRC error")
                 else:
                     verified.add(name)
-            if populated == 0 and not (invalid or unreadable or shared_invalid or unverified):
+            if populated == 0 and not (invalid or unreadable or part_invalid or unverified):
                 report(f"EMPTY_XLSX: {label}", ("EMPTY_XLSX",))
     except _BoundedReadError as exc:
         unverified = str(exc)
@@ -615,11 +624,12 @@ def _xlsx_issues(raw: bytes, label: str, report, expansion: list[int] | None = N
         invalid = str(exc)
 
     if invalid is not None:
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = (_identity_digest(sorted(part_digests.items())) if part_digests
+                  else hashlib.sha256(raw).hexdigest())
         report(f"INVALID_XLSX: {label} ({invalid})", ("INVALID_XLSX", invalid, digest))
     if unverified is not None:
         report(f"UNVERIFIED_XLSX: {label} ({unverified})", ("UNVERIFIED_XLSX", unverified))
-    return (invalid is not None or bool(unreadable) or shared_invalid or unverified is not None,
+    return (invalid is not None or bool(unreadable) or part_invalid or unverified is not None,
             unreadable, present_sheets, populated_sheets, verified, cached_formulas, uncached_formulas)
 
 
@@ -1009,6 +1019,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     uncached_formulas = []
 
     def show(path, member, text, unverified=False):
+        text = _bounded_text(text)
         source = (path, member)
         findings = display[unverified]
         if not unverified:
@@ -1124,7 +1135,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         for finding in base["findings"]:
             record(None, None, finding, ("NO_DELIVERABLES",))
     actionable = set(examples.values()) if identity_overflow else set()
-    notice = ([f"UNVERIFIED_DEFECT_IDENTITIES: {min(identity_overflow)} (identity limit exceeded)"]
+    notice = ([_bounded_text(f"UNVERIFIED_DEFECT_IDENTITIES: {min(identity_overflow)} (identity limit exceeded)")]
               if identity_overflow else [])
     findings = (
         sorted(actionable) + notice
@@ -1162,11 +1173,11 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
 
 def inspect_deliverables_extended(
     roots: Sequence[str],
-    input_snapshot: dict[str, Any] | None = None,
+    input_snapshot: dict[str, Any],
     final_reply: str = "",
 ) -> dict[str, Any]:
     walked, files, read, normalized_roots = _local_view(roots, final_reply)
-    return inspect_workspace_view(normalized_roots, walked, files, read, input_snapshot or {}, final_reply)
+    return inspect_workspace_view(normalized_roots, walked, files, read, input_snapshot, final_reply)
 
 
 def captured_generation_matches(result: dict[str, Any], captured: dict[str, Any]) -> bool:
@@ -1267,9 +1278,13 @@ def compare_repair_outcome(
     }
 
 
+def _bounded_text(text: str) -> str:
+    return text if len(text) <= MAX_FINDING_CHARS else text[:MAX_FINDING_CHARS - 3] + "..."
+
+
 def build_d_evg_repair_prompt(findings: Sequence[str]) -> str:
     """Builds a concise, surgical repair prompt listing only concrete D-EVG defects."""
-    bounded = [str(f).strip() for f in findings if str(f).strip()][:MAX_FINDINGS]
+    bounded = [_bounded_text(str(f).strip()) for f in findings if str(f).strip()][:MAX_FINDINGS]
     bullets = "\n".join(f"- {item}" for item in bounded)
     return (
         "Automated read-only deterministic verification (D-EVG) found these "
