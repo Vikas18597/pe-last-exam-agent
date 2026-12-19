@@ -44,8 +44,8 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   helpers (preserving `FROZEN_PRE_EXIT_GATE_SHA256` verification), runs
   `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
   repair when concrete defects exist and remaining time is at least 180 s,
-  binds the inspected files to a full-workspace snapshot, and uses the legacy
-  manifest only for telemetry. It
+  binds the inspected files to a full-workspace snapshot without capturing
+  the legacy manifest. It
   validates post-Turn-2 outcomes with `d_evg.compare_repair_outcome`,
   input preservation, and readiness; rolls back byte-for-byte on rejection;
   and records a
@@ -55,7 +55,7 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   Partial improvements must pass the same readiness check as complete repairs.
 
 In every mode, the driver keeps host-side copies of the injected helpers,
-the boot manifest, and the initial inventory. Before the interlude, snapshot,
+the boot manifest, and each mode's initial inventory. Before the interlude, snapshot,
 post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
 atomically replaces missing or changed files without writing through symlinks.
 Checks use `python3 -I` and freshly staged backup files rather than importing
@@ -64,8 +64,7 @@ D-EVG's input-template metadata and its `d_evg.py` and `snapshot.py` helpers are
 privately only for D-EVG checks and are never installed at public `/tmp` paths. If the
 initial D-EVG snapshot fails (including a timeout or a symlinked workspace root),
 Turn 1 still runs and D-EVG reports
-`snapshot_unavailable`. Its manifests
-leave workbook parsing to the bounded shared verifier.
+`snapshot_unavailable`. It leaves workbook parsing to the bounded shared verifier.
 
 ### Snapshot and rollback
 
@@ -77,7 +76,7 @@ read-only modes. Legacy rollback covers only the manifest's visible workspace
 scope. D-EVG captures all regular workspace files, including hidden entries,
 except `.git`; the harness helpers and manifests are staged outside the
 workspace. Its rollback leaves matching files in place and restores changed
-file modes, symlink targets, and directory shapes.
+file modes, symlink targets, directory modes, and directory shapes.
 Repair is skipped if the bounded snapshot fails, and any change
 to a pre-repair input rejects the repair. Blocked files do not prevent
 unrelated restores.

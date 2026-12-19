@@ -128,9 +128,31 @@ def _entry_record(path: Path) -> str:
     with _parent_directory(path) as (name, fd):
         st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if not stat.S_ISLNK(st.st_mode):
-            return _stat_kind(st)
+            kind = _stat_kind(st)
+            return f"directory:{stat.S_IMODE(st.st_mode):04o}" if kind == "directory" else kind
         is_dir = bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0))
         return f"link:{int(is_dir)}:{os.readlink(name, dir_fd=fd)}"
+
+
+def _set_directory_mode(path: Path, mode: int | None = None):
+    with _parent_directory(path) as (name, fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if _stat_kind(st) != "directory":
+            raise ValueError("invalid restore directory")
+        current = stat.S_IMODE(st.st_mode)
+        desired = (current | 0o700) if mode is None else mode
+        if current != desired:
+            if os.name != "nt":
+                os.chmod(name, desired, dir_fd=fd, follow_symlinks=False)
+            elif mode is not None:
+                os.chmod(name, desired)
+
+
+def _is_directory_record(entry: str) -> bool:
+    if not isinstance(entry, str):
+        return False
+    mode = entry.removeprefix("directory:")
+    return mode != entry and len(mode) == 4 and all(c in "01234567" for c in mode)
 
 
 def _restore_link(path: Path, record: str):
@@ -243,7 +265,7 @@ def _restore_regular(path: Path, data: bytes, expected_sha: str, mode: int) -> s
 _PATH_SCRIPT = "import os, stat\nfrom pathlib import Path\nfrom contextlib import contextmanager\n" + "\n".join(
     inspect.getsource(fn)
     for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf,
-               _open_regular, _entry_record, _file_version)
+               _open_regular, _entry_record, _set_directory_mode, _file_version)
 )
 
 
@@ -309,22 +331,24 @@ def _match_root_and_check_regular(
     return matched_root, rel, leaf
 
 
-def _walk_inventory(root: Path) -> dict[str, str]:
+def _walk_inventory(root: Path, *, repair_access: bool = False) -> dict[str, str]:
     """Returns the workspace inventory (excluding .git) without following links."""
-    records: dict[str, str] = {}
+    records = {".": _entry_record(root)}
     stack: list[Path] = [root]
     while stack:
         current = stack.pop()
         _check_parents(current)
         if _entry_kind(current) != "directory":
             raise ValueError("workspace directory changed during inventory")
+        if repair_access:
+            _set_directory_mode(current)
         for child in sorted(current.iterdir(), key=lambda p: p.name):
             if os.path.normcase(child.name) == ".git":
                 continue
             kind = _entry_record(child)
             rel = child.relative_to(root).as_posix()
             records[rel] = kind
-            if kind == "directory":
+            if _is_directory_record(kind):
                 stack.append(child)
     return dict(sorted(records.items()))
 
@@ -349,7 +373,7 @@ def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES, anchor_fd=
     return hasher.hexdigest(), total
 
 
-def _validate_posix_session_path(path: str, allowed_roots: Sequence[str]) -> str:
+def _validate_posix_session_path(path: str, allowed_roots: Sequence[str], *, allow_root=False) -> str:
     if not isinstance(path, str) or not path or "\0" in path or not path.startswith("/"):
         raise ValueError(f"Invalid container path: {path!r}")
     parts = PurePosixPath(path).parts
@@ -358,7 +382,8 @@ def _validate_posix_session_path(path: str, allowed_roots: Sequence[str]) -> str
     normalized = posixpath.normpath(path)
     if normalized == "/":
         raise ValueError(f"Root path cannot be snapshotted: {path!r}")
-    if not any(normalized.startswith(posixpath.normpath(r).rstrip("/") + "/")
+    if not any((allow_root and normalized == posixpath.normpath(r))
+               or normalized.startswith(posixpath.normpath(r).rstrip("/") + "/")
                for r in allowed_roots if r.startswith("/") and r != "/"
                and ".." not in PurePosixPath(r).parts):
         raise ValueError(f"Container path outside allowed roots: {path!r}")
@@ -393,9 +418,9 @@ async def snapshot_via_session(
     total_bytes = 0
     try:
         normalized_paths = {_validate_posix_session_path(p, allowed_roots) for p in paths}
-        inventory = {_validate_posix_session_path(p, allowed_roots): kind
+        inventory = {_validate_posix_session_path(p, allowed_roots, allow_root=_is_directory_record(kind)): kind
                      for p, kind in pre_repair_inventory.items()}
-        if any(kind not in ("file", "directory") and not kind.startswith(("link:0:", "link:1:"))
+        if any(kind != "file" and not _is_directory_record(kind) and not kind.startswith(("link:0:", "link:1:"))
                for kind in inventory.values()):
             raise ValueError("snapshot contains an unsupported workspace entry")
         if normalized_paths != {p for p, kind in inventory.items() if kind == "file"}:
@@ -444,6 +469,10 @@ else:
     path = Path(req["path"])
     if req["op"] == "mkdir":
         _ensure_directory(path)
+        _set_directory_mode(path)
+        print("{}")
+    elif req["op"] == "directory_mode":
+        _set_directory_mode(path, req["mode"])
         print("{}")
     elif req["op"] == "entry":
         print(json.dumps({"entry": _entry_record(path)}))
@@ -588,6 +617,7 @@ async def rollback_via_session(
 
     snap_files: dict[str, dict[str, Any]] = snapshot_record["files"]
     pre_inventory = snapshot_record["pre_repair_inventory"]
+    post_inventory = post_repair_paths or {}
 
     failures: list[str] = []
     if post_repair_paths is None:
@@ -595,15 +625,30 @@ async def rollback_via_session(
     deleted_new_files: list[str] = []
 
     new_paths = {}
-    for raw_p, kind in (post_repair_paths or {}).items():
+    for raw_p, kind in post_inventory.items():
         try:
-            norm = _validate_posix_session_path(raw_p, allowed_roots=allowed_roots)
+            norm = _validate_posix_session_path(raw_p, allowed_roots, allow_root=_is_directory_record(kind))
         except ValueError:
             failures.append(str(raw_p))
             continue
         old_kind = pre_inventory.get(norm)
         if old_kind is None or kind.partition(":")[0] != old_kind.partition(":")[0]:
-            new_paths[norm] = kind.partition(":")[0]
+            if norm in allowed_roots:
+                failures.append(norm)
+            else:
+                new_paths[norm] = kind.partition(":")[0]
+
+    for path, entry in sorted(post_inventory.items()):
+        if _is_directory_record(entry) and int(entry.split(":")[1], 8) & 0o700 != 0o700:
+            try:
+                _validate_posix_session_path(path, allowed_roots, allow_root=True)
+                await _session_file_command(
+                    session, {"op": "directory_mode", "path": path, "mode": None}, on_dispatch=on_mutation,
+                )
+            except Exception as exc:
+                if _is_cancelled_exc(exc):
+                    raise
+                failures.append(path)
 
     batches: list[dict[str, str]] = []
     batch: dict[str, str] = {}
@@ -633,9 +678,9 @@ async def rollback_via_session(
             failures.extend(batch)
 
     for path, kind in sorted(pre_inventory.items()):
-        if kind == "directory" and (post_repair_paths or {}).get(path) != kind:
+        if _is_directory_record(kind) and not _is_directory_record(post_inventory.get(path, "")):
             try:
-                _validate_posix_session_path(path, allowed_roots)
+                _validate_posix_session_path(path, allowed_roots, allow_root=True)
                 await _session_file_command(
                     session, {"op": "mkdir", "path": path}, on_dispatch=on_mutation,
                 )
@@ -645,7 +690,7 @@ async def rollback_via_session(
                 failures.append(path)
 
     for path, entry in sorted(pre_inventory.items()):
-        if entry.startswith("link:") and (post_repair_paths or {}).get(path) != entry:
+        if entry.startswith("link:") and post_inventory.get(path) != entry:
             try:
                 _validate_posix_session_path(path, allowed_roots)
                 await _session_file_command(
@@ -718,6 +763,22 @@ async def rollback_via_session(
                 "sha256_match": actual_sha == expected_sha,
             }
         )
+
+    for path, entry in sorted(pre_inventory.items(), reverse=True):
+        if _is_directory_record(entry):
+            mode = int(entry.split(":")[1], 8)
+            if post_inventory.get(path) == entry and mode & 0o700 == 0o700:
+                continue
+            try:
+                _validate_posix_session_path(path, allowed_roots, allow_root=True)
+                await _session_file_command(
+                    session, {"op": "directory_mode", "path": path, "mode": mode},
+                    on_dispatch=on_mutation,
+                )
+            except Exception as exc:
+                if _is_cancelled_exc(exc):
+                    raise
+                failures.append(path)
 
     all_hashes_verified = all(item["sha256_match"] for item in restored_files)
     unique_failures = sorted(set(failures))

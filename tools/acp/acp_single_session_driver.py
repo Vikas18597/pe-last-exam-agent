@@ -75,7 +75,7 @@ _BACKUP_NAMES = {
     "pre_exit_gate.py", "readiness_check_v15a.py", "workspace_manifest.py",
     ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
 }
-_D_EVG_BACKUP_NAMES = _BACKUP_NAMES | {
+_D_EVG_BACKUP_NAMES = (_BACKUP_NAMES - {".fm_w16_initial_snapshot.json"}) | {
     "d_evg.py",
     "snapshot.py",
     ".fm_d_evg_initial_snapshot.json",
@@ -272,7 +272,6 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     install(stage, target / '.fm_tool_calls', b'0\n')
     sys.path.insert(0, tmp)
     import readiness_check_v15a as rc_mod
-    import workspace_manifest as wm_mod
 
     boot_path = stage / '.fm_boot_manifest.json'
     rc_mod.build_boot_manifest(
@@ -280,21 +279,25 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         started_epoch=float(d['started_epoch']), budget_sec=float(d['budget_sec']),
         pre_exit_gate_path=str(stage / 'pre_exit_gate.py'),
     )
-    initial = wm_mod.capture_initial_snapshot(d['workdir'])
     boot = boot_path.read_bytes()
-    initial_bytes = (json.dumps(initial, sort_keys=True) + '\n').encode('utf-8')
     install(stage, target / boot_path.name, boot)
-    install(stage, target / '.fm_w16_initial_snapshot.json', initial_bytes)
     out = {
         'ok': True,
         'pre_exit_gate_sha256': hashlib.sha256(helpers['pre_exit_gate.py']).hexdigest(),
         'readiness_sha256': hashlib.sha256(helpers['readiness_check_v15a.py']).hexdigest(),
         'workspace_manifest_sha256': hashlib.sha256(helpers['workspace_manifest.py']).hexdigest(),
-        'initial_inventory_complete': initial['inventory_complete'],
-        'initial_files_count': len(initial['files']) if initial['inventory_complete'] else None,
         'boot_manifest_b64': base64.b64encode(boot).decode('ascii'),
-        'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
     }
+    if not d['include_d_evg']:
+        import workspace_manifest as wm_mod
+        initial = wm_mod.capture_initial_snapshot(d['workdir'])
+        initial_bytes = (json.dumps(initial, sort_keys=True) + '\n').encode('utf-8')
+        install(stage, target / '.fm_w16_initial_snapshot.json', initial_bytes)
+        out.update({
+            'initial_inventory_complete': initial['inventory_complete'],
+            'initial_files_count': len(initial['files']) if initial['inventory_complete'] else None,
+            'initial_snapshot_b64': base64.b64encode(initial_bytes).decode('ascii'),
+        })
     print(json.dumps(out))
 """
     envelope = json.dumps({
@@ -302,6 +305,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         "workdir": workdir,
         "started_epoch": started_epoch,
         "budget_sec": budget_sec,
+        "include_d_evg": include_d_evg,
     })
     proc = _docker_exec_in_task(
         toolbox,
@@ -317,8 +321,9 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     host_backup = {
         **helpers,
         ".fm_boot_manifest.json": boot_info.pop("boot_manifest_b64"),
-        ".fm_w16_initial_snapshot.json": boot_info.pop("initial_snapshot_b64"),
     }
+    if not include_d_evg:
+        host_backup[".fm_w16_initial_snapshot.json"] = boot_info.pop("initial_snapshot_b64")
     if include_d_evg:
         for name in ("d_evg.py", "snapshot.py"):
             host_backup[name] = base64.b64encode(_resolve_helper_file(name).read_bytes()).decode("ascii")
@@ -429,18 +434,18 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             print(json.dumps(receipt))
             sys.exit(0 if receipt['rollback_complete'] else 1)
         else:
-            initial = json.loads((stage / '.fm_w16_initial_snapshot.json').read_text(encoding='utf-8'))
-            if not isinstance(initial, dict):
-                raise ValueError('Initial snapshot must be an object')
+            initial = None
+            if not d['d_evg_mode']:
+                initial = json.loads((stage / '.fm_w16_initial_snapshot.json').read_text(encoding='utf-8'))
+                if not isinstance(initial, dict):
+                    raise ValueError('Initial snapshot must be an object')
             if action == 'snapshot':
                 receipt = wm.snapshot_episode_outputs(
                     workdir, args[0], owner=d['owner'], initial_snapshot=initial,
                     full_workspace=d['d_evg_mode'],
                 )
             elif action == 'manifest':
-                receipt = wm.build_workspace_manifest(
-                    workdir, initial_snapshot=initial, enrich_xlsx=not d['d_evg_mode'],
-                )
+                receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
             else:
                 raise ValueError(f'Unsupported container check: {action}')
             print(json.dumps(receipt))
@@ -456,7 +461,9 @@ def _run_container_check(
     *args: str,
     **payload: Any,
 ) -> subprocess.CompletedProcess[str]:
-    if action == "d_evg":
+    if action == "manifest":
+        valid_backup = host_backup.keys() == _BACKUP_NAMES
+    elif action == "d_evg":
         valid_backup = host_backup.keys() == _D_EVG_BACKUP_NAMES
     else:
         valid_backup = host_backup.keys() in (_BACKUP_NAMES, _D_EVG_BACKUP_NAMES)
@@ -1587,7 +1594,7 @@ def _run_acp_episode(
                     requested_model=model,
                 )
 
-            # Read-only host interlude (runs on control, verify, and d_evg for matched telemetry)
+            # Read-only host interlude.
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
                 interlude_readiness = run_container_readiness(
@@ -1597,19 +1604,15 @@ def _run_acp_episode(
                     tool_calls=int(turn1_summary.get("tool_call_count") or 0),
                     host_backup=host_backup,
                 )
-                try:
-                    interlude_manifest = run_container_manifest(
-                        toolbox, task_container, workdir, host_backup=host_backup,
-                    )
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                    if not d_evg_mode:
-                        raise
-                    interlude_manifest = {"inventory_complete": False}
                 if d_evg_mode:
                     turn1_reply = _assistant_summary(turn1_events)
                     interlude_d_evg = run_container_d_evg(
                         toolbox, task_container, workdir, host_backup=host_backup,
                         final_reply=turn1_reply,
+                    )
+                else:
+                    interlude_manifest = run_container_manifest(
+                        toolbox, task_container, workdir, host_backup=host_backup,
                     )
                 interlude_elapsed_ms = round((time.monotonic() - inter_t0) * 1000.0, 2)
 
@@ -1914,12 +1917,6 @@ def _run_acp_episode(
             },
             "interlude": {
                 "host_roundtrip_ms": interlude_elapsed_ms,
-                "manifest_elapsed_ms": interlude_manifest.get("elapsed_ms"),
-                "manifest_budget_exceeded": interlude_manifest.get("budget_exceeded"),
-                "manifest_inventory_complete": interlude_manifest.get("inventory_complete"),
-                "manifest_counts": (
-                    interlude_manifest["counts"] if interlude_manifest.get("inventory_complete") is True else None
-                ),
                 "readiness_passed": interlude_readiness.get("passed"),
                 "readiness_wall_ms": (interlude_readiness.get("telemetry") or {}).get("check_wall_ms"),
                 "trigger_fired": trigger_bool,
@@ -1950,6 +1947,15 @@ def _run_acp_episode(
                 "after_readiness_passed": (after_readiness or {}).get("passed") if after_readiness else None,
             },
         }
+        if not d_evg_mode:
+            receipt["interlude"].update({
+                "manifest_elapsed_ms": interlude_manifest.get("elapsed_ms"),
+                "manifest_budget_exceeded": interlude_manifest.get("budget_exceeded"),
+                "manifest_inventory_complete": interlude_manifest.get("inventory_complete"),
+                "manifest_counts": (
+                    interlude_manifest["counts"] if interlude_manifest.get("inventory_complete") is True else None
+                ),
+            })
         if d_evg_mode:
             receipt["d_evg"] = {
                 "before_findings_count": (

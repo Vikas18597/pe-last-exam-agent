@@ -15,7 +15,7 @@ import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness import d_evg, pre_exit_gate
-from harness.snapshot import RELAY_MAX_ARG_BYTES, _PATH_SCRIPT
+from harness.snapshot import RELAY_MAX_ARG_BYTES, _PATH_SCRIPT, _is_directory_record
 import protocol
 import taskbridge
 
@@ -47,6 +47,7 @@ limit = req["limit"]
 prune = set(req["prune"])
 strict = req.get("strict", False)
 full = req.get("full", False)
+repair_access = req.get("repair_access", False)
 def fail(exc):
     raise exc
 def stat_entry(fp):
@@ -56,7 +57,7 @@ def stat_entry(fp):
             _check_parents(path)
             st = path.lstat()
             kind = _stat_kind(st)
-            return [st.st_size, st.st_mtime_ns, fp, _entry_record(path) if full else kind == "file"]
+            return [st.st_size, st.st_mtime_ns, str(path), _entry_record(path) if full else kind == "file"]
         st = os.stat(fp)
     except (FileNotFoundError, ValueError):
         if full:
@@ -84,6 +85,10 @@ def stream():
         if not stat.S_ISDIR(root_st.st_mode):
             continue
         active_roots += 1
+        if full:
+            if repair_access:
+                _set_directory_mode(Path(root))
+            yield ("w", root)
         for dp, dns, fns in os.walk(root, onerror=fail):
             if strict:
                 _check_parents(Path(dp))
@@ -96,6 +101,8 @@ def stream():
                         continue
                     fp = os.path.join(dp, d)
                     if _entry_kind(Path(fp)) == "directory":
+                        if repair_access:
+                            _set_directory_mode(Path(fp))
                         kept.append(d)
                     yield ("w", fp)
                 dns[:] = kept
@@ -433,7 +440,8 @@ def _is_valid_stat_info(info: Any, full: bool) -> bool:
         and type(info[1]) is int
         and isinstance(info[2], str)
         and ((isinstance(info[3], str) and
-              (info[3] in ("file", "directory", "link", "junction", "special")
+              (info[3] in ("file", "link", "junction", "special")
+               or _is_directory_record(info[3])
                or info[3].startswith(("link:0:", "link:1:"))))
              if full else isinstance(info[3], bool))
     )
@@ -498,6 +506,7 @@ class PreExitGateBridge:
         *,
         strict: bool = False,
         full: bool = False,
+        repair_access: bool = False,
     ) -> tuple[list[str], dict[str, list[Any]]]:
         walked: list[str] = []
         files: dict[str, list[Any]] = {}
@@ -517,6 +526,7 @@ class PreExitGateBridge:
                     "limit": page_limit,
                     "strict": strict,
                     "full": full,
+                    "repair_access": repair_access,
                 },
                 deadline,
                 timeout_sec,
@@ -761,6 +771,7 @@ class PreExitGateBridge:
         citations = d_evg._citations(payload.get("final_reply", ""), roots if is_d_evg else None)
         cited = sorted({path for path, _ in citations})
         strict = is_d_evg or payload.get("strict", False)
+        snapshot = payload["action"] == "snapshot"
         walked, files = await self._collect_metadata(
             session,
             roots,
@@ -768,14 +779,20 @@ class PreExitGateBridge:
             deadline,
             timeout_sec,
             strict=strict,
+            full=snapshot and strict,
         )
+        initial_files = None
+        if snapshot and strict:
+            files = {path: [*info[:3], True] for path, info in files.items() if info[3] == "file"}
+            initial_files = {path: info[:3] for path, info in files.items()}
+            walked = [path for path in files if d_evg.workspace_path_visible(path, roots)]
+            files = {path: files[path] for path in walked}
 
         contents_b64: dict[str, str] = {}
         limited_files = []
         unverified_files = []
         total_read_bytes = 0
         previous = payload.get("input_snapshot", {}).get("files", {})
-        snapshot = payload["action"] == "snapshot"
         archive_citations = {path for path, member in citations if member}
         total_limit = d_evg.MAX_WORKSPACE_READ_BYTES if strict else MAX_TOTAL_GATE_BYTES
         candidates = (d_evg.ordered_workspace_paths(walked, cited) if is_d_evg
@@ -792,7 +809,8 @@ class PreExitGateBridge:
                 file_limit = pre_exit_gate.MAX_TMPL_BYTES if strict else MAX_FILE_READ_BYTES
             elif (
                 pre_exit_gate._is_scratch(fp)
-                or (info[2] in previous and previous[info[2]][:2] == info[:2]
+                or (info[2] in previous and (previous[info[2]][:2] == info[:2]
+                    or (is_d_evg and not d_evg.workspace_path_visible(info[2], roots)))
                     and not (is_d_evg and fp in archive_citations))
             ):
                 continue
@@ -842,7 +860,10 @@ class PreExitGateBridge:
             worker_request["unverified_files"] = unverified_files
         else:
             worker_request["max_decompressed_bytes"] = MAX_DECOMPRESSED_BYTES
-        return await self._run_worker(session, worker_request, deadline, timeout_sec)
+        result = await self._run_worker(session, worker_request, deadline, timeout_sec)
+        if initial_files is not None:
+            result["files"].update(initial_files)
+        return result
 
     async def list_workspace_files(
         self,
@@ -850,13 +871,14 @@ class PreExitGateBridge:
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
         *,
         deadline: float | None = None,
+        repair_access: bool = False,
     ) -> dict[str, str]:
         """Returns a complete workspace inventory across the allowed roots."""
         roots = list(_roots_for(getattr(session, "workdir", None)))
         gate_deadline = asyncio.get_running_loop().time() + timeout_sec
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         walked, files = await self._collect_metadata(
-            session, roots, [], deadline, timeout_sec, strict=True, full=True,
+            session, roots, [], deadline, timeout_sec, strict=True, full=True, repair_access=repair_access,
         )
         if set(walked) != files.keys():
             raise RuntimeError("workspace inventory is incomplete")

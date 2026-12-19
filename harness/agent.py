@@ -328,7 +328,8 @@ class Agent:
             )
             if not accepted:
                 try:
-                    post_paths = await self.gate_bridge.list_workspace_files(self.session)
+                    mark_rollback_mutation()
+                    post_paths = await self.gate_bridge.list_workspace_files(self.session, repair_access=True)
                 except (taskbridge.Cancelled, asyncio.CancelledError):
                     raise
                 except Exception:

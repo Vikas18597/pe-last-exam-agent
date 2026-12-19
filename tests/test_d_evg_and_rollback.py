@@ -35,6 +35,7 @@ import tempfile
 import unittest
 from typing import Any
 from unittest.mock import Mock, patch
+import warnings
 import zipfile
 import zlib
 
@@ -49,6 +50,7 @@ from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge
 from harness.snapshot import (
     rollback_via_session,
+    session_inputs_unchanged,
     snapshot_via_session,
 )
 import taskbridge
@@ -297,7 +299,7 @@ def audit(event, args):
         path, mode, flags = args
         if (mode and any(c in mode for c in "wax+")) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
             raise RuntimeError("gate attempted a filesystem write")
-    if event in ("os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.system", "subprocess.Popen"):
+    if event in ("os.chmod", "os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.system", "subprocess.Popen"):
         raise RuntimeError("gate attempted a mutating operation")
 if sys.argv.pop(1) == "readonly":
     sys.addaudithook(audit)
@@ -314,7 +316,9 @@ exec(compile(program, "<container-probe>", "exec"))
         )
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-c", runner,
-         "mutating" if request.get("op") in ("mkdir", "unlink", "write", "finish", "discard", "restore_link")
+         "mutating" if request.get("repair_access") or request.get("op") in (
+             "directory_mode", "mkdir", "unlink", "write", "finish", "discard", "restore_link",
+         )
          else "readonly"],
         input=json.dumps([program, json.dumps(request)]).encode("utf-8"),
         capture_output=True,
@@ -484,6 +488,58 @@ class _DiskSession:
 
 
 class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cited_hidden_input_is_not_a_deliverable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".inputs").mkdir()
+            source = root / ".inputs" / "assumptions.csv"
+            source.write_bytes(b"a,b\n1,2\n")
+            bridge, session = PreExitGateBridge(), _DiskSession(root)
+            initial = await bridge.snapshot(session, strict=True)
+            local_initial = d_evg.snapshot_workspace([str(root)])
+            for content in (b"a,b\n1,2\n", b"a,b\n99,98\n"):
+                source.write_bytes(content)
+                remote = await bridge.inspect_d_evg(session, initial, "Used `/app/.inputs/assumptions.csv`.")
+                local = d_evg.inspect_deliverables_extended([str(root)], local_initial, f"Used `{source}`.")
+                alias = d_evg.inspect_deliverables_extended(
+                    [str(root)], local_initial, f"Used `{source.parent}{os.sep}.{os.sep}{source.name}`.",
+                )
+                for report in (remote, local, alias):
+                    self.assertEqual(report["checked_files"], [])
+                    self.assertEqual(report["findings"], [
+                        "MISSING_OR_EMPTY: no newly created or modified deliverable files found",
+                    ])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory modes")
+    async def test_directory_mode_changes_reject_and_roll_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty, blocked = root / "empty", root / "blocked"
+            empty.mkdir(mode=0o750)
+            blocked.mkdir(mode=0o751)
+            (blocked / "data.bin").write_bytes(b"original")
+            session, bridge = _DiskSession(root), PreExitGateBridge()
+            pre = await bridge.list_workspace_files(session)
+            snap = await snapshot_via_session(session, ["/app/blocked/data.bin"],
+                                              allowed_roots=["/app"], pre_repair_inventory=pre)
+            original_modes = [path.stat().st_mode for path in (empty, blocked)]
+            try:
+                empty.chmod(0)
+                self.assertFalse(await session_inputs_unchanged(session, snap, []))
+                (blocked / "data.bin").write_bytes(b"changed")
+                (blocked / "junk").write_bytes(b"new")
+                blocked.chmod(0)
+                post = await bridge.list_workspace_files(session, repair_access=True)
+                result = await rollback_via_session(session, snap, post, allowed_roots=["/app"])
+                self.assertTrue(result["rollback_complete"], result)
+                self.assertEqual(await bridge.list_workspace_files(session), pre)
+                self.assertEqual([path.stat().st_mode for path in (empty, blocked)], original_modes)
+                self.assertEqual((blocked / "data.bin").read_bytes(), b"original")
+                self.assertFalse((blocked / "junk").exists())
+            finally:
+                blocked.chmod(0o700)
+                empty.chmod(0o700)
+
     async def test_rollback_replaces_unreadable_deliverable(self) -> None:
         edited = b"unreadable"
 
@@ -730,6 +786,36 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await bridge.inspect_d_evg(session, snapshot, dotted))["findings"],
                              ["MISSING_OR_EMPTY: /work/Final Bundle.zip::Final Report.xlsx."])
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX colon filenames")
+    async def test_quoted_colon_citations_resolve_in_both_runtimes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge, session = PreExitGateBridge(), _DiskSession(root)
+            bundle = "run-14:30.ZIP"
+            direct = "run-14:30.csv"
+            member = "results:checked.csv"
+            with zipfile.ZipFile(root / bundle, "w") as archive:
+                archive.writestr("other.csv", "a,b\n1,2\n")
+            initial = await bridge.snapshot(session, strict=True)
+            local_initial = d_evg.snapshot_workspace([str(root)])
+            (root / "out.xlsx").write_bytes(_valid_xlsx_bytes())
+            for created in (False, True):
+                if created:
+                    (root / direct).write_bytes(b"a,b\n1,2\n")
+                    with zipfile.ZipFile(root / bundle, "a") as archive:
+                        archive.writestr(member, "a,b\n1,2\n")
+                for quote in ("`", "'", '"'):
+                    for prefix in ("/app", str(root)):
+                        reply = f"See {quote}{prefix}/{direct}{quote} and {quote}{prefix}/{bundle}::{member}{quote}."
+                        if prefix == "/app":
+                            result = await bridge.inspect_d_evg(session, initial, reply)
+                        else:
+                            result = d_evg.inspect_deliverables_extended([str(root)], local_initial, reply)
+                        self.assertEqual(result["findings"], [] if created else [
+                            f"MISSING_OR_EMPTY: {prefix}/{bundle}::{member}",
+                            f"MISSING_OR_EMPTY: {prefix}/{direct}",
+                        ])
+
     async def test_citation_into_unchanged_empty_archive_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -912,8 +998,10 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             (root / "input" / "data").write_bytes(original)
             (root / "output").write_bytes(b"")
             before = await bridge.list_workspace_files(session)
-            self.assertEqual(before, {"/app/input": "directory", "/app/input/empty": "directory",
-                                      "/app/input/data": "file", "/app/output": "file"})
+            self.assertEqual({name: entry.partition(":")[0] for name, entry in before.items()},
+                             {"/app": "directory", "/app/input": "directory",
+                              "/app/input/empty": "directory", "/app/input/data": "file",
+                              "/app/output": "file"})
             snap = await snapshot_via_session(
                 session, ["/app/input/data", "/app/output"], allowed_roots=["/app"],
                 pre_repair_inventory=before,
@@ -1497,6 +1585,58 @@ class DEvgUnitTests(unittest.TestCase):
                 write_book(clean, [clean], clean)
                 fixed = d_evg.inspect_deliverables_extended([str(root)])
                 self.assertTrue(d_evg.compare_repair_outcome(before, fixed)["accepted"])
+
+    def test_bad_zip_entries_do_not_make_readable_siblings_disposable(self) -> None:
+        def append_member(raw, name, duplicate):
+            output = io.BytesIO(raw)
+            with warnings.catch_warnings(), zipfile.ZipFile(output, "a") as archive:
+                warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                archive.writestr(name, "a,b\n1,2\n")
+                if duplicate:
+                    archive.writestr(name, "a,b\n3,4\n")
+            data = bytearray(output.getvalue())
+            if not duplicate:
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    offset = archive.start_dir
+                    for info in archive.infolist():
+                        if info.filename == name:
+                            struct.pack_into("<H", data, offset + 10, 99)
+                            struct.pack_into("<H", data, info.header_offset + 8, 99)
+                            break
+                        offset += 46 + sum(struct.unpack_from("<HHH", data, offset + 28))
+            return bytes(data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for workbook, good_name, bad_name in (
+                (False, "report.xlsx", "results.csv"),
+                (True, "custom.bin", "bad.bin"),
+            ):
+                path = root / ("report.xlsx" if workbook else "deliverables.zip")
+                base = io.BytesIO(_valid_xlsx_bytes() if workbook else b"")
+                with zipfile.ZipFile(base, "a") as archive:
+                    archive.writestr(good_name, b"preserve" if workbook else _valid_xlsx_bytes())
+                for duplicate in (True, False):
+                    with self.subTest(workbook=workbook, duplicate=duplicate):
+                        path.write_bytes(append_member(base.getvalue(), bad_name, duplicate))
+                        before = d_evg.inspect_deliverables_extended([str(root)])
+                        self.assertTrue(before["repair_findings"])
+                        if workbook:
+                            self.assertIn([str(path), None, bad_name], before["unreadable_workbook_parts"])
+                            path.write_bytes(_valid_xlsx_bytes())
+                        else:
+                            self.assertEqual(before["clean_archive_members"][str(path)], [good_name])
+                            with zipfile.ZipFile(path, "w") as archive:
+                                archive.writestr(bad_name, "a,b\n1,2\n")
+                        dropped = d_evg.inspect_deliverables_extended([str(root)])
+                        self.assertFalse(d_evg.compare_repair_outcome(before, dropped)["accepted"])
+                        path.write_bytes(base.getvalue())
+                        if not workbook:
+                            with zipfile.ZipFile(path, "a") as archive:
+                                archive.writestr(bad_name, "a,b\n1,2\n")
+                        kept = d_evg.inspect_deliverables_extended([str(root)])
+                        self.assertTrue(d_evg.compare_repair_outcome(before, kept)["accepted"])
+                path.unlink()
 
     def test_zip_member_length_is_checked_even_when_crc_matches(self) -> None:
         def inflate_declared_length(raw, member):
@@ -2140,16 +2280,21 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 archive.writestr("data.csv", text)
             return buf.getvalue()
 
-        for kind in ("archive", "empty_file"):
+        for kind in ("archive", "empty_file", "hidden_file"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 if kind == "archive":
                     name, cited, changed = "bundle.zip", "/app/bundle.zip::data.csv", zipped("a,b\n9,9\n")
                     (root / name).write_bytes(zipped("a,b\n1,2\n"))
-                else:
+                elif kind == "empty_file":
                     name, changed = "notes.csv", b"a,b\n9,9\n"
                     cited = f"/app/{name}"
                     (root / name).write_bytes(b"")
+                else:
+                    name, changed = ".inputs/assumptions.csv", b"a,b\n9,9\n"
+                    cited = f"/app/{name}"
+                    (root / ".inputs").mkdir()
+                    (root / name).write_bytes(b"a,b\n1,2\n")
                 input_bytes = (root / name).read_bytes()
                 broken, fixed = _div0_xlsx_bytes(), _valid_xlsx_bytes()
                 original = f"Wrote /app/calc.xlsx from `{cited}`"
@@ -2855,20 +3000,20 @@ exec(compile(script, '<container-check>', 'exec'),
                         )
                         expected = {
                             "pre_exit_gate.py", "workspace_manifest.py", "readiness_check_v15a.py",
-                            ".fm_boot_manifest.json", ".fm_w16_initial_snapshot.json",
+                            ".fm_boot_manifest.json",
                         }
                         canonical = {
                             "workspace_manifest.py": Path(__file__).resolve().parents[1] / "tools" / "acp" / "workspace_manifest.py",
                         }
-                        (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
-                        manifest = acp_driver.run_container_manifest(
-                            "tb", "tc", str(workspace), host_backup=info["_host_backup"],
-                        )
-                        for records in (manifest["inputs"], manifest["outputs"]):
-                            self.assertEqual(len(records), 1)
-                            if enabled:
-                                self.assertEqual(records[0]["metadata"], "unknown")
-                        (workspace / "calc.xlsx").unlink()
+                        if not enabled:
+                            expected.add(".fm_w16_initial_snapshot.json")
+                            (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+                            manifest = acp_driver.run_container_manifest(
+                                "tb", "tc", str(workspace), host_backup=info["_host_backup"],
+                            )
+                            self.assertEqual([r["relpath"] for r in manifest["inputs"]], ["input.xlsx"])
+                            self.assertEqual([r["relpath"] for r in manifest["outputs"]], ["calc.xlsx"])
+                            (workspace / "calc.xlsx").unlink()
                         private = set()
                         if enabled:
                             private = {"d_evg.py", "snapshot.py"}
@@ -3025,14 +3170,15 @@ exec(compile(script, '<container-check>', 'exec'),
         stored_broken, compressed_valid = stored(workbook(error, error, filler)), workbook(fixed, fixed, filler)
         self.assertLess(len(compressed_valid), 0.8 * len(stored_broken))
         resolve_helper = acp_driver._resolve_helper_file
-        accepted = {"accept", "compressed", "hidden_output", "csv_row_removal", "outside_root",
-                    "manifest_incomplete", "manifest_stale", "manifest_error"}
+        accepted = {"accept", "compressed", "hidden_output", "csv_row_removal", "outside_root"}
         for scenario in ("accept", "input_changed", "directory_changed", "link_changed",
+                         "cited_input_changed", "empty_directory_mode", "blocked_directory_mode",
                          "readiness_failed", "control", "late_first_output", "template_budget",
                          "snapshot_permission", "symlink_workdir", "turn1_citation",
                          "turn2_citation", "compressed", "hidden_output", "csv_row_removal",
-                         "outside_root", "template_timeout", "manifest_incomplete", "manifest_stale",
-                         "manifest_error"):
+                         "outside_root", "template_timeout"):
+            if scenario.endswith("_mode") and os.name != "posix":
+                continue
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "container-tmp"
@@ -3071,6 +3217,10 @@ exec(compile(script, '<container-check>', 'exec'),
                 input_bytes = b"\x00pre-existing input\r\n"
                 (ws / ".input.bin").write_bytes(input_bytes)
                 (ws / ".input-dir" / "empty").mkdir(parents=True)
+                mode_target = ws / ".input-dir"
+                if scenario == "empty_directory_mode":
+                    mode_target /= "empty"
+                original_mode = mode_target.stat().st_mode
                 link = ws / ".input-link"
                 if scenario == "link_changed":
                     try:
@@ -3108,6 +3258,12 @@ exec(compile(script, '<container-check>', 'exec'),
                             link.symlink_to("calc.xlsx")
                         if scenario == "directory_changed":
                             (ws / ".input-dir" / "empty").rmdir()
+                        if scenario == "cited_input_changed":
+                            (ws / ".input.bin").write_bytes(b"edited")
+                        if scenario == "blocked_directory_mode":
+                            (mode_target / "junk").write_bytes(b"new")
+                        if scenario.endswith("_mode"):
+                            mode_target.chmod(0)
                         if scenario == "readiness_failed":
                             (ws / ".readiness-fail").touch()
 
@@ -3122,19 +3278,13 @@ exec(compile(script, '<container-check>', 'exec'),
                     _FakeACPClient.replies[1] = f"See `{output}`."
                 if scenario == "outside_root":
                     _FakeACPClient.replies[1] = "See `/app/report.xlsx`."
+                if scenario == "cited_input_changed":
+                    _FakeACPClient.replies[1] = f"Used `{ws / '.input.bin'}`."
                 container_exec = self._container_exec(target)
 
                 def execute(*args, **kwargs):
-                    if args[3][4:5] == ["manifest"]:
-                        if scenario == "manifest_error":
-                            raise subprocess.TimeoutExpired(args[3][:2], kwargs["timeout_s"])
-                        if scenario == "manifest_incomplete":
-                            manifest = {"inventory_complete": False}
-                            return subprocess.CompletedProcess(args[3], 0, json.dumps(manifest), "")
-                        if scenario == "manifest_stale":
-                            manifest = {"inventory_complete": True, "counts": {},
-                                        "outputs": [{"relpath": "stale.xlsx"}]}
-                            return subprocess.CompletedProcess(args[3], 0, json.dumps(manifest), "")
+                    if args[3][4:5] == ["manifest"] and scenario != "control":
+                        self.fail("D-EVG must not capture the legacy manifest")
                     if scenario == "template_timeout":
                         request = json.loads(kwargs["stdin_text"])
                         if request["helpers"].keys() == {"pre_exit_gate.py", "d_evg.py", "snapshot.py"}:
@@ -3161,6 +3311,9 @@ exec(compile(script, '<container-check>', 'exec'),
                         mode="control" if scenario == "control" else "d_evg", model="m1",
                         wall_clock_cap_s=3600.0, out_receipt_path=root / "receipt.json",
                     )
+                if scenario != "control":
+                    self.assertNotIn("manifest_inventory_complete", receipt["interlude"])
+                    self.assertNotIn("initial_inventory_complete", receipt["boot_info"])
                 if citation_turn:
                     self.assertTrue(receipt["turn2"]["executed"])
                     if citation_turn == 1:
@@ -3177,9 +3330,6 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertNotIn("Private summary", saved)
                     self.assertNotIn("Missing Report.xlsx", saved)
                     continue
-                if scenario.startswith("manifest_"):
-                    self.assertEqual(receipt["interlude"]["manifest_inventory_complete"],
-                                     scenario == "manifest_stale")
                 if scenario in ("late_first_output", "template_budget", "snapshot_permission",
                                 "symlink_workdir", "template_timeout"):
                     self.assertEqual(receipt["turn1"]["status"], "ok")
@@ -3189,7 +3339,6 @@ exec(compile(script, '<container-check>', 'exec'),
                     if scenario != "late_first_output":
                         self.assertEqual(receipt["d_evg"]["before_skipped"], "snapshot_unavailable")
                         self.assertTrue(receipt["interlude"]["readiness_passed"])
-                        self.assertTrue(receipt["interlude"]["manifest_inventory_complete"])
                     else:
                         self.assertEqual(receipt["d_evg"]["before_findings_count"], 1)
                         self.assertEqual((ws / "calc.xlsx").read_bytes(), valid)
@@ -3198,6 +3347,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 if scenario == "control":
                     self.assertFalse(receipt["turn2"]["executed"])
                     self.assertNotIn("d_evg", receipt)
+                    self.assertTrue(receipt["interlude"]["manifest_inventory_complete"])
                 else:
                     self.assertTrue(receipt["turn2"]["executed"])
                     self.assertIn("ragged row" if scenario == "csv_row_removal" else "#DIV/0!",
@@ -3211,7 +3361,9 @@ exec(compile(script, '<container-check>', 'exec'),
                     if scenario not in accepted:
                         self.assertEqual(receipt["post_turn2"]["reason"],
                                          "pre_existing_input_changed"
-                                         if scenario in {"input_changed", "directory_changed", "link_changed"}
+                                         if scenario in {"input_changed", "directory_changed", "link_changed",
+                                                         "cited_input_changed", "empty_directory_mode",
+                                                         "blocked_directory_mode"}
                                          else scenario)
                     payloads = {
                         call.args[3][4]: json.loads(call.kwargs["stdin_text"])["helpers"]
@@ -3219,7 +3371,7 @@ exec(compile(script, '<container-check>', 'exec'),
                         if len(call.args[3]) >= 5 and call.args[3][4] in
                         {"d_evg", "manifest", "readiness", "snapshot", "rollback", "cleanup"}
                     }
-                    required_actions = {"d_evg", "manifest", "readiness", "snapshot", "cleanup"}
+                    required_actions = {"d_evg", "readiness", "snapshot", "cleanup"}
                     self.assertEqual(set(payloads),
                                      required_actions | ({"rollback"} if scenario not in accepted else set()))
                     for action, helpers in payloads.items():
@@ -3237,6 +3389,8 @@ exec(compile(script, '<container-check>', 'exec'),
                      output.relative_to(ws): repaired if scenario in accepted else first},
                 )
                 self.assertEqual(list((ws / ".input-dir").iterdir()), [ws / ".input-dir" / "empty"])
+                if scenario.endswith("_mode"):
+                    self.assertEqual(mode_target.stat().st_mode, original_mode)
                 expected = {ws / ".input.bin", ws / ".input-dir",
                             output.parent if scenario == "hidden_output" else output}
                 if scenario == "link_changed":

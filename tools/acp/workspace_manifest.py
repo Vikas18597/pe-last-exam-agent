@@ -273,7 +273,6 @@ def build_workspace_manifest(
     *,
     initial_snapshot: dict[str, Any] | None = None,
     budget_ms: float = DEFAULT_BUDGET_MS,
-    enrich_xlsx: bool = True,
 ) -> dict[str, Any]:
     """Build a read-only manifest with a metadata enrichment cutoff of at most 50 ms.
 
@@ -325,8 +324,6 @@ def build_workspace_manifest(
         for rec in records:
             if time.monotonic() >= deadline:
                 break
-            if rec["ext"] == ".xlsx" and not enrich_xlsx:
-                continue
             metadata = extract(rec["path"], rec["ext"], rec["size_bytes"])
             if time.monotonic() <= deadline:
                 rec["metadata"] = metadata
@@ -392,11 +389,11 @@ def _entry_kind(path: Path) -> str:
     return "file" if stat.S_ISREG(info.st_mode) else "special"
 
 
-def _inventory(root: Path, *, full_workspace: bool = False) -> dict[str, str]:
+def _inventory(root: Path, *, full_workspace: bool = False, repair_access: bool = False) -> dict[str, str]:
     """Inventory the visible workspace scope, skipping hidden entries and pruned directories."""
     if full_workspace:
         import snapshot
-        return snapshot._walk_inventory(root)
+        return snapshot._walk_inventory(root, repair_access=repair_access)
     records: dict[str, str] = {}
     pending = [root]
     while pending:
@@ -431,6 +428,8 @@ def _relative_path(value: Any, *, full_workspace: bool = False) -> Path:
     if (not isinstance(value, str) or "\0" in value
             or (os.name == "nt" and ("\\" in value or ":" in value))):
         raise ValueError("Invalid snapshot path")
+    if full_workspace and value == ".":
+        return Path(".")
     parts = value.split("/")
     is_reserved = getattr(os.path, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
     if any(
@@ -680,7 +679,8 @@ def _write_snapshot(
     for relpath in pre_turn2_entries:
         _relative_path(relpath, full_workspace=full_workspace)
     if full_workspace:
-        if any(kind not in ("file", "directory") and not kind.startswith(("link:0:", "link:1:"))
+        if any(kind != "file" and not snapshot._is_directory_record(kind)
+               and not kind.startswith(("link:0:", "link:1:"))
                for kind in pre_turn2_entries.values()):
             raise ValueError("Snapshot contains an unsupported workspace entry")
         remaining = snapshot.MAX_SNAPSHOT_TOTAL_BYTES
@@ -784,15 +784,18 @@ def _load_snapshot(
     if full_workspace != (meta.get("full_workspace") is True):
         raise ValueError("Full workspace rollback requires the episode snapshot receipt")
     paths = {_relative_path(rel, full_workspace=full_workspace): kind for rel, kind in pre.items()}
-    if len(paths) != len(pre) or any(
+    is_directory = snapshot._is_directory_record if full_workspace else lambda kind: kind == "directory"
+    if (full_workspace and not snapshot._is_directory_record(pre.get(".", ""))) or len(paths) != len(pre) or any(
         (not isinstance(kind, str) or not (
-            kind in ("file", "directory")
+            kind == "file" or is_directory(kind)
             or (kind.startswith(("link:0:", "link:1:")) if full_workspace
                 else kind in ("link", "junction", "special"))
         ))
         or (not full_workspace and kind in ("directory", "junction")
             and os.path.normcase(path.name) in PRUNE_DIRS)
-        or any(parent.parts and paths.get(parent) != "directory" for parent in path.parents)
+        or (not path.parts and not is_directory(kind))
+        or any((parent.parts or full_workspace) and not is_directory(paths.get(parent, ""))
+               for parent in path.parents)
         for path, kind in paths.items()
     ):
         raise ValueError("Invalid snapshot inventory")
@@ -858,7 +861,9 @@ def _restore_outputs(
     paths = {_relative_path(rel, full_workspace=full_workspace) for rel in pre}
 
     now = [(rel, _relative_path(rel, full_workspace=full_workspace), kind)
-           for rel, kind in sorted(_inventory(root, full_workspace=full_workspace).items(), reverse=True)]
+           for rel, kind in sorted(_inventory(
+               root, full_workspace=full_workspace, repair_access=full_workspace,
+           ).items(), reverse=True)]
     failures: list[str] = []
     blocked: set[Path] = set()
     existing_directories: set[Path] = set()
@@ -895,7 +900,7 @@ def _restore_outputs(
                     path.rmdir()
                 else:
                     path.unlink()
-                if kind != "directory":
+                if kind.partition(":")[0] != "directory":
                     deleted_new_files.append(rel_p)
             except (OSError, ValueError):
                 failures.append(rel_p)
@@ -903,9 +908,11 @@ def _restore_outputs(
     if full_workspace:
         current = {rel: kind for rel, _, kind in now}
         for rel, kind in sorted(pre.items()):
-            if kind == "directory" and current.get(rel) != kind:
+            if snapshot._is_directory_record(kind) and not snapshot._is_directory_record(current.get(rel, "")):
                 try:
-                    snapshot._ensure_directory(root / _relative_path(rel, full_workspace=True))
+                    folder = root / _relative_path(rel, full_workspace=True)
+                    snapshot._ensure_directory(folder)
+                    snapshot._set_directory_mode(folder)
                 except (OSError, ValueError):
                     failures.append(rel)
         for rel, entry in sorted(pre.items()):
@@ -958,6 +965,15 @@ def _restore_outputs(
             "restored_sha256": actual_sha,
             "sha256_match": actual_sha == expected_sha,
         })
+
+    if full_workspace:
+        for rel, entry in sorted(pre.items(), key=lambda item: (item[0] != ".", item[0]), reverse=True):
+            if snapshot._is_directory_record(entry):
+                try:
+                    snapshot._set_directory_mode(root / _relative_path(rel, full_workspace=True),
+                                                 int(entry.split(":")[1], 8))
+                except (OSError, ValueError):
+                    failures.append(rel)
 
     final = _inventory(root, full_workspace=full_workspace)
     failures.extend(rel for rel in pre.keys() | final.keys() if pre.get(rel) != final.get(rel))

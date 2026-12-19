@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-3 verifier and rollback review).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 verifier and rollback review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -486,5 +486,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   ACP uses the shared repair verdict and isolates optional template capture.
 - 2026-12-19: Wave 20 PR-3 review rejects misplaced worksheet data, preserves
   readable ZIP siblings, and recognizes quoted paths with spaces. Rollback
-  replaces unreadable destinations; legacy ACP inventory is telemetry only
-  in D-EVG mode.
+  replaces unreadable destinations.
+- 2026-12-20: Wave 20 PR-3 review [preserves cited hidden inputs and directory modes](competition-notes.md#opt-in-harness-features),
+  retains readable ZIP siblings, recognizes colons in quoted POSIX citations,
+  and removes the [legacy manifest from ACP D-EVG](../tools/acp/README.md).

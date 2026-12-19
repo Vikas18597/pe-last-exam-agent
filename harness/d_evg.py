@@ -103,12 +103,12 @@ class _BoundedZipFile(zipfile.ZipFile):
         if len(members) > MAX_ZIP_MEMBERS:
             self.close()
             raise _BoundedReadError("ZIP exceeds archive limits")
-        if len(self.NameToInfo) != len(members) or any(
-            info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-            for info in members
-        ):
-            self.close()
-            raise zipfile.BadZipFile("duplicate member or unsupported compression")
+        self.duplicate_names = {name for name, count in
+                                Counter(info.filename for info in members).items() if count > 1}
+
+
+class _InvalidZipMember(zipfile.BadZipFile):
+    pass
 
 
 class _SpreadsheetXML(ET.TreeBuilder):
@@ -117,13 +117,17 @@ class _SpreadsheetXML(ET.TreeBuilder):
 
 
 def _read_zip_member_bounded(
-    zf: zipfile.ZipFile,
+    zf: _BoundedZipFile,
     member: str | zipfile.ZipInfo,
     max_member_bytes: int,
     *budgets: list[int],
     collect: bool = True,
 ) -> bytes:
     info = zf.getinfo(member) if isinstance(member, str) else member
+    if info.filename in zf.duplicate_names:
+        raise _InvalidZipMember("duplicate member name")
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise _InvalidZipMember("unsupported compression")
     if info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size:
         raise zipfile.BadZipFile(f"stored member {info.filename} has inconsistent lengths")
     if info.file_size > max_member_bytes:
@@ -303,6 +307,9 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                         zf, part, MAX_XLSX_MEMBER_XML_BYTES, budget, archive_budget,
                     )
                 except _BoundedReadError:
+                    raise
+                except _InvalidZipMember:
+                    unreadable.add(part)
                     raise
                 except _ZIP_ERRORS:
                     unreadable.add(part)
@@ -547,16 +554,21 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                 unverified = str(exc)
             except (ET.ParseError, KeyError, *_ZIP_ERRORS) as exc:
                 invalid = str(exc)
-            for info in sorted(zf.infolist(), key=lambda item: item.filename):
-                if info.filename in verified or info.filename in unreadable:
+            for name, info in sorted(zf.NameToInfo.items()):
+                if name in verified or name in unreadable:
                     continue
                 try:
                     _read_zip_member_bounded(zf, info, MAX_DECOMPRESSED_BYTES, archive_budget,
                                              collect=False)
                 except _BoundedReadError as exc:
                     unverified = unverified or str(exc)
+                except _InvalidZipMember as exc:
+                    unreadable.add(name)
+                    invalid = invalid or str(exc)
                 except _ZIP_ERRORS:
-                    unreadable.add(info.filename)
+                    unreadable.add(name)
+                else:
+                    verified.add(name)
             if unreadable and invalid is None:
                 invalid = "CRC error"
             if populated == 0 and invalid is None and unverified is None:
@@ -572,7 +584,7 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     if unverified is not None:
         findings.append((f"UNVERIFIED_XLSX: {label} ({unverified})",
                          ("UNVERIFIED_XLSX", unverified)))
-    return findings, unreadable, present_sheets, populated_sheets
+    return findings, unreadable, present_sheets, populated_sheets, verified
 
 
 def _structured_issues(raw, label, ext, templates):
@@ -679,8 +691,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
     crc_failed = False
     with _BoundedZipFile(raw) as zf:
         budget = [MAX_DECOMPRESSED_BYTES]
-        for info in sorted(zf.infolist(), key=lambda zi: zi.filename):
-            name = info.filename
+        for name, info in sorted(zf.NameToInfo.items()):
             visible = (
                 not info.is_dir() and not posixpath.basename(name).startswith(".")
                 and not name.startswith("__MACOSX/")
@@ -701,8 +712,12 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
                 findings.append((name, f"UNVERIFIED_ZIP_MEMBER: {label} ({exc})",
                                  ("UNVERIFIED_ZIP_MEMBER",)))
                 continue
-            except _ZIP_ERRORS:
-                crc_failed = True
+            except _ZIP_ERRORS as exc:
+                if isinstance(exc, _InvalidZipMember):
+                    findings.append((name, f"INVALID_ZIP_MEMBER: {label} ({exc})",
+                                     ("INVALID_ZIP_MEMBER", str(exc))))
+                else:
+                    crc_failed = True
                 unreadable_members.add(name)
                 invalid_members.add(name)
                 defective_members.add(name)
@@ -729,12 +744,14 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
                 invalid_members.add(name)
     if crc_failed:
         findings.append((None, f"INVALID_ZIP: {path} (CRC error)", ("INVALID_ZIP", "CRC error")))
-    elif not members:
+    elif not members and not findings:
         findings.append((None, f"INVALID_ZIP: {path} (empty archive)", ("INVALID_ZIP", "empty archive")))
     return findings, members, invalid_members, defective_members, unreadable_members, unverified_members
 
 
 _ARCHIVE_MEMBER_CITATION = re.compile(r"""([^\s`'"\)\],;:*<>]+)""")
+_ARCHIVE_DELIMITER = re.compile(r"(?<=\.zip)::", re.IGNORECASE)
+_CITATION_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 
 def _citations(final_reply: str, roots: Sequence[str] | None = None) -> set[tuple[str, str]]:
@@ -747,8 +764,7 @@ def _citations(final_reply: str, roots: Sequence[str] | None = None) -> set[tupl
         }
         prefix = "|".join(sorted(prefixes, key=lambda item: (-len(item), item)))
         pattern = re.compile(
-            rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^:\r\n])+\.[A-Za-z0-9]{{1,8}})"""
-            r"""(?:(?i:(?<=\.zip))::(?P<member>(?:(?!(?P=quote))[^\r\n])+))?(?P=quote)"""
+            rf"""(?P<quote>[`'"])(?P<quoted>(?:{prefix})(?:(?!(?P=quote))[^\r\n])+)(?P=quote)"""
             rf"""|(?<![\w./\\])(?P<bare>(?:{prefix})[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{{1,8}})"""
         )
     else:
@@ -758,8 +774,15 @@ def _citations(final_reply: str, roots: Sequence[str] | None = None) -> set[tupl
         fields = match.groupdict()
         quoted = fields.get("quoted")
         path = quoted or fields.get("bare") or match[1]
-        member = fields.get("member") or ""
-        if not quoted and path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
+        member = ""
+        if quoted:
+            parts = _ARCHIVE_DELIMITER.split(quoted, maxsplit=1)
+            path = parts[0]
+            if not _CITATION_EXTENSION.search(path):
+                continue
+            if len(parts) == 2:
+                member = parts[1]
+        elif path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
             start = match.end() + 2
             opening = final_reply[match.start() - 1] if match.start() else ""
             if opening in ("`", "'", '"'):
@@ -797,7 +820,20 @@ def _frozen_view(walked, files, *, snapshot_read=None):
     return overrides
 
 
-def _local_view(roots, final_reply):
+def workspace_path_visible(path, roots):
+    for root in roots:
+        path_type = PurePosixPath if root.startswith("/") else PureWindowsPath
+        leaf, base = path_type(path), path_type(root)
+        if leaf != base and leaf.is_relative_to(base):
+            *parents, name = leaf.relative_to(base).parts
+            if not name.startswith(".") and not any(
+                part.startswith(".") or part in pre_exit_gate.PRUNE_DIRS for part in parents
+            ):
+                return True
+    return False
+
+
+def _local_view(roots, final_reply, *, initial=False):
     try:
         from harness import snapshot
     except ImportError:
@@ -816,10 +852,11 @@ def _local_view(roots, final_reply):
             snapshot._check_parents(folder)
             if snapshot._entry_kind(folder) != "directory":
                 raise ValueError("workspace directory changed during inspection")
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in pre_exit_gate.PRUNE_DIRS
+            dirs[:] = [d for d in dirs if d != ".git"
+                       and (initial or not d.startswith(".") and d not in pre_exit_gate.PRUNE_DIRS)
                        and snapshot._entry_kind(folder / d) == "directory"]
             walked.extend(os.path.join(directory, name) for name in sorted(names)
-                          if not name.startswith("."))
+                          if initial or not name.startswith("."))
     walked = list(dict.fromkeys(walked))
     files = {}
     normalized_roots = [str(root) for root in allowed]
@@ -832,7 +869,7 @@ def _local_view(roots, final_reply):
             st = leaf.lstat()
         except (FileNotFoundError, ValueError):
             continue
-        files[path] = [st.st_size, st.st_mtime_ns, str(leaf), True]
+        files[path] = [st.st_size, st.st_mtime_ns, os.path.normcase(leaf), True]
 
     total = 0
 
@@ -851,18 +888,29 @@ def _local_view(roots, final_reply):
 
 
 def snapshot_workspace(roots: Sequence[str]) -> dict[str, Any]:
-    walked, files, read, _ = _local_view(roots, "")
+    walked, files, read, normalized_roots = _local_view(roots, "", initial=True)
     frozen = FunctionType(
         pre_exit_gate.snapshot_workspace.__code__,
-        {**vars(pre_exit_gate), **_frozen_view(sorted(walked), files, snapshot_read=read)},
+        {**vars(pre_exit_gate), **_frozen_view(
+            sorted(path for path in walked if workspace_path_visible(path, normalized_roots)),
+            files, snapshot_read=read,
+        )},
     )
-    return frozen(list(roots))
+    result = frozen(list(roots))
+    result["files"].update({info[2]: info[:3] for info in files.values()})
+    return result
 
 
 def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_reply):
     citations = _citations(final_reply, roots)
     candidates = ordered_workspace_paths(walked, (path for path, _ in citations))
-    overrides = _frozen_view(candidates, files)
+    initial_files = input_snapshot.get("files", {})
+    overrides = _frozen_view(
+        [path for path in candidates if path in files and (
+            files[path][2] not in initial_files or workspace_path_visible(files[path][2], roots)
+        )],
+        files,
+    )
     frozen = FunctionType(
         pre_exit_gate.inspect_workspace.__code__,
         {**vars(pre_exit_gate), **overrides},
@@ -890,6 +938,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     unreadable_workbook_parts = []
     present_sheets = []
     populated_sheets = []
+    readable_workbook_parts = []
 
     def record(path, member, text, identity):
         nonlocal incomplete, unverified
@@ -902,10 +951,11 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         if path is not None:
             defective_files.add(path)
 
-    def track_workbook(path, member, unreadable, present, populated):
+    def track_workbook(path, member, unreadable, present, populated, readable):
         unreadable_workbook_parts.extend([path, member, part] for part in sorted(unreadable))
         present_sheets.extend([path, member, *sheet] for sheet in sorted(present))
         populated_sheets.extend([path, member, *sheet] for sheet in sorted(populated))
+        readable_workbook_parts.extend([path, member, part] for part in sorted(readable))
 
     def missing(path, member=None):
         label = f"{path}::{member}" if member else path
@@ -1001,6 +1051,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "clean_archive_members": clean_archive_members,
         "unreadable_archive_members": unreadable_archive_members,
         "unreadable_workbook_parts": unreadable_workbook_parts,
+        "readable_workbook_parts": readable_workbook_parts,
         "inspection_incomplete": incomplete,
         "gate_error": None,
     }
@@ -1016,20 +1067,10 @@ def inspect_deliverables_extended(
 
 
 def captured_generation_matches(result: dict[str, Any], captured: dict[str, Any]) -> bool:
-    def visible(path, root):
-        path_type = PurePosixPath if root.startswith("/") else PureWindowsPath
-        leaf, base = path_type(path), path_type(root)
-        if not leaf.is_relative_to(base):
-            return False
-        *parents, name = leaf.relative_to(base).parts
-        return not name.startswith(".") and not any(
-            part.startswith(".") or part in pre_exit_gate.PRUNE_DIRS for part in parents
-        )
-
     if captured.keys() & set(result["absent_citations"]):
         return False
     candidates = {path for path in captured if not pre_exit_gate._is_scratch(path)
-                  and any(visible(path, root) for root in result["workspace_roots"])}
+                  and workspace_path_visible(path, result["workspace_roots"])}
     if candidates != set(result["workspace_candidates"]):
         return False
     hashes = result["file_sha256"]
@@ -1077,6 +1118,10 @@ def compare_repair_outcome(
         set(map(tuple, before_result.get(key, ()))) - set(map(tuple, after_result.get(key, ())))
         for key in ("present_sheets", "populated_sheets")
     )
+    lost_workbook_parts = (
+        set(map(tuple, before_result.get("readable_workbook_parts", ())))
+        - set(map(tuple, after_result.get("readable_workbook_parts", ())))
+    )
     new_unreadable_parts = {tuple(part) for part in after_result.get("unreadable_workbook_parts", ())} - {
         tuple(part) for part in before_result.get("unreadable_workbook_parts", ())
     }
@@ -1093,7 +1138,7 @@ def compare_repair_outcome(
         reason = "emptied_deliverables"
     elif regressed:
         reason = "regression_on_clean_file"
-    elif invalidated or member_regressions or sheet_regressions or new_unreadable_parts:
+    elif invalidated or member_regressions or sheet_regressions or lost_workbook_parts or new_unreadable_parts:
         reason = "deliverable_integrity_regression"
     elif not after_defects <= before_defects:
         reason = "new_defects_introduced"

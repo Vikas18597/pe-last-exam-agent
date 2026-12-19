@@ -371,14 +371,15 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   nodes hidden outside their expected parents. The
   [shared verifier](../harness/d_evg.py) also
   checks readable JSON, CSV, and TSV members when another ZIP member fails
-  CRC, stream completion, or its declared length. It checks workbook part
+  CRC, stream completion, or its declared length, or is ambiguous or uses an
+  unsupported compression method. It checks workbook part
   readability even when workbook XML is invalid or declares an unsupported
   encoding, retains verified sheet defects, and binds unresolved
   workbook integrity findings to the inspected bytes.
   Files and archive members beyond the shared read limits are unverified
   without suppressing verified sibling defects. Only concrete defects admit repair. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
-  snapshots regular file bytes and modes and records symlink targets, including
+  snapshots regular file bytes, file and directory modes, and symlink targets, including
   hidden workspace entries outside `.git`.
   Pre-repair inspection, including [worker startup](../harness/gate_bridge.py),
   inventory, and capture share the Stage-2 pre-wrap-up deadline.
@@ -390,15 +391,16 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   one repair, and only after a completed final summary and a strict decrease in
   concrete defects (restored read coverage is not progress), without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
-  members or corrupting their previously readable bytes, dropping unresolved
+  members or readable workbook parts, corrupting previously readable bytes, dropping unresolved
   missing-file citations, deleting sheets or emptying populated worksheets,
   leaving an artifact unverified, or changing pre-repair inputs, including
   empty directories and unchanged inputs inspected only because a summary cited
   them. Reinspection includes exact paths and explicit
   `archive.zip::member` references under the configured workspace root from
   both summaries, distinguishing unreadable archives from confirmed missing
-  members and preserving spaces in quoted paths. An unchanged cited input cannot
-  satisfy the requirement for a new or modified deliverable. The comparison uses exact defect
+  members and preserving spaces and colons in quoted POSIX paths. A citation
+  does not turn an unchanged input or a pre-existing hidden input into a deliverable.
+  The comparison uses exact defect
   locations and occurrence counts, independent of the prompt display limit. On rejection it
   leaves matching files in place and replaces unreadable destinations when
   possible. It restores changed bytes, modes, symlinks,
