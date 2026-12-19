@@ -1,23 +1,7 @@
-"""Deterministic staged tool-output elision for context-overflow recovery.
+"""Compact paired tool bodies without changing assistant messages or call IDs.
 
-Implements three purely deterministic elision stages with zero LLM calls and
-zero summarization:
-- Stage 1 (soft, >= 70% budget or 1st reactive 400): elides `role="tool"`
-  bodies older than the last 4 assistant-tool turns, preserving recent error
-  outputs and short outputs (< 500 chars).
-- Stage 2 (aggressive, >= 85% budget or 2nd reactive 400): elides `role="tool"`
-  bodies older than the last 2 assistant-tool turns, still preserving the
-  newest error output if any.
-- Stage 3 (emergency, >= 95% budget or 3rd reactive 400): elides all
-  `role="tool"` bodies except the newest assistant-tool turn's outputs and
-  retains a compact deterministic list of known created/edited paths.
-
-Invariants preserved at every stage:
-- `messages[0]` (system prompt) and `messages[1]` (task instruction) stay
-  100% verbatim.
-- Every `role="assistant"` message stays 100% verbatim (preserving Gemini
-  `extra_content` / thought signatures and Claude signed thinking blocks).
-- Every `role="tool"` message keeps its exact `tool_call_id`.
+The agent owns stage progression; see ``docs/competition-notes.md`` (Opt-in
+harness features) for the runtime contract.
 """
 
 from __future__ import annotations
@@ -39,7 +23,7 @@ STAGE_1_SHORT_CHARS = 500
 STAGE_1_KEEP_ERRORS = 2
 STAGE_2_KEEP_ERRORS = 1
 
-MAX_KNOWN_FILES_CHARS = 512
+MAX_KNOWN_FILES_BYTES = 512
 ELIDED_MARKER = "elided; re-read with read_file if needed"
 KNOWN_FILES_MARKER = "[known_files:"
 
@@ -67,9 +51,9 @@ class ElisionState:
         index, placeholder = self.known_files_anchor
         prefix = f"\n{KNOWN_FILES_MARKER} "
         paths: list[str] = []
-        remaining = MAX_KNOWN_FILES_CHARS - len(prefix) - 1
+        remaining = MAX_KNOWN_FILES_BYTES - len(prefix.encode("utf-8")) - 1
         for path in sorted(self.written_paths):
-            cost = len(path) + (2 if paths else 0)
+            cost = len(path.encode("utf-8")) + (2 if paths else 0)
             if cost <= remaining:
                 paths.append(path)
                 remaining -= cost

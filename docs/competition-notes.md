@@ -248,21 +248,14 @@ From the [Guide][guide], the [Agents][agents] page and the
   reading graders or our own artifacts during a run, no bypassing the
   egress proxy, no provider-hosted tools (they return `400`). Never log or
   keep hidden-task content.
-- **Our packaged runtime** (18 Dec; [agent](../harness/agent.py),
+- **Our packaged runtime** (19 Dec; [agent](../harness/agent.py),
   [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
   The Stage-2 [manifest](../submission.yaml) pins `google-cloud/gemini-4-neon`
   with `REASONING_EFFORT="high"`.
   Startup verifies the frozen prompt and gate hashes, without override hooks.
-  By default history is append-only; schemas are sorted and tools execute
-  sequentially. The PR-2 [configuration](../harness/config.py) provides
-  independent, default-off switches for deterministic tool-output elision,
-  surgical tools, and one-shot time pacing. [Elision](../harness/context_elision.py)
-  only considers results paired with earlier assistant tool calls.
-  Surgical edits reject non-UTF-8 files; ranged reads still transfer the full
-  file and obey the 10 MB [task bridge](../third_party/ple/taskbridge.py) limit.
-  Truncated reads direct the model to byte or character slicing when a line
-  in the selection would exceed the output limit on its own.
-  With elision disabled, context overflow fails without rewriting history.
+  By default history is append-only for prefix caching; schemas are sorted
+  and tools execute sequentially. Additional settings are described under
+  [opt-in harness features](#opt-in-harness-features).
   Terminal model errors, incomplete output and blank final replies end with
   an explicit error.
   The frozen gate evaluates read-only workspace metadata and file bytes in a
@@ -293,9 +286,9 @@ From the [Guide][guide], the [Agents][agents] page and the
   clamped. Assistant messages retain thought signatures and signed thinking
   blocks, and cache telemetry is logged per turn and episode
   ([request rules](../harness/model_rules.py); [agent](../harness/agent.py)).
-  On tasks with MCP servers, model requests include five function tools:
-  three workspace tools and two MCP wrappers, not the server's individual
-  tool schemas. `mcp_list_tools` takes `server` and defaults to `offset=0`
+  On tasks with MCP servers, the model gets two MCP wrappers in addition to
+  the workspace tools, not the server's individual tool schemas.
+  `mcp_list_tools` takes `server` and defaults to `offset=0`
   and `limit=50` (offset is clamped to at least zero, limit to 1 through 100).
   Optional `query` matches a Unicode case-insensitive substring in the
   tool name or description. The page is sorted by name and returned as a
@@ -307,10 +300,6 @@ From the [Guide][guide], the [Agents][agents] page and the
   to stay within 30,000 characters; if its first entry cannot fit, the tool
   reports an error with the blocked offset instead of clipping JSON. Use
   `mcp_call_tool` to invoke a discovered tool ([tools](../harness/tools.py)).
-  Only `MODEL_NAME` and `REASONING_EFFORT` configure
-  [`Settings.from_env`](../harness/config.py); output-token, wrap-up and tool-timeout
-  budgets use its fixed defaults. Legacy budget variables and
-  `PROMPT_CACHE_CONTROL` are ignored.
 - **Samples** in [`sample_submissions/`][ple-samples]: `minimal`,
   `custom-openai` (OpenAI Chat Completions on any model, with context
   compaction and deadline handling), `plan-verify`, `hermes-opus`,
@@ -320,6 +309,56 @@ From the [Guide][guide], the [Agents][agents] page and the
 
 For tooling outside the submission, see the
 [local ACP practice driver](../tools/acp/README.md).
+
+### Opt-in harness features
+
+In addition to `MODEL_NAME` and `REASONING_EFFORT`,
+[`Settings.from_env`](../harness/config.py) reads the three independent
+switches below. Only the exact lowercase value `true` enables a switch.
+The [submission manifest](../submission.yaml) sets none of them, so the
+default model requests preserve the frozen S0 wire format. Output-token,
+wrap-up and tool-timeout settings still use fixed defaults; legacy
+variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
+
+- **`HARNESS_OVERFLOW_ELISION`:** [Deterministic elision](../harness/context_elision.py)
+  replaces only bodies paired with earlier assistant tool calls. It keeps
+  the system prompt, task instruction, assistant messages, and tool-call IDs
+  intact. Elision itself does not summarize or call a model.
+  `HARNESS_CONTEXT_BUDGET_TOKENS` is validated as a positive integer at startup
+  and defaults to `1_000_000` if unset or blank. Before the first attempt in
+  a turn, the estimate selects the highest applicable stage; no proactive
+  stage runs below 70%.
+
+  | Stage | Estimated budget used | Keeps |
+  |---|---:|---|
+  | 1 | 70% or more | Latest four tool turns, the two most recent error outputs, and bodies shorter than 500 characters |
+  | 2 | 85% or more | Latest two tool turns and the newest remaining error output |
+  | 3 | 95% or more | Latest tool turn, plus a bounded list of resolved paths from successful `write_file` and `edit_file` calls |
+
+  On a context-overflow HTTP 400, the [agent](../harness/agent.py) retries
+  only if a later stage frees space. It raises `ModelError(400)` if no stage
+  frees space or overflow persists after Stage 3. Without the switch,
+  overflow stops the run without rewriting history. Successful reductions
+  log `context_elision: stage=<n> freed_chars=<k>`.
+- **`HARNESS_SURGICAL_TOOLS`:** The [workspace tools](../harness/tools.py)
+  add `edit_file` to the three baseline tools. It replaces exact matches of
+  nonempty text in an existing UTF-8 file and returns a JSON receipt with the
+  resolved path, replacement count, line counts and bytes written. A count
+  mismatch or invalid UTF-8 leaves the file unchanged. `expected_count`
+  defaults to one; zero replaces all matches but still requires at least one.
+  `read_file` accepts optional 1-based inclusive `start_line` and `end_line`.
+  Both tools fetch the whole file first and obey the 10 MB
+  [task bridge](../third_party/ple/taskbridge.py) limit; use bounded `bash`
+  reads for larger files. Read truncation notices suggest narrower ranges,
+  or byte/character offsets for oversized lines. `bash` distinguishes
+  evaluator truncation from harness clipping, and sizes reported after
+  evaluator truncation are captured sizes, not originals. It does not
+  automatically spill output to a file.
+- **`HARNESS_TIME_PACING`:** The [agent](../harness/agent.py) adds at most one
+  user note per episode before an outbound attempt (including retries). It
+  requires both an initial time reading above the wrap-up threshold and a
+  current reading above that threshold but at most 20% of the initial budget,
+  while not already wrapping up. It logs `time_pacing: noticed remaining_sec=...`.
 
 ## 7. Tasks and scoring
 

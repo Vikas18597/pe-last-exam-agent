@@ -1,10 +1,7 @@
-"""Wave 11 RETAIN_HYDROGEN Stage-2 agent loop.
+"""Stage-2 agent loop for a single evaluator task.
 
-Preserves a byte-identical cacheable prompt prefix across turns:
-- Static frozen `system_baseline.txt`
-- Deterministic immutable tool schema list (`ToolRunner.schemas()`)
-- Strictly append-only conversation history
-- Bounded read-only `pre_exit_gate.py` completion check (at most 1 repair pass)
+See ``docs/competition-notes.md`` (The harness interface) for the frozen
+control and opt-in runtime contract.
 """
 
 from __future__ import annotations

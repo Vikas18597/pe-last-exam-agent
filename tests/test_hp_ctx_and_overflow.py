@@ -502,6 +502,25 @@ class ContextElisionTests(unittest.TestCase):
             [m["content"] for m in history if m["role"] == "tool"][6],
         )
 
+    def test_stage_three_known_files_note_fits_the_utf8_byte_budget(self) -> None:
+        long_paths = [f"/app/u{i}-" + "\u754c" * 74 + ".txt" for i in range(3)]
+        messages = _build_multi_turn_history(num_turns=2)
+        state = ElisionState(written_paths={*long_paths, "/app/z.txt"})
+
+        elide_messages_in_place(messages, stage=3, state=state)
+
+        annotations = [
+            line
+            for msg in messages if msg["role"] == "tool"
+            for line in msg["content"].splitlines()
+            if line.startswith("[known_files:")
+        ]
+        self.assertEqual(
+            annotations,
+            [f"[known_files: {long_paths[0]}, {long_paths[1]}, /app/z.txt]"],
+        )
+        self.assertLessEqual(len(("\n" + annotations[0]).encode("utf-8")), 512)
+
     def test_elision_ignores_unmatched_tool_results_at_every_stage(self) -> None:
         history = _build_multi_turn_history(num_turns=6, error_turns={0})
         history[2:2] = [
