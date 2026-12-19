@@ -831,7 +831,7 @@ class PreExitGateBridge:
             "gate_source": self._gate_source,
             "action": payload["action"],
             "roots": list(payload["roots"]),
-            "walked": sorted(walked) if snapshot else walked,
+            "walked": sorted(walked) if snapshot and strict else walked,
             "files": {fp: info for fp, info in files.items() if not strict or info[3]},
             "contents_b64": contents_b64,
             "input_snapshot": payload.get("input_snapshot") or {},

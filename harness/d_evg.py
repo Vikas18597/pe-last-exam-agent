@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime
+import hashlib
 import io
 import math
 import os
@@ -284,11 +285,13 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
             defaults = {}
             for entry in types:
                 if entry.tag == _OPC_CT + "Override":
-                    key = entry.attrib["PartName"]
+                    key = entry.attrib["PartName"].lower()
                     value = entry.attrib["ContentType"]
                     target = overrides
+                    if not key.startswith("/"):
+                        raise ValueError("invalid content types part name")
                 elif entry.tag == _OPC_CT + "Default":
-                    key = entry.attrib["Extension"]
+                    key = entry.attrib["Extension"].lower()
                     value = entry.attrib["ContentType"]
                     target = defaults
                 else:
@@ -298,6 +301,7 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                 target[key] = value
 
             def require_type(part: str, expected: str) -> None:
+                part = part.lower()
                 actual = overrides.get("/" + part, defaults.get(part.rsplit(".", 1)[-1]))
                 if actual != expected:
                     raise ValueError("incorrect or missing part content type")
@@ -332,11 +336,12 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                 name = sheet.get("name")
                 sheet_id = sheet.get("sheetId")
                 rel_id = sheet.get(f"{{{rel_ns}}}id")
-                if (not name or not sheet_id or not rel_id or name in sheet_names
-                        or sheet_id in sheet_ids or rel_id in sheet_rel_ids):
+                if (not name or not rel_id or not re.fullmatch(r"[0-9]+", sheet_id or "")
+                        or int(sheet_id) <= 0 or name.casefold() in sheet_names
+                        or int(sheet_id) in sheet_ids or rel_id in sheet_rel_ids):
                     raise ValueError("duplicate or invalid sheet identity")
-                sheet_names.add(name)
-                sheet_ids.add(sheet_id)
+                sheet_names.add(name.casefold())
+                sheet_ids.add(int(sheet_id))
                 sheet_rel_ids.add(rel_id)
             folder, filename = posixpath.split(workbook)
             rel_part = posixpath.join(folder, "_rels", filename + ".rels")
@@ -361,25 +366,20 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
                         _validate_extensions(item, ns)
 
             sheet_parts = set()
+            resolved_sheets = []
             for sheet in sheets:
                 rel = rels[sheet.attrib[f"{{{rel_ns}}}id"]]
                 sheet_type = rel.get("Type")
                 if sheet_type not in (rel_ns + "/worksheet", rel_ns + "/chartsheet"):
                     raise ValueError("invalid sheet relationship")
                 part = target_of(rel, workbook)
-                if part in sheet_parts:
+                if part.lower() in sheet_parts:
                     raise ValueError("multiple sheets reference the same part")
-                sheet_parts.add(part)
+                sheet_parts.add(part.lower())
+                resolved_sheets.append((sheet.attrib["name"], sheet_type.rsplit("/", 1)[1], part))
 
             total_populated_cells = 0
-            for sheet in sheets:
-                sname = sheet.attrib["name"]
-                rel = rels[sheet.attrib[f"{{{rel_ns}}}id"]]
-                sheet_type = rel.get("Type")
-                if sheet_type not in (rel_ns + "/worksheet", rel_ns + "/chartsheet"):
-                    raise ValueError("invalid sheet relationship")
-                kind = sheet_type.rsplit("/", 1)[1]
-                part = target_of(rel, workbook)
+            for sname, kind, part in resolved_sheets:
                 require_type(part, _XLSX_TYPE + kind + "+xml")
                 ws_root = read_xml(part)
                 if ws_root.tag != ns + kind:
@@ -548,9 +548,9 @@ def _citations(final_reply: str) -> set[tuple[str, str]]:
                 member = final_reply[start:end] if end >= 0 else ""
             else:
                 found = _ARCHIVE_MEMBER_CITATION.match(final_reply, start)
-                member = found[1] if found else ""
+                member = found[1].rstrip(".") if found else ""
         if not pre_exit_gate._is_scratch(path) and "/.../" not in path:
-            citations.add((path, member.rstrip(".") if member else ""))
+            citations.add((path, member))
     return citations
 
 
@@ -662,6 +662,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     }
     templates = input_snapshot.get("templates") or {}
     incomplete = False
+    hashes = {}
     invalid_artifacts = set()
     archive_members = {}
     invalid_archive_members = {}
@@ -688,6 +689,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         except OSError:
             findings = [f"{code}: {path} (read failed)"]
         else:
+            hashes[path] = hashlib.sha256(raw).hexdigest()
             if ext == ".xlsx":
                 findings = inspect_xlsx_bytes(raw, path)
                 track_workbook(path, None, findings)
@@ -717,7 +719,7 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
                 invalid_artifacts.add(path)
 
     for path, member in citations:
-        if path not in files or (member and path in archive_members and member not in archive_members[path]):
+        if path not in files or (member and member not in archive_members.get(path, ())):
             label = f"{path}::{member}" if member else path
             by_artifact.setdefault(path, set()).add(f"MISSING_OR_EMPTY: {label}")
     global_findings = set(base["findings"]) if not sizes and not by_artifact else set()
@@ -725,9 +727,11 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     return {
         "findings": display[:MAX_FINDINGS],
         "repair_findings": [f for f in display if not f.startswith("UNVERIFIED_")][:MAX_FINDINGS],
+        "defects": display,
         "total_findings": len(global_findings) + sum(map(len, by_artifact.values())),
         "checked_files": sorted(sizes),
         "file_sizes": sizes,
+        "file_sha256": hashes,
         "defective_files": sorted(by_artifact),
         "invalid_artifacts": sorted(invalid_artifacts),
         "archive_members": archive_members,
@@ -748,6 +752,15 @@ def inspect_deliverables_extended(
 ) -> dict[str, Any]:
     walked, files, read = _local_view(roots, final_reply)
     return inspect_workspace_view(roots, walked, files, read, input_snapshot or {}, final_reply)
+
+
+def captured_generation_matches(result: dict[str, Any], captured: dict[str, Any]) -> bool:
+    hashes = result["file_sha256"]
+    return all(
+        path in captured and captured[path]["size_bytes"] == size
+        and hashes.get(path, captured[path]["sha256"]) == captured[path]["sha256"]
+        for path, size in result["file_sizes"].items()
+    )
 
 
 def compare_repair_outcome(
@@ -799,6 +812,8 @@ def compare_repair_outcome(
         reason = "regression_on_clean_file"
     elif invalidated or member_regressions or emptied_workbooks:
         reason = "deliverable_integrity_regression"
+    elif not set(after_result["defects"]) <= set(before_result["defects"]):
+        reason = "new_defects_introduced"
     elif after_count >= before_count:
         reason = "zero_progress"
     else:

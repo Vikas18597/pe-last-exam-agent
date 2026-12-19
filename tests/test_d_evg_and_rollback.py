@@ -25,7 +25,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shlex
 import subprocess
 import sys
@@ -456,6 +456,9 @@ class _DiskSession:
     async def exec(self, command: str, timeout_sec: int = 30) -> dict[str, Any]:
         return _run_gate_command_in_workspace(command, self.workspace)
 
+    async def read_file(self, path: str) -> bytes:
+        return self.workspace.joinpath(*PurePosixPath(path).relative_to(self.workdir).parts).read_bytes()
+
 
 class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_rollback_preserves_unchanged_inode_and_restores_link_and_mode(self) -> None:
@@ -597,6 +600,20 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["findings"],
                              ["MISSING_OR_EMPTY: /app/bundle.zip::Missing Report.xlsx"])
             self.assertIn("/app/bundle.zip", after["checked_files"])
+            dotted = "Included `/app/bundle.zip::Final Report.xlsx.`"
+            self.assertEqual((await bridge.inspect_d_evg(session, snapshot, dotted))["findings"],
+                             ["MISSING_OR_EMPTY: /app/bundle.zip::Final Report.xlsx."])
+
+    async def test_citation_into_unchanged_empty_archive_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bundle.zip").write_bytes(b"")
+            bridge, session = PreExitGateBridge(), _DiskSession(root)
+            snapshot = await bridge.snapshot(session, strict=True)
+            result = await bridge.inspect_d_evg(
+                session, snapshot, "Included /app/bundle.zip::report.xlsx",
+            )
+            self.assertEqual(result["findings"], ["MISSING_OR_EMPTY: /app/bundle.zip::report.xlsx"])
 
     async def test_initial_template_order_matches_global_lexical_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -609,6 +626,8 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             local = d_evg.snapshot_workspace([str(root)])
             self.assertEqual(stage2["templates"], local["templates"])
             self.assertEqual(stage2["templates"]["json"]["template.json"]["keys"], ["a", "b"])
+            legacy = await bridge.snapshot(session)
+            self.assertEqual(legacy["templates"]["json"]["template.json"]["keys"], ["a", "b", "c"])
 
 
     async def test_request_deadline_prevents_worker_dispatch_after_encoding(self) -> None:
@@ -995,6 +1014,22 @@ class DEvgUnitTests(unittest.TestCase):
                 ))
 
         two_sheets = _build_xlsx_bytes([("S", [[{"v": "1"}]]), ("T", [[{"v": "2"}]])])
+        for member, transform in (
+            (types, lambda data: data.replace(
+                b"</Types>", b'<Override PartName="/XL/Workbook.xml" ContentType="conflict"/></Types>'
+            )),
+            (types, lambda data: data.replace(
+                b"</Types>", b'<Default Extension="RELS" ContentType="conflict"/></Types>'
+            )),
+            (workbook, lambda data: data.replace(b'name="T"', b'name="s"')),
+            (workbook, lambda data: data.replace(b'sheetId="2"', b'sheetId="01"')),
+            (workbook, lambda data: data.replace(b'sheetId="2"', b'sheetId="0"')),
+            (workbook, lambda data: data.replace(b'sheetId="2"', b'sheetId="two"')),
+        ):
+            with self.subTest(member=member, transform=transform):
+                self.assertTrue(d_evg.inspect_xlsx_bytes(
+                    rewrite(two_sheets, member, transform), "book.xlsx",
+                )[0].startswith("INVALID_XLSX:"))
         duplicate_rel = rewrite(
             two_sheets, rels,
             lambda data: data.replace(b'Id="rId2"', b'Id="rId1"'),
@@ -1181,7 +1216,7 @@ class DEvgUnitTests(unittest.TestCase):
                             {"ref": "C1", "t": "s", "v": "0"},
                             {"ref": "D1", "t": "s", "v": "1"},
                             {"ref": "E1", "t": "inlineStr", "is": "TBD"},
-                            {"ref": "F1", "v": "NaN"},
+                            {"ref": "F1", "t": "str", "v": "NaN"},
                             {"ref": "G1", "t": "s", "v": "3"},
                         ]
                     ],
@@ -1303,7 +1338,7 @@ class DEvgUnitTests(unittest.TestCase):
 
     def test_compare_repair_outcome_monotonic_rules(self) -> None:
         before = {
-            "findings": [
+            "defects": [
                 "XLSX_DEFECT: /app/calc.xlsx!Sheet1!B2 (formula error #DIV/0!)",
                 "XLSX_DEFECT: /app/calc.xlsx!Sheet1!B3 (formula error #REF!)",
             ],
@@ -1316,7 +1351,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 1. All defects resolved -> accept
         clean = {
-            "findings": [],
+            "defects": [],
             "total_findings": 0,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": [],
@@ -1329,7 +1364,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 2. Strict improvement (2 -> 1) without regressing clean file -> accept
         partial_fix = {
-            "findings": ["XLSX_DEFECT: /app/calc.xlsx!Sheet1!B3 (formula error #REF!)"],
+            "defects": ["XLSX_DEFECT: /app/calc.xlsx!Sheet1!B3 (formula error #REF!)"],
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/calc.xlsx"],
@@ -1348,7 +1383,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 4. Regression on previously clean /app/summary.json even though count dropped 2 -> 1 -> reject
         regressed = {
-            "findings": ["INVALID_JSON: /app/summary.json (Expecting value)"],
+            "defects": ["INVALID_JSON: /app/summary.json (Expecting value)"],
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/summary.json"],
@@ -1362,7 +1397,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 5. Previously valid deliverable vanished even when after findings == 0 -> reject
         vanished = {
-            "findings": [],
+            "defects": [],
             "total_findings": 0,
             "checked_files": ["/app/calc.xlsx"],
             "defective_files": [],
@@ -1376,7 +1411,7 @@ class DEvgUnitTests(unittest.TestCase):
 
         # 6. Previously valid deliverable emptied to 0 bytes -> reject
         emptied = {
-            "findings": ["MISSING_OR_EMPTY: /app/summary.json"],
+            "defects": ["MISSING_OR_EMPTY: /app/summary.json"],
             "total_findings": 1,
             "checked_files": ["/app/calc.xlsx", "/app/summary.json"],
             "defective_files": ["/app/summary.json"],
@@ -1387,6 +1422,40 @@ class DEvgUnitTests(unittest.TestCase):
         self.assertFalse(v_empty["accepted"])
         self.assertTrue(v_empty["should_rollback"])
         self.assertEqual(v_empty["emptied_deliverables"], ["/app/summary.json"])
+
+    def test_strict_repair_rejects_exchanged_defects(self) -> None:
+        error, fixed = {"t": "e", "v": "#DIV/0!"}, {"v": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = root / "calc.xlsx"
+            book.write_bytes(_build_xlsx_bytes([("S", [[error], [error], [fixed]])]))
+            before = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(before["total_findings"], 2)
+            book.write_bytes(_build_xlsx_bytes([("S", [[fixed], [fixed], [error]])]))
+            after = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(after["total_findings"], 1)
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                             "new_defects_introduced")
+            book.write_bytes(_build_xlsx_bytes([("S", [[fixed], [fixed], [fixed]])]))
+            (root / "extra.json").write_text("{", encoding="utf-8")
+            after = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(after["total_findings"], 1)
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                             "new_defects_introduced")
+
+    def test_captured_generation_must_match_inspected_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = root / "calc.xlsx"
+            book.write_bytes(_div0_xlsx_bytes())
+            before = d_evg.inspect_deliverables_extended([str(root)])
+            same = book.read_bytes()
+            record = {"size_bytes": len(same), "sha256": hashlib.sha256(same).hexdigest()}
+            self.assertTrue(d_evg.captured_generation_matches(before, {str(book): record}))
+            changed = _valid_xlsx_bytes()
+            record = {"size_bytes": len(same), "sha256": hashlib.sha256(changed).hexdigest()}
+            self.assertFalse(d_evg.captured_generation_matches(before, {str(book): record}))
+            self.assertFalse(d_evg.captured_generation_matches(before, {}))
 
     def test_inspection_builds_model_repair_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1444,6 +1513,36 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 if remove_input:
                     self.assertTrue(any("reason=pre_existing_input_changed" in line for line in evaluator.logs),
                                     evaluator.logs)
+
+    async def test_repair_skipped_when_deliverable_changes_before_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = ScriptedModelClient([
+                make_tool_reply([("solve", "bash", {"command": "WRITE_B64 /app/calc.xlsx "
+                                                   + base64.b64encode(_div0_xlsx_bytes()).decode("ascii")})]),
+                make_text_reply("Original summary"),
+            ])
+            gate = PreExitGateBridge()
+            original_list = gate.list_workspace_files
+            clean = _valid_xlsx_bytes()
+
+            async def finish_background_write(session, **kwargs):
+                (root / "calc.xlsx").write_bytes(clean)
+                return await original_list(session, **kwargs)
+
+            server, url = await _start_serve_ws(client, env={"HARNESS_D_EVG": "true"}, gate=gate)
+            try:
+                with patch.object(gate, "list_workspace_files", side_effect=finish_background_write):
+                    evaluator = _WorkspaceMockEvaluator(root)
+                    done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(len(client.requests), 2)
+            self.assertEqual(done["final_message"], "Original summary")
+            self.assertEqual((root / "calc.xlsx").read_bytes(), clean)
+            self.assertIn("d_evg: reason=snapshot_unavailable repair_skipped=true rollback=false",
+                          evaluator.logs)
 
     async def test_repair_cannot_drop_unresolved_citation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2078,6 +2177,42 @@ exec(compile(script, '<container-check>', 'exec'),
                         "tb", "tc", str(workspace), readiness_path=rc,
                         started_epoch=1.0, budget_sec=600.0,
                     )
+
+    def test_acp_template_order_survives_snapshot_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "container-tmp"
+            for folder in (ws / "a", ws / "z", target):
+                folder.mkdir(parents=True)
+            (ws / "a" / "z-template.json").write_text('{"a":1,"b":2,"c":3}', encoding="utf-8")
+            (ws / "z" / "a-template.json").write_text('{"a":1,"b":2,"d":4}', encoding="utf-8")
+            rc = self._readiness_fixture(root)
+            with patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)):
+                info = acp_driver.inject_container_helpers(
+                    "tb", "tc", str(ws), readiness_path=rc,
+                    started_epoch=1.0, budget_sec=600.0, include_d_evg=True,
+                )
+                (ws / "out.json").write_text('{"a":1,"b":2}', encoding="utf-8")
+                report = acp_driver.run_container_d_evg(
+                    "tb", "tc", str(ws), host_backup=info["_host_backup"],
+                )
+            self.assertEqual(len(report["findings"]), 1, report["findings"])
+            self.assertTrue(report["findings"][0].startswith("MISSING_KEY:"))
+            self.assertTrue(report["findings"][0].endswith(":c (vs z-template.json)"))
+
+    def test_d_evg_inspection_timeout_is_an_unavailable_gate(self) -> None:
+        backup = dict.fromkeys(acp_driver._D_EVG_BACKUP_NAMES, "")
+        with patch.object(acp_driver, "_docker_exec_in_task",
+                          side_effect=subprocess.TimeoutExpired("docker", 30)):
+            report = acp_driver.run_container_d_evg("tb", "tc", "/app", host_backup=backup)
+        self.assertEqual(report["gate_error"], "inspection_failed")
+        self.assertEqual(
+            acp_driver.should_trigger_d_evg(report, {"inventory_complete": True}, 1000.0),
+            (False, "d_evg_gate_error"),
+        )
+        before = {"defects": ["X"], "total_findings": 1, "file_sizes": {}, "defective_files": [],
+                  "gate_error": None}
+        self.assertTrue(d_evg.compare_repair_outcome(before, report)["should_rollback"])
 
     def test_run_acp_episode_d_evg_accept_and_rollback(self) -> None:
         class _FakeACPClient:

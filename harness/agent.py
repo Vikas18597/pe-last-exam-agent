@@ -272,6 +272,8 @@ class Agent:
                 self.session, sorted(regular), allowed_roots=roots,
                 pre_repair_inventory=inventory, deadline=deadline,
             )
+            if snap.get("ok") and not d_evg.captured_generation_matches(before, snap["files"]):
+                snap = {"ok": False}
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except Exception:

@@ -306,8 +306,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     if 'd_evg.py' in helpers:
         import d_evg as d_evg_mod
         d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
-        d_evg_init_bytes = (json.dumps(d_evg_init, sort_keys=True) + '\n').encode('utf-8')
-        out['d_evg_sha256'] = hashlib.sha256(helpers['d_evg.py']).hexdigest()
+        d_evg_init_bytes = (json.dumps(d_evg_init) + '\n').encode('utf-8')
         out['d_evg_initial_snapshot_b64'] = base64.b64encode(d_evg_init_bytes).decode('ascii')
     print(json.dumps(out))
 """
@@ -459,12 +458,15 @@ def run_container_d_evg(
     protected_inputs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     protection = {} if protected_inputs is None else {"protected_inputs": protected_inputs}
-    proc = _run_container_check(
-        toolbox, task_container, workdir, host_backup, "d_evg",
-        **protection,
-    )
-    out = proc.stdout.strip()
-    if proc.returncode != 0 or not out:
+    try:
+        proc = _run_container_check(
+            toolbox, task_container, workdir, host_backup, "d_evg",
+            **protection,
+        )
+    except subprocess.TimeoutExpired:
+        proc = None
+    out = proc.stdout.strip() if proc is not None else ""
+    if proc is None or proc.returncode != 0 or not out:
         return {
             "findings": [],
             "total_findings": 0,
@@ -1594,7 +1596,16 @@ def _run_acp_episode(
                             assert interlude_d_evg is not None
                             deliverables = set(interlude_d_evg["deliverables"])
                             required |= deliverables
-                            covered = required <= captured
+                            covered = required <= captured and d_evg.captured_generation_matches(
+                                interlude_d_evg,
+                                {
+                                    path: record
+                                    for path, rel in zip(interlude_d_evg["checked_files"],
+                                                         interlude_d_evg["deliverables"])
+                                    for record in snapshot_meta["snapshotted_outputs"]
+                                    if record["relpath"] == rel
+                                },
+                            )
                             protected_inputs = [
                                 record for record in snapshot_meta["snapshotted_outputs"]
                                 if record["relpath"] not in deliverables
