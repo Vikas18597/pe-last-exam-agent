@@ -115,6 +115,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   that could lose pre-repair inputs, including empty directories. It also
   rejects repairs if the workspace changes during post-repair verification
   and reports rollback incomplete when restored bytes do not stay verified.
+  Local ACP rejects repairs without a nonblank final follow-up reply.
 - Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See

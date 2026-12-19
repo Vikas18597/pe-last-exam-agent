@@ -405,6 +405,8 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   them. [Stage-2](../harness/agent.py) and [ACP](../tools/acp/acp_single_session_driver.py)
   also recheck the full workspace generation after checking protected inputs
   and reject the repair if it changed during or after reinspection.
+  ACP requires a nonblank assistant reply in the final closed follow-up frame
+  before reinspection, even when the ACP stop reason is `end_turn`.
   [ACP full-workspace rollback](../tools/acp/workspace_manifest.py) requires
   the episode snapshot identity. Reinspection includes exact paths and explicit
   `archive.zip::member` references under canonical workspace roots from

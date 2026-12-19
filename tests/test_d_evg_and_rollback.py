@@ -4167,6 +4167,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 ev_path = ev_dir / "events.jsonl"
                 turn_id = f"t{self._turn}"
+                reply = type(self).replies.get(self._turn, "Solved.")
                 rows = [
                     {"type": "assistant.turn_start", "data": {"turnId": turn_id, "model": "m1"}},
                     {
@@ -4182,11 +4183,18 @@ exec(compile(script, '<container-check>', 'exec'),
                             "totalTokens": 120 * self._turn,
                         },
                     },
-                    {"type": "assistant.message", "data": {
-                        "turnId": turn_id, "content": type(self).replies.get(self._turn, "Solved."),
-                    }},
                     {"type": "assistant.turn_end", "data": {"turnId": turn_id, "model": "m1"}},
                 ]
+                if reply is not None:
+                    rows.insert(-1, {"type": "assistant.message", "data": {
+                        "turnId": turn_id, "content": reply,
+                    }})
+                if self._turn == 2 and type(self).ends_with_empty_frame:
+                    final_frame = {"turnId": "t2-final", "model": "m1"}
+                    rows.extend((
+                        {"type": "assistant.turn_start", "data": final_frame},
+                        {"type": "assistant.turn_end", "data": final_frame},
+                    ))
                 with ev_path.open("a", encoding="utf-8") as fh:
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
@@ -4233,9 +4241,12 @@ exec(compile(script, '<container-check>', 'exec'),
             "accept", "compressed", "hidden_output", "csv_row_removal", "outside_root",
             "partial", "unlabelled_turn2_reply",
         }
-        unattributed_replies = {
+        rejected_replies = {
             "late_turn1_citation": "turn1_reply_changed",
             "unframed_reply": "turn_attribution_unverified",
+            "missing_turn2_reply": "turn2_reply_missing",
+            "blank_turn2_reply": "turn2_reply_missing",
+            "intermediate_turn2_reply": "turn2_reply_missing",
         }
         for scenario in ("accept", "verdict_generation_mismatch", "input_changed",
                          "directory_changed", "link_changed",
@@ -4244,7 +4255,7 @@ exec(compile(script, '<container-check>', 'exec'),
                          "snapshot_permission", "symlink_workdir", "turn1_citation",
                          "turn2_citation", "compressed", "hidden_output", "csv_row_removal",
                          "outside_root", "template_timeout", "turn1_reply_refresh",
-                         "unlabelled_turn2_reply", *unattributed_replies):
+                         "unlabelled_turn2_reply", *rejected_replies):
             if scenario.endswith("_mode") and os.name != "posix":
                 continue
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
@@ -4338,6 +4349,13 @@ exec(compile(script, '<container-check>', 'exec'),
                 _FakeACPClient.replies = {
                     citation_turn: f"Private summary: see `{ws / 'Final Bundle.zip'}::Missing Report.xlsx`.",
                 }
+                _FakeACPClient.ends_with_empty_frame = scenario == "intermediate_turn2_reply"
+                if scenario == "missing_turn2_reply":
+                    _FakeACPClient.replies[2] = None
+                elif scenario == "blank_turn2_reply":
+                    _FakeACPClient.replies[2] = " \t\n"
+                elif _FakeACPClient.ends_with_empty_frame:
+                    _FakeACPClient.replies[2] = "Repairing the workbook."
                 if citation_turn == 1:
                     _FakeACPClient.replies[1] += f' Also see "{ws / "Final Report.xlsx"}".'
                 if scenario == "hidden_output":
@@ -4430,10 +4448,14 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertEqual(receipt["interlude"]["trigger_reason"], "turn1_reply_changed")
                     self.assertEqual((ws / "calc.xlsx").read_bytes(), broken)
                     continue
-                if scenario in unattributed_replies:
+                if scenario in rejected_replies:
                     self.assertTrue(receipt["turn2"]["executed"])
+                    self.assertEqual(receipt["turn2"]["status"], "ok")
+                    self.assertEqual(receipt["turn2"]["stop_reason"], "end_turn")
+                    self.assertTrue(receipt["served_model_verified_chk2"])
                     self.assertFalse(receipt["post_turn2"]["validated"])
-                    self.assertEqual(receipt["post_turn2"]["reason"], unattributed_replies[scenario])
+                    self.assertEqual(receipt["post_turn2"]["reason"], rejected_replies[scenario])
+                    self.assertIsNone(receipt["d_evg"]["after_findings_count"])
                     self.assertTrue(receipt["post_turn2"]["rollback_applied"])
                     self.assertEqual(output.read_bytes(), broken)
                     continue

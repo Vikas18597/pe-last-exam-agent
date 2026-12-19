@@ -1026,6 +1026,7 @@ def _d_evg_followup_reply(
             if active is not None or not isinstance(turn_id, str) or not turn_id or turn_id in turn1_ids:
                 return "", ambiguous
             active = turn_id
+            reply = ""
         elif kind == "assistant.turn_end":
             if active is None or turn_id != active:
                 return "", ambiguous
@@ -1041,7 +1042,11 @@ def _d_evg_followup_reply(
                 return "", ambiguous
             elif content.strip():
                 reply = content
-    return (reply, None) if active is None else ("", ambiguous)
+    if active is not None:
+        return "", ambiguous
+    if not reply:
+        return "", "turn2_reply_missing"
+    return reply, None
 
 
 def _attribute_late_turn1_usage(
