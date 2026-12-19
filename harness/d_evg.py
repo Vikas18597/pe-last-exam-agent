@@ -103,9 +103,6 @@ class _BoundedZipFile(zipfile.ZipFile):
         if (
             len(members) > MAX_ZIP_MEMBERS
             or sum(info.file_size for info in members) > MAX_DECOMPRESSED_BYTES
-            or any(info.file_size > MAX_STRUCTURED_BYTES
-                   and posixpath.splitext(info.filename)[1].lower() in STRUCTURED_EXTS
-                   for info in members)
         ):
             self.close()
             raise _BoundedReadError("ZIP exceeds archive limits")
@@ -115,14 +112,6 @@ class _BoundedZipFile(zipfile.ZipFile):
         ):
             self.close()
             raise zipfile.BadZipFile("duplicate member or unsupported compression")
-
-    def check_member(self, info: zipfile.ZipInfo, budget: list[int]) -> None:
-        if info.file_size > budget[0]:
-            raise _BoundedReadError("archive expansion budget exhausted")
-        budget[0] -= info.file_size
-        with self.open(info) as handle:
-            while handle.read(_READ_CHUNK_BYTES):
-                pass
 
 
 class _SpreadsheetXML(ET.TreeBuilder):
@@ -135,29 +124,33 @@ def _read_zip_member_bounded(
     member: str | zipfile.ZipInfo,
     max_member_bytes: int,
     *budgets: list[int],
+    collect: bool = True,
 ) -> bytes:
     info = zf.getinfo(member) if isinstance(member, str) else member
     if info.file_size > max_member_bytes:
         raise _BoundedReadError(
-            f"member {info.filename} exceeds XML byte limit ({info.file_size} > {max_member_bytes})"
+            f"member {info.filename} exceeds byte limit ({info.file_size} > {max_member_bytes})"
         )
     if any(info.file_size > budget[0] for budget in budgets):
         raise _BoundedReadError(
-            f"workbook exceeds total XML byte limit while reading {info.filename}"
+            f"expansion budget exhausted while reading {info.filename}"
         )
     for budget in budgets:
         budget[0] -= info.file_size
     buf = bytearray()
+    total_read = 0
     with zf.open(info, "r") as fh:
         while True:
             chunk = fh.read(_READ_CHUNK_BYTES)
             if not chunk:
                 break
-            if len(buf) + len(chunk) > info.file_size:
-                raise _BoundedReadError(
-                    f"member {info.filename} decompressed past XML byte limit"
-                )
-            buf.extend(chunk)
+            total_read += len(chunk)
+            if total_read > info.file_size:
+                raise zipfile.BadZipFile(f"member {info.filename} exceeds declared length")
+            if collect:
+                buf.extend(chunk)
+    if total_read != info.file_size:
+        raise zipfile.BadZipFile(f"member {info.filename} is shorter than declared length")
     return bytes(buf)
 
 
@@ -276,6 +269,8 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
 
     try:
         def inspect_parts(zf):
+            nonlocal invalid, unverified
+
             def read_xml(part: str) -> ET.Element:
                 try:
                     data = _read_zip_member_bounded(
@@ -379,8 +374,8 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                         _validate_extensions(item, ns)
 
             sheet_parts = set()
-            resolved_sheets = []
-            for sheet in sheets:
+
+            def inspect_sheet(sheet):
                 rel = rels[sheet.attrib[f"{{{rel_ns}}}id"]]
                 sheet_type = rel.get("Type")
                 if sheet_type not in (rel_ns + "/worksheet", rel_ns + "/chartsheet"):
@@ -389,22 +384,21 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                 if part.lower() in sheet_parts:
                     raise ValueError("multiple sheets reference the same part")
                 sheet_parts.add(part.lower())
-                resolved_sheets.append((sheet.attrib["name"], sheet_type.rsplit("/", 1)[1], part))
-
-            total_populated_cells = 0
-            for sname, kind, part in resolved_sheets:
+                sname, kind = sheet.attrib["name"], sheet_type.rsplit("/", 1)[1]
                 require_type(part, _XLSX_TYPE + kind + "+xml")
                 ws_root = read_xml(part)
                 if ws_root.tag != ns + kind:
                     raise ValueError("invalid sheet part")
                 if kind == "chartsheet":
-                    continue
-                if len(ws_root.findall(ns + "sheetData")) != 1:
+                    return 0
+                sheet_data = ws_root.findall(ns + "sheetData")
+                if len(sheet_data) != 1:
                     raise ValueError("invalid worksheet part")
 
+                populated_cells = 0
                 row_num = 0
                 row_numbers = set()
-                for row_elem in ws_root.findall(f"{ns}sheetData/{ns}row"):
+                for row_elem in _element_children(sheet_data[0], ns, ("row",), ("row",)):
                     row_ref = row_elem.get("r")
                     if row_ref is not None and not re.fullmatch(r"[1-9][0-9]{0,6}", row_ref):
                         raise ValueError("invalid row index")
@@ -414,8 +408,11 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                     row_numbers.add(row_num)
                     col_num = 0
                     columns = set()
-                    for cell in row_elem:
-                        if cell.tag != ns + "c":
+                    for cell in _element_children(row_elem, ns, ("c", "extLst"), ("c",)):
+                        if cell.tag == ns + "extLst":
+                            _validate_extensions(cell, ns)
+                            if next(cell.iter(ns + "c"), None) is not None:
+                                raise ValueError("unexpected worksheet cell in row extension")
                             continue
                         ref = cell.get("r")
                         if ref is None:
@@ -475,7 +472,7 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                             if not math.isfinite(float(raw_value)):
                                 raise ValueError("non-finite float")
                         if value or formula:
-                            total_populated_cells += 1
+                            populated_cells += 1
                         issue = issue or _classify_cell_value(value)
                         if issue:
                             findings.append((
@@ -483,7 +480,17 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                                 ("XLSX_DEFECT", sname, cell_ref, issue),
                             ))
 
-            return total_populated_cells
+                return populated_cells
+
+            populated = 0
+            for sheet in sheets:
+                try:
+                    populated += inspect_sheet(sheet)
+                except _BoundedReadError as exc:
+                    unverified = unverified or str(exc)
+                except (ET.ParseError, KeyError, *_ZIP_ERRORS) as exc:
+                    invalid = invalid or str(exc)
+            return populated
 
         with _BoundedZipFile(raw) as zf:
             populated = None
@@ -497,7 +504,8 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
                 if info.filename in verified or info.filename in unreadable:
                     continue
                 try:
-                    zf.check_member(info, archive_budget)
+                    _read_zip_member_bounded(zf, info, MAX_DECOMPRESSED_BYTES, archive_budget,
+                                             collect=False)
                 except _BoundedReadError as exc:
                     unverified = unverified or str(exc)
                 except _ZIP_ERRORS:
@@ -511,13 +519,12 @@ def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     except _ZIP_ERRORS as exc:
         invalid = str(exc)
 
-    if invalid is not None or unverified is not None:
-        findings.clear()
-        if invalid is not None:
-            findings.append((f"INVALID_XLSX: {label} ({invalid})", ("INVALID_XLSX", invalid)))
-        if unverified is not None:
-            findings.append((f"UNVERIFIED_XLSX: {label} ({unverified})",
-                             ("UNVERIFIED_XLSX", unverified)))
+    if invalid is not None:
+        digest = hashlib.sha256(raw).hexdigest()
+        findings.append((f"INVALID_XLSX: {label} ({invalid})", ("INVALID_XLSX", invalid, digest)))
+    if unverified is not None:
+        findings.append((f"UNVERIFIED_XLSX: {label} ({unverified})",
+                         ("UNVERIFIED_XLSX", unverified)))
     return findings, unreadable
 
 
@@ -640,7 +647,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
                 if visible and info.file_size and (structured or ext == ".xlsx"):
                     data = _read_zip_member_bounded(zf, info, workspace_file_read_limit(name), budget)
                 else:
-                    zf.check_member(info, budget)
+                    _read_zip_member_bounded(zf, info, MAX_DECOMPRESSED_BYTES, budget, collect=False)
                     data = b""
             except _BoundedReadError as exc:
                 unverified_members.add(name)
@@ -683,9 +690,17 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
 _ARCHIVE_MEMBER_CITATION = re.compile(r"""([^\s`'"\)\],;:*<>]+)""")
 
 
-def _citations(final_reply: str) -> set[tuple[str, str]]:
+def _citations(final_reply: str, roots: Sequence[str] = ()) -> set[tuple[str, str]]:
+    pattern = pre_exit_gate.CITED_RE
+    if roots:
+        prefixes = {
+            re.escape(root.rstrip("/\\") + ("\\" if "\\" in root else "/"))
+            for root in (*DEFAULT_ROOTS, *roots)
+        }
+        prefix = "|".join(sorted(prefixes, key=lambda item: (-len(item), item)))
+        pattern = re.compile(r"""(?<![\w./\\])((?:%s)[^\s`'"\)\],;:*<>]+\.[A-Za-z0-9]{1,8})""" % prefix)
     citations = set()
-    for match in pre_exit_gate.CITED_RE.finditer(final_reply):
+    for match in pattern.finditer(final_reply):
         path = match[1].rstrip(".")
         member = ""
         if path.lower().endswith(".zip") and final_reply.startswith("::", match.end()):
@@ -700,10 +715,6 @@ def _citations(final_reply: str) -> set[tuple[str, str]]:
         if not pre_exit_gate._is_scratch(path) and "/.../" not in path:
             citations.add((path, member))
     return citations
-
-
-def cited_paths(final_reply: str) -> list[str]:
-    return sorted({path for path, _ in _citations(final_reply)})
 
 
 def _frozen_view(walked, files, *, snapshot_read=None):
@@ -755,7 +766,9 @@ def _local_view(roots, final_reply):
                           if not name.startswith("."))
     walked = list(dict.fromkeys(walked))
     files = {}
-    for path in dict.fromkeys([*walked, *cited_paths(final_reply)]):
+    normalized_roots = [str(root) for root in allowed]
+    cited = sorted({path for path, _ in _citations(final_reply, normalized_roots)})
+    for path in dict.fromkeys([*walked, *cited]):
         if ".git" in Path(path).parts:
             continue
         try:
@@ -778,11 +791,11 @@ def _local_view(roots, final_reply):
         total += len(raw)
         return raw
 
-    return walked, files, read
+    return walked, files, read, normalized_roots
 
 
 def snapshot_workspace(roots: Sequence[str]) -> dict[str, Any]:
-    walked, files, read = _local_view(roots, "")
+    walked, files, read, _ = _local_view(roots, "")
     frozen = FunctionType(
         pre_exit_gate.snapshot_workspace.__code__,
         {**vars(pre_exit_gate), **_frozen_view(sorted(walked), files, snapshot_read=read)},
@@ -791,7 +804,7 @@ def snapshot_workspace(roots: Sequence[str]) -> dict[str, Any]:
 
 
 def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_reply):
-    citations = _citations(final_reply)
+    citations = _citations(final_reply, roots)
     candidates = ordered_workspace_paths(walked, (path for path, _ in citations))
     overrides = _frozen_view(candidates, files)
     frozen = FunctionType(
@@ -942,8 +955,8 @@ def inspect_deliverables_extended(
     input_snapshot: dict[str, Any] | None = None,
     final_reply: str = "",
 ) -> dict[str, Any]:
-    walked, files, read = _local_view(roots, final_reply)
-    return inspect_workspace_view(roots, walked, files, read, input_snapshot or {}, final_reply)
+    walked, files, read, normalized_roots = _local_view(roots, final_reply)
+    return inspect_workspace_view(normalized_roots, walked, files, read, input_snapshot or {}, final_reply)
 
 
 def captured_generation_matches(result: dict[str, Any], captured: dict[str, Any]) -> bool:

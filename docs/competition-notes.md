@@ -370,7 +370,9 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   or duplicate worksheet coordinates is an integrity failure. The
   [shared verifier](../harness/d_evg.py) also
   checks readable JSON, CSV, and TSV members when another ZIP member fails
-  CRC. It checks workbook part readability even when workbook XML is invalid.
+  CRC or its declared length. It checks workbook part readability even when
+  workbook XML is invalid, retains verified sheet defects, and binds unresolved
+  workbook integrity findings to the inspected bytes.
   Files and archive members beyond the shared read limits are unverified
   without suppressing verified sibling defects. Only concrete defects admit repair. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
@@ -383,16 +385,17 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   It skips repair if capture fails, the
   [visible files or absent citations change](../harness/d_evg.py), or too little
   time remains. It keeps at most
-  one repair, and only if concrete defects strictly decrease (restored read
-  coverage is not progress) without regressing clean
+  one repair, and only after a completed final summary and a strict decrease in
+  concrete defects (restored read coverage is not progress), without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
   members or corrupting their previously readable bytes, dropping unresolved
   missing-file citations, emptying populated workbooks,
   leaving an artifact unverified, or changing pre-repair inputs, including
   empty directories and unchanged inputs inspected only because a summary cited
   them. Reinspection includes exact paths and explicit
-  `archive.zip::member` references from both summaries, distinguishing unreadable
-  archives from confirmed missing members. An unchanged cited input cannot
+  `archive.zip::member` references under the configured workspace root from
+  both summaries, distinguishing unreadable archives from confirmed missing
+  members. An unchanged cited input cannot
   satisfy the requirement for a new or modified deliverable. The comparison uses exact defect
   locations and occurrence counts, independent of the prompt display limit. On rejection it
   leaves matching files in place and restores changed bytes, modes, symlinks,

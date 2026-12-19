@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -237,7 +238,7 @@ def _div0_xlsx_bytes() -> bytes:
     )
 
 
-def _run_gate_command_in_workspace(cmd: str, cwd: Path) -> dict[str, Any]:
+def _run_gate_command_in_workspace(cmd: str, cwd: Path, workdir: str = "/app") -> dict[str, Any]:
     """Execute read-only gate probe/chunk command mapping `/app` -> `cwd` and `/workspace` -> absent dir."""
     argv = shlex.split(cmd.split(" && ", 1)[1])
     request = json.loads(argv[-1])
@@ -245,14 +246,14 @@ def _run_gate_command_in_workspace(cmd: str, cwd: Path) -> dict[str, Any]:
     absent_roots = {
         root: resolved_cwd.parent / f"__absent_{root.strip('/')}__"
         for root in pre_exit_gate.DEFAULT_ROOTS
-        if root != "/app"
+        if root != workdir
     }
 
     def local(path: str) -> str:
-        if path == "/app":
+        if path == workdir:
             return str(resolved_cwd)
-        if path.startswith("/app/"):
-            return str(resolved_cwd / path[len("/app/"):])
+        if path.startswith(workdir + "/"):
+            return str(resolved_cwd / path[len(workdir) + 1:])
         for root, mapped in absent_roots.items():
             if path == root:
                 return str(mapped)
@@ -307,7 +308,7 @@ exec(compile(program, "<container-probe>", "exec"))
             p = Path(path)
             try:
                 relative = p.relative_to(resolved_cwd)
-                return "/app" if not relative.parts else f"/app/{relative.as_posix()}"
+                return workdir if not relative.parts else f"{workdir}/{relative.as_posix()}"
             except ValueError:
                 pass
             for root, mapped in absent_roots.items():
@@ -454,7 +455,7 @@ class _DiskSession:
         self.workspace = workspace
 
     async def exec(self, command: str, timeout_sec: int = 30) -> dict[str, Any]:
-        return _run_gate_command_in_workspace(command, self.workspace)
+        return _run_gate_command_in_workspace(command, self.workspace, self.workdir)
 
     async def read_file(self, path: str) -> bytes:
         return self.workspace.joinpath(*PurePosixPath(path).relative_to(self.workdir).parts).read_bytes()
@@ -621,8 +622,9 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
                 archive.writestr("Final Report.xlsx", _valid_xlsx_bytes())
             bridge, session = PreExitGateBridge(), _DiskSession(root)
+            session.workdir = "/work"
             snapshot = await bridge.snapshot(session, strict=True)
-            reply = "Included `/app/bundle.zip::Final Report.xlsx`."
+            reply = "Included `/work/bundle.zip::Final Report.xlsx`."
             before = await bridge.inspect_d_evg(session, snapshot, reply)
             self.assertEqual(before["checked_files"], [])
             self.assertEqual(before["repair_findings"], [
@@ -631,15 +633,15 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             (root / "out.xlsx").write_bytes(_valid_xlsx_bytes())
             self.assertEqual((await bridge.inspect_d_evg(session, snapshot, reply))["findings"], [])
             after = await bridge.inspect_d_evg(
-                session, snapshot, "Included `/app/bundle.zip::Missing Report.xlsx`.",
+                session, snapshot, "Included `/work/bundle.zip::Missing Report.xlsx`.",
             )
             self.assertEqual(after["findings"],
-                             ["MISSING_OR_EMPTY: /app/bundle.zip::Missing Report.xlsx"])
-            self.assertIn("/app/bundle.zip", after["file_sizes"])
-            self.assertNotIn("/app/bundle.zip", after["checked_files"])
-            dotted = "Included `/app/bundle.zip::Final Report.xlsx.`"
+                             ["MISSING_OR_EMPTY: /work/bundle.zip::Missing Report.xlsx"])
+            self.assertIn("/work/bundle.zip", after["file_sizes"])
+            self.assertNotIn("/work/bundle.zip", after["checked_files"])
+            dotted = "Included `/work/bundle.zip::Final Report.xlsx.`"
             self.assertEqual((await bridge.inspect_d_evg(session, snapshot, dotted))["findings"],
-                             ["MISSING_OR_EMPTY: /app/bundle.zip::Final Report.xlsx."])
+                             ["MISSING_OR_EMPTY: /work/bundle.zip::Final Report.xlsx."])
 
     async def test_citation_into_unchanged_empty_archive_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -677,8 +679,10 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
                 citation = f"/app/{name}" + (f"::{member}" if member else "")
                 reply = f"Included `{citation}`."
                 stage2 = await bridge.inspect_d_evg(session, stage2_snapshot, reply)
-                with patch.object(d_evg, "_citations", return_value={(str(artifact), member)}):
-                    local = d_evg.inspect_deliverables_extended([str(root)], local_snapshot, reply)
+                local_citation = str(artifact) + (f"::{member}" if member else "")
+                local = d_evg.inspect_deliverables_extended(
+                    [str(root)], local_snapshot, f"Included `{local_citation}`.",
+                )
                 for result in (stage2, local):
                     self.assertIsNone(result["gate_error"])
                     if scenario == "empty":
@@ -1329,6 +1333,12 @@ class DEvgUnitTests(unittest.TestCase):
             (b'<c r="B1">', b'<c>', True),
             (b'<row r="2"><c r="A2">', b'<row><c>', True),
             (b'<c r="A1"><v>1</v></c><c r="B1">', b'<c><v>1</v></c><c r="A1">', False),
+            (b'</sheetData>', b'<ignored><row r="3"><c t="e"><v>#REF!</v></c></row></ignored></sheetData>', False),
+            (b'</row>', b'<ignored><c t="e"><v>#REF!</v></c></ignored></row>', False),
+            (b'</row>', b'<extLst><ext uri="test"><c t="e"><v>#REF!</v></c></ext></extLst></row>', False),
+            (b'</row>', b'<extLst><ext uri="test"><extra xmlns="urn:test"/></ext></extLst></row>', True),
+            (b'</sheetData>', b'unexpected text</sheetData>', False),
+            (b'</row>', b'unexpected text</row>', False),
         ):
             with self.subTest(new=new), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -1351,6 +1361,70 @@ class DEvgUnitTests(unittest.TestCase):
                 self.assertEqual(d_evg.compare_repair_outcome(before, after)["accepted"], valid)
                 self.assertEqual(len(after["findings"]), 0 if valid else 2)
                 self.assertTrue(all(f.startswith("INVALID_XLSX:") for f in after["findings"]))
+
+    def test_invalid_sheet_does_not_hide_sibling_defects_or_unverified_edits(self) -> None:
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sibling = root / "calc.xlsx"
+
+                def write_book(first, middle, last):
+                    raw = _build_xlsx_bytes([
+                        ("First", [[first]]), ("Middle", [middle]), ("Last", [[last]]),
+                    ])
+                    if nested:
+                        with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                            archive.writestr("book.xlsx", raw)
+                    else:
+                        (root / "book.xlsx").write_bytes(raw)
+
+                duplicate = [{"v": "1"}, {"ref": "A1", "v": "2"}]
+                clean = {"v": "1"}
+                error = {"t": "e", "v": "#REF!"}
+                sibling.write_bytes(_div0_xlsx_bytes())
+                write_book(clean, duplicate, error)
+                before = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertTrue(any("!Last!A1 (formula error #REF!)" in f for f in before["findings"]))
+                sibling.write_bytes(_valid_xlsx_bytes())
+                for first, last in ((error, error), ({"v": "2"}, clean)):
+                    write_book(first, duplicate, last)
+                    after = d_evg.inspect_deliverables_extended([str(root)])
+                    self.assertFalse(d_evg.compare_repair_outcome(before, after)["accepted"])
+                    if first == error:
+                        self.assertTrue(any("!First!A1 (formula error #REF!)" in f for f in after["findings"]))
+                write_book(clean, [clean], clean)
+                fixed = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertTrue(d_evg.compare_repair_outcome(before, fixed)["accepted"])
+
+    def test_zip_member_length_is_checked_even_when_crc_matches(self) -> None:
+        def inflate_declared_length(raw, member):
+            data = bytearray(raw)
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                offset = archive.start_dir
+                for info in archive.infolist():
+                    if info.filename == member:
+                        struct.pack_into("<I", data, offset + 24, info.file_size + 1)
+                        return bytes(data)
+                    offset += 46 + sum(struct.unpack_from("<HHH", data, offset + 28))
+            self.fail(f"missing test member {member}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("data.json", "data.bin"):
+                raw = io.BytesIO()
+                with zipfile.ZipFile(raw, "w") as archive:
+                    archive.writestr(name, b'{"value": 1}')
+                (root / "bundle.zip").write_bytes(inflate_declared_length(raw.getvalue(), name))
+                result = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertEqual(result["unreadable_archive_members"][str(root / "bundle.zip")], [name])
+
+            raw = io.BytesIO(_valid_xlsx_bytes())
+            with zipfile.ZipFile(raw, "a") as archive:
+                archive.writestr("custom.bin", b"test")
+            for name in ("xl/worksheets/sheet1.xml", "custom.bin"):
+                (root / "book.xlsx").write_bytes(inflate_declared_length(raw.getvalue(), name))
+                result = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertEqual(result["unreadable_workbook_parts"], [[str(root / "book.xlsx"), None, name]])
 
     def test_existing_workbook_error_does_not_hide_new_unreadable_part(self) -> None:
         raw = io.BytesIO(_build_xlsx_bytes([], workbook_xml_override="<workbook><broken"))
@@ -1514,20 +1588,23 @@ class DEvgUnitTests(unittest.TestCase):
         numeric = _build_xlsx_bytes([("S", [[{"t": "n", "v": "1E999"}]])])
         self.assertIn("non-finite float", self._workbook_findings(numeric, "numeric.xlsx")[0])
 
-    def test_frozen_zip_reader_checks_expansion_limit_before_opening_members(self) -> None:
+    def test_structured_member_limit_does_not_block_workbook_siblings_or_parts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            book = io.BytesIO(_div0_xlsx_bytes())
+            oversized = b"x" * (9 * 1024 * 1024)
+            with zipfile.ZipFile(book, "a", zipfile.ZIP_DEFLATED) as workbook:
+                workbook.writestr("custom.csv", oversized)
             with zipfile.ZipFile(root / "bundle.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr("data.json", " " * 2048)
-                archive.writestr("nested.xlsx", _valid_xlsx_bytes())
-            with patch.object(d_evg, "MAX_STRUCTURED_BYTES", 1024), patch.object(
-                zipfile.ZipFile, "open", side_effect=AssertionError("archive member was opened")
-            ) as member_open:
-                result = d_evg.inspect_deliverables_extended([str(root)])
-            self.assertEqual(member_open.call_count, 0)
-            self.assertEqual(result["findings"], [f"UNVERIFIED_WORKBOOK_INPUT: {root / 'bundle.zip'} (byte limit exceeded)"])
+                archive.writestr("data.csv", oversized)
+                archive.writestr("nested.xlsx", book.getvalue())
+            result = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertEqual(len(result["findings"]), 2)
+            self.assertTrue(any(f.startswith("UNVERIFIED_ZIP_MEMBER:") and "::data.csv" in f
+                                for f in result["findings"]))
             self.assertTrue(result["inspection_incomplete"])
-            self.assertEqual(result["repair_findings"], [])
+            self.assertEqual(len(result["repair_findings"]), 1)
+            self.assertIn("::nested.xlsx!Sheet1!B2 (formula error #DIV/0!)", result["repair_findings"][0])
 
     def test_display_cap_cannot_mask_new_defect_or_archive_disappearance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1724,6 +1801,41 @@ class DEvgUnitTests(unittest.TestCase):
 
 
 class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repair_summary_timeout_restores_the_original_workbook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = root / "calc.xlsx"
+            original, repaired = _div0_xlsx_bytes(), _valid_xlsx_bytes()
+            bytes_at_timeout = []
+
+            def write(data):
+                command = "WRITE_B64 /app/calc.xlsx " + base64.b64encode(data).decode("ascii")
+                return make_tool_reply([("write", "bash", {"command": command})])
+
+            def timeout_in_wrap_up(_request):
+                bytes_at_timeout.append(book.read_bytes())
+                raise asyncio.TimeoutError
+
+            client = ScriptedModelClient([
+                write(original), make_text_reply("Original summary"), write(repaired),
+                asyncio.TimeoutError(), timeout_in_wrap_up,
+            ])
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            evaluator = _WorkspaceMockEvaluator(root)
+            try:
+                done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(len(client.requests), 5)
+            self.assertEqual(bytes_at_timeout, [repaired])
+            self.assertEqual(done["final_message"], "Original summary")
+            self.assertEqual(book.read_bytes(), original)
+            self.assertTrue(any("reason=repair_error" in line and "rollback_complete=True" in line
+                                for line in evaluator.logs), evaluator.logs)
+
     async def test_failed_evaluator_chunk_reply_preserves_workbook_finding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2699,20 +2811,13 @@ exec(compile(script, '<container-check>', 'exec'),
                 rc = self._readiness_fixture(root)
                 faulty = root / "faulty_d_evg.py"
                 citation_turn = {"turn1_citation": 1, "turn2_citation": 2}.get(scenario)
-                if citation_turn:
-                    suffix = (
-                        "\n_original_citations = _citations\n"
-                        "def _citations(reply):\n"
-                        f"    return {{(str(Path({str(ws)!r}) / path.removeprefix('/app/')), member)\n"
-                        "             for path, member in _original_citations(reply)}\n"
-                    )
-                else:
+                if scenario == "snapshot_permission":
                     suffix = (
                         "\ndef snapshot_workspace(roots):\n"
                         "    raise PermissionError(13, 'Permission denied', roots[0])\n"
                     )
-                faulty.write_text(resolve_helper("d_evg.py").read_text(encoding="utf-8") + suffix,
-                                  encoding="utf-8")
+                    faulty.write_text(resolve_helper("d_evg.py").read_text(encoding="utf-8") + suffix,
+                                      encoding="utf-8")
                 first, repaired = (
                     (stored_broken, compressed_valid) if scenario == "compressed"
                     else (broken, partial if scenario == "readiness_failed" else valid)
@@ -2764,7 +2869,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 _FakeACPClient.on_turn = on_turn
                 _FakeACPClient.prompts_sent = []
                 _FakeACPClient.replies = {
-                    citation_turn: "Private summary: see `/app/bundle.zip::missing.xlsx`.",
+                    citation_turn: f"Private summary: see `{ws / 'bundle.zip'}::missing.xlsx`.",
                 }
                 container_exec = self._container_exec(target)
 
@@ -2777,7 +2882,7 @@ exec(compile(script, '<container-check>', 'exec'),
                     patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
                     patch.object(acp_driver, "_resolve_helper_file", side_effect=lambda name: (
                         rc if name in ("readiness_check_v15a.py", "task_container_mcp_v5.py")
-                        else faulty if (scenario == "snapshot_permission" or citation_turn) and name == "d_evg.py"
+                        else faulty if scenario == "snapshot_permission" and name == "d_evg.py"
                         else resolve_helper(name)
                     )),
                     patch.object(acp_driver, "get_personal_token", return_value="tok"),
@@ -2845,7 +2950,10 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertEqual(set(payloads),
                                      required_actions | ({"rollback"} if scenario not in accepted else set()))
                     for action, helpers in payloads.items():
-                        self.assertEqual(".fm_d_evg_initial_snapshot.json" in helpers, action == "d_evg")
+                        extras = {"d_evg.py", "snapshot.py", ".fm_d_evg_initial_snapshot.json"}
+                        expected = (extras if action == "d_evg" else {"snapshot.py"}
+                                    if action in ("snapshot", "rollback") else set())
+                        self.assertEqual(helpers.keys() & extras, expected)
                 saved = (root / "receipt.json").read_text(encoding="utf-8")
                 for private in ("PrivateSheet", "#DIV/0!", ".input.bin"):
                     self.assertNotIn(private, saved)

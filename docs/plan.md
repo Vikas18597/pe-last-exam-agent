@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-3 workbook integrity and ACP citation parity).**
+**Last updated: 2026-12-19 (Wave 20 PR-3 verifier coverage and repair completion).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -475,3 +475,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   Archive checks retain verified member findings after budget exhaustion.
   ACP checks both summaries for citations and skips D-EVG when strict root
   checks fail; citations to unchanged inputs do not count as deliverables.
+- 2026-12-19: Wave 20 PR-3 review preserved verified sheet and archive
+  sibling findings, bound invalid workbook bytes to the verdict, and checked
+  ZIP member lengths and worksheet structure. Stage-2 rolls back unfinished
+  repair summaries; citations honor configured workspaces and ACP stages only
+  the D-EVG sources each action needs.

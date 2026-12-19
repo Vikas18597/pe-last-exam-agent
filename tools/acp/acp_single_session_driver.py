@@ -417,11 +417,11 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             if action == 'snapshot':
                 receipt = wm.snapshot_episode_outputs(
                     workdir, args[0], owner=d['owner'], initial_snapshot=initial,
-                    full_workspace='d_evg.py' in d['helpers'],
+                    full_workspace=d['d_evg_mode'],
                 )
             elif action == 'manifest':
                 receipt = wm.build_workspace_manifest(
-                    workdir, initial_snapshot=initial, enrich_xlsx='d_evg.py' not in d['helpers'],
+                    workdir, initial_snapshot=initial, enrich_xlsx=not d['d_evg_mode'],
                 )
             else:
                 raise ValueError(f'Unsupported container check: {action}')
@@ -444,16 +444,21 @@ def _run_container_check(
         valid_backup = host_backup.keys() in (_BACKUP_NAMES, _D_EVG_BACKUP_NAMES)
     if not valid_backup:
         raise ValueError("Container helper backup is incomplete")
-    helpers = {
-        name: encoded for name, encoded in host_backup.items()
-        if action == "d_evg" or name != ".fm_d_evg_initial_snapshot.json"
-    }
+    d_evg_mode = host_backup.keys() == _D_EVG_BACKUP_NAMES
+    helper_names = _BACKUP_NAMES
+    if action == "d_evg":
+        helper_names = _D_EVG_BACKUP_NAMES
+    elif (action == "snapshot" and d_evg_mode) or (
+        action == "rollback" and payload["expected_snapshot"].get("full_workspace") is True
+    ):
+        helper_names = _BACKUP_NAMES | {"snapshot.py"}
+    helpers = {name: encoded for name, encoded in host_backup.items() if name in helper_names}
     return _docker_exec_in_task(
         toolbox,
         task_container,
         workdir,
         ["python3", "-I", "-c", _RUN_CONTAINER_CHECK, action, workdir, *args],
-        stdin_text=json.dumps({"helpers": helpers, **payload}),
+        stdin_text=json.dumps({**payload, "helpers": helpers, "d_evg_mode": d_evg_mode}),
         timeout_s=30,
     )
 

@@ -757,11 +757,13 @@ class PreExitGateBridge:
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
         self._remaining(deadline, timeout_sec)
         is_d_evg = payload["action"] == "inspect_d_evg"
-        cited = d_evg.cited_paths(payload.get("final_reply", ""))
+        roots = list(payload["roots"])
+        citations = d_evg._citations(payload.get("final_reply", ""), roots if is_d_evg else ())
+        cited = sorted({path for path, _ in citations})
         strict = is_d_evg or payload.get("strict", False)
         walked, files = await self._collect_metadata(
             session,
-            list(payload["roots"]),
+            roots,
             cited,
             deadline,
             timeout_sec,
@@ -774,10 +776,7 @@ class PreExitGateBridge:
         total_read_bytes = 0
         previous = payload.get("input_snapshot", {}).get("files", {})
         snapshot = payload["action"] == "snapshot"
-        archive_citations = {
-            path for path, member in d_evg._citations(payload.get("final_reply", ""))
-            if member
-        }
+        archive_citations = {path for path, member in citations if member}
         total_limit = d_evg.MAX_WORKSPACE_READ_BYTES if strict else MAX_TOTAL_GATE_BYTES
         candidates = (d_evg.ordered_workspace_paths(walked, cited) if is_d_evg
                       else dict.fromkeys([*walked, *cited]))

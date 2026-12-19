@@ -305,7 +305,7 @@ class Agent:
             after_count = 0
             repaired_final = final
             try:
-                repaired_final = await self._work(messages)
+                repaired_final = await self._work(messages, require_final=True)
                 after = await self.gate_bridge.inspect_d_evg(
                     self.session, input_snapshot,
                     "\n".join((final, repaired_final)),
@@ -365,7 +365,7 @@ class Agent:
             await self.session.log(f"d_evg: accepted=false rollback={cancel_status}")
             raise
 
-    async def _work(self, messages: list[dict[str, Any]]) -> str:
+    async def _work(self, messages: list[dict[str, Any]], *, require_final: bool = False) -> str:
         wrap_up_prompted = False
         forced_wrap_up = False
         while True:
@@ -382,6 +382,8 @@ class Agent:
                 if not wrap_up:
                     forced_wrap_up = True
                     continue
+                if require_final:
+                    raise
                 return self.last_text
             self.turns += 1
             self.usage.add(reply.usage)
@@ -401,7 +403,7 @@ class Agent:
             )
 
             expected_finish = "tool_calls" if reply.tool_calls else "stop"
-            if reply.finish_reason != expected_finish:
+            if reply.finish_reason != expected_finish or (require_final and wrap_up and reply.tool_calls):
                 raise ModelError(
                     None,
                     "incomplete model output "
