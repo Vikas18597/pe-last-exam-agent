@@ -40,6 +40,7 @@ import serve
 from harness import VENDOR_DIR  # noqa: F401
 from harness import d_evg
 from harness import pre_exit_gate
+from harness import snapshot as snapshot_helpers
 from harness.agent import make_handler
 from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge
@@ -290,7 +291,8 @@ exec(compile(program, "<container-probe>", "exec"))
 """
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-c", runner,
-         "mutating" if request.get("op") in ("mkdir", "unlink", "write", "finish", "discard") else "readonly"],
+         "mutating" if request.get("op") in ("mkdir", "unlink", "write", "finish", "discard", "restore_link")
+         else "readonly"],
         input=json.dumps([argv[-2], json.dumps(request)]).encode("utf-8"),
         capture_output=True,
         cwd=str(resolved_cwd),
@@ -456,6 +458,57 @@ class _DiskSession:
 
 
 class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rollback_preserves_unchanged_inode_and_restores_link_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            link, stable, modified = (root / name for name in ("input-link", "stable", "modified"))
+            stable.write_bytes(b"untouched")
+            modified.write_bytes(b"original")
+            modified.chmod(0o755)
+            try:
+                link.symlink_to("stable")
+            except OSError as exc:
+                self.skipTest(str(exc))
+            stable_inode, original_mode = stable.stat().st_ino, modified.stat().st_mode
+            session, bridge = _DiskSession(root), PreExitGateBridge()
+            before = await bridge.list_workspace_files(session)
+            snap = await snapshot_via_session(
+                session, ["/app/stable", "/app/modified"], allowed_roots=["/app"],
+                pre_repair_inventory=before,
+            )
+            self.assertTrue(snap["ok"])
+            link.unlink()
+            link.symlink_to("modified")
+            modified.write_bytes(b"changed")
+            modified.chmod(0o600)
+            result = await rollback_via_session(
+                session, snap, await bridge.list_workspace_files(session), allowed_roots=["/app"],
+            )
+            self.assertTrue(result["rollback_complete"], result)
+            self.assertEqual(await bridge.list_workspace_files(session), before)
+            self.assertEqual(os.readlink(link), "stable")
+            self.assertEqual(stable.stat().st_ino, stable_inode)
+            self.assertEqual(modified.stat().st_mode, original_mode)
+            self.assertEqual(modified.read_bytes(), b"original")
+
+    async def test_archive_read_limit_keeps_verified_sibling_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broken = _div0_xlsx_bytes()
+            limit = len(broken)
+            (root / "oversized.zip").write_bytes(b"x" * (limit + 1))
+            (root / "broken.xlsx").write_bytes(broken)
+            with patch("harness.gate_bridge.MAX_FILE_READ_BYTES", limit):
+                stage2 = await PreExitGateBridge().inspect_d_evg(_DiskSession(root), {}, "")
+            with patch.object(d_evg, "MAX_XLSX_BYTES", limit):
+                local = d_evg.inspect_deliverables_extended([str(root)])
+            for result in (stage2, local):
+                self.assertIsNone(result["gate_error"])
+                self.assertTrue(result["inspection_incomplete"])
+                self.assertEqual([f.split(":")[0] for f in result["findings"]],
+                                 ["UNVERIFIED_WORKBOOK_INPUT", "XLSX_DEFECT"])
+                self.assertEqual([f.split(":")[0] for f in result["repair_findings"]], ["XLSX_DEFECT"])
+
     async def test_rollback_restores_both_directory_shapes_and_exact_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -566,11 +619,95 @@ class DEvgUnitTests(unittest.TestCase):
             ({"t": "unsupported", "v": "1"}, "unknown cell type"),
             ({"t": "s"}, "invalid sharedStrings index"),
             ({"t": "d", "v": "not a date"}, "invalid date cell"),
+            ({"v": "1_2"}, "invalid numeric cell"),
+            ({"v": " 12 "}, "invalid numeric cell"),
+            ({"v": "1e999"}, "non-finite float"),
         ):
             with self.subTest(cell=cell):
                 raw = _build_xlsx_bytes([("S", [[{"v": "42"}, cell]])])
                 self.assertEqual(d_evg.inspect_xlsx_bytes(raw, "book.xlsx"),
                                  [f"XLSX_DEFECT: book.xlsx!S!B1 ({issue})"])
+
+    def test_duplicate_typed_cell_elements_are_rejected(self) -> None:
+        raw = _build_xlsx_bytes([("S", [[{"v": "1"}, {"t": "inlineStr", "is": "x"}, {"f": "1"}]])])
+        modified = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(raw)) as original, zipfile.ZipFile(modified, "w") as output:
+            for name in original.namelist():
+                data = original.read(name)
+                if name == "xl/worksheets/sheet1.xml":
+                    data = data.replace(b"</v>", b"</v><v>2</v>")
+                    data = data.replace(b"</is>", b"</is><is><t>y</t></is>")
+                    data = data.replace(b"</f>", b"</f><f>2</f>")
+                output.writestr(name, data)
+        self.assertEqual(
+            d_evg.inspect_xlsx_bytes(modified.getvalue(), "book.xlsx"),
+            [f"XLSX_DEFECT: book.xlsx!S!{cell} (duplicate cell element)" for cell in ("A1", "B1", "C1")],
+        )
+
+    def test_populated_workbook_with_chart_sheet_passes(self) -> None:
+        source = _build_xlsx_bytes([("Data", [[{"v": "2"}]]), ("Chart", [])])
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(source)) as original, zipfile.ZipFile(buffer, "w") as output:
+                    for name in original.namelist():
+                        data = original.read(name)
+                        if name.endswith(".rels") or name == "[Content_Types].xml":
+                            data = data.replace(b"worksheets/sheet2.xml", b"chartsheets/sheet2.xml")
+                            data = data.replace(b'relationships/worksheet" Target="chartsheets/',
+                                                b'relationships/chartsheet" Target="chartsheets/')
+                            data = data.replace(b'chartsheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml',
+                                                b'chartsheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml')
+                        if name == "xl/worksheets/sheet2.xml":
+                            name = "xl/chartsheets/sheet2.xml"
+                            data = data.replace(b"worksheet", b"chartsheet").replace(b"<sheetData></sheetData>", b"")
+                        if strict:
+                            data = data.replace(b"http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                                                b"http://purl.oclc.org/ooxml/spreadsheetml/main")
+                            data = data.replace(b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+                                                b"http://purl.oclc.org/ooxml/officeDocument/relationships")
+                        output.writestr(name, data)
+                self.assertEqual(d_evg.inspect_xlsx_bytes(buffer.getvalue(), "book.xlsx"), [])
+
+    def test_empty_workbook_does_not_skip_crc(self) -> None:
+        raw = io.BytesIO(_build_xlsx_bytes([]))
+        with zipfile.ZipFile(raw, "a") as archive:
+            archive.writestr("custom.bin", b"CRC payload")
+        corrupt = raw.getvalue().replace(b"CRC payload", b"CRC changed")
+        self.assertEqual(d_evg.inspect_xlsx_bytes(corrupt, "book.xlsx"),
+                         ["INVALID_XLSX: book.xlsx (CRC error)"])
+
+    def test_repair_cannot_delete_defective_or_empty_artifacts_or_blank_a_book(self) -> None:
+        broken = _build_xlsx_bytes([("Data", [[{"t": "e", "v": "#REF!"}] for _ in range(4)])])
+        blank = _build_xlsx_bytes([])
+        for scenario in ("remove_book_member", "remove_empty_member", "remove_empty_file",
+                         "blank_book", "blank_member"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "report.xlsx").write_bytes(broken)
+                (root / "empty.txt").touch()
+
+                def write_bundle(*, member: bytes | None, include_empty: bool):
+                    with zipfile.ZipFile(root / "bundle.zip", "w") as bundle:
+                        bundle.writestr("report.txt", b"retained")
+                        if include_empty:
+                            bundle.writestr("empty.txt", b"")
+                        if member is not None:
+                            bundle.writestr("book.xlsx", member)
+
+                write_bundle(member=broken, include_empty=True)
+                before = d_evg.inspect_deliverables_extended([str(root)])
+                write_bundle(member=None if scenario == "remove_book_member" else
+                             blank if scenario == "blank_member" else _valid_xlsx_bytes(),
+                             include_empty=scenario != "remove_empty_member")
+                (root / "report.xlsx").write_bytes(blank if scenario == "blank_book" else _valid_xlsx_bytes())
+                if scenario == "remove_empty_file":
+                    (root / "empty.txt").unlink()
+                after = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertLess(after["total_findings"], before["total_findings"])
+                verdict = d_evg.compare_repair_outcome(before, after)
+                self.assertEqual(verdict["reason"], "missing_deliverables" if scenario == "remove_empty_file"
+                                 else "deliverable_integrity_regression")
 
     def test_outer_archives_fit_budget_once_across_both_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -729,11 +866,12 @@ class DEvgUnitTests(unittest.TestCase):
                 archive.writestr("nested.xlsx", _valid_xlsx_bytes())
             with patch.object(d_evg, "MAX_STRUCTURED_BYTES", 1024), patch.object(
                 zipfile.ZipFile, "open", side_effect=AssertionError("archive member was opened")
-            ):
+            ) as member_open:
                 result = d_evg.inspect_deliverables_extended([str(root)])
-            self.assertEqual(result["total_findings"], 2)
+            self.assertEqual(member_open.call_count, 0)
+            self.assertEqual(result["findings"], [f"UNVERIFIED_WORKBOOK_INPUT: {root / 'bundle.zip'} (byte limit exceeded)"])
             self.assertTrue(result["inspection_incomplete"])
-            self.assertTrue(any(f.startswith("INVALID_ZIP:") for f in result["findings"]))
+            self.assertEqual(result["repair_findings"], [])
 
     def test_display_cap_cannot_mask_new_defect_or_archive_disappearance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -857,6 +995,80 @@ class DEvgUnitTests(unittest.TestCase):
 
 
 class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repair_cannot_drop_unresolved_citation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = ScriptedModelClient([
+                make_tool_reply([("solve", "write_file", {"path": "/app/good.txt", "content": "success"})]),
+                make_text_reply("Wrote /app/good.txt and /app/missing.txt"),
+                make_text_reply("Wrote /app/good.txt"),
+            ])
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            try:
+                evaluator = _WorkspaceMockEvaluator(root)
+                done = await evaluator.run_task(url, "Build two reports")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(len(client.requests), 3)
+            self.assertEqual(done["final_message"], "Wrote /app/good.txt and /app/missing.txt")
+            self.assertTrue(any("reason=zero_progress before=1 after=1 rollback=true" in line
+                                for line in evaluator.logs))
+
+    async def test_rollback_cancellation_reports_the_phase_and_stops_io(self) -> None:
+        for phase in ("interrupted_cancelled", "completed_unverified_cancelled"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                before = _div0_xlsx_bytes()
+                client = ScriptedModelClient([
+                    make_tool_reply([("solve", "bash", {"command": "WRITE_B64 /app/calc.xlsx "
+                                                       + base64.b64encode(before).decode("ascii")})]),
+                    make_text_reply("Original summary"),
+                    make_tool_reply([("repair", "write_file", {"path": "/app/calc.xlsx", "content": "broken"})]),
+                    make_text_reply("Repair summary"),
+                ])
+                gate = PreExitGateBridge()
+                original_list = gate.list_workspace_files
+                original_command = snapshot_helpers._session_file_command
+                inventories = 0
+                cancelled = False
+
+                async def inventory(session):
+                    nonlocal inventories, cancelled
+                    self.assertFalse(cancelled)
+                    inventories += 1
+                    if inventories == 3:
+                        self.assertEqual(phase, "completed_unverified_cancelled")
+                        cancelled = True
+                        raise taskbridge.Cancelled()
+                    return await original_list(session)
+
+                async def file_command(session, request):
+                    nonlocal cancelled
+                    self.assertFalse(cancelled)
+                    response = await original_command(session, request)
+                    if request["op"] == "write" and phase == "interrupted_cancelled":
+                        cancelled = True
+                        raise taskbridge.Cancelled()
+                    return response
+
+                server, url = await _start_serve_ws(client, env={"HARNESS_D_EVG": "true"}, gate=gate)
+                try:
+                    with (patch.object(gate, "list_workspace_files", side_effect=inventory),
+                          patch.object(snapshot_helpers, "_session_file_command", side_effect=file_command)):
+                        evaluator = _WorkspaceMockEvaluator(root)
+                        done = await evaluator.run_task(url, "Build calc")
+                finally:
+                    server.close()
+                    await server.wait_closed()
+                self.assertTrue(cancelled)
+                self.assertIn(f"d_evg: accepted=false rollback={phase}", evaluator.logs)
+                self.assertEqual(done["final_message"], "Original summary")
+                self.assertEqual((root / "calc.xlsx").read_bytes(),
+                                 before if phase == "completed_unverified_cancelled" else b"broken")
+
     async def test_cancelled_repair_returns_original_summary_without_claiming_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
@@ -1238,27 +1450,24 @@ class AcpDriverDEvgTests(unittest.TestCase):
 
     def test_should_trigger_d_evg_rules(self) -> None:
         manifest_ok = {"inventory_complete": True, "outputs": []}
-        defective = {"findings": ["XLSX_DEFECT: /app/c.xlsx!S1!A1 (error)"], "gate_error": None}
-        clean = {"findings": [], "gate_error": None}
+        defective = {"repair_findings": ["XLSX_DEFECT: /app/c.xlsx!S1!A1 (error)"], "gate_error": None}
+        unverified = {"repair_findings": [], "gate_error": None,
+                      "findings": ["UNVERIFIED_WORKBOOK_INPUT: /app/bundle.zip (byte limit exceeded)"]}
 
-        ok, reason = acp_driver.should_trigger_d_evg(defective, manifest_ok, 1000.0, 0)
+        ok, reason = acp_driver.should_trigger_d_evg(defective, manifest_ok, 1000.0)
         self.assertTrue(ok)
         self.assertEqual(reason, "d_evg_defects:1")
 
         self.assertEqual(
-            acp_driver.should_trigger_d_evg(clean, manifest_ok, 1000.0, 0),
+            acp_driver.should_trigger_d_evg(unverified, manifest_ok, 1000.0),
             (False, "no_d_evg_defects"),
         )
-        self.assertEqual(
-            acp_driver.should_trigger_d_evg(defective, manifest_ok, 1000.0, 1),
-            (False, "gate_turn_cap_reached"),
-        )
-        ok_time, r_time = acp_driver.should_trigger_d_evg(defective, manifest_ok, 10.0, 0)
+        ok_time, r_time = acp_driver.should_trigger_d_evg(defective, manifest_ok, 10.0)
         self.assertFalse(ok_time)
         self.assertTrue(r_time.startswith("insufficient_time_left:"))
         self.assertEqual(
             acp_driver.should_trigger_d_evg(
-                {"findings": ["X"], "gate_error": "boom"}, manifest_ok, 1000.0, 0
+                {"gate_error": "boom"}, manifest_ok, 1000.0
             ),
             (False, "d_evg_gate_error"),
         )
@@ -1437,7 +1646,7 @@ exec(compile(script, '<container-check>', 'exec'),
         fixed = {"v": "42"}
         broken, partial, valid = workbook(error, error), workbook(fixed, error), workbook(fixed, fixed)
         resolve_helper = acp_driver._resolve_helper_file
-        for scenario in ("accept", "input_changed", "readiness_failed", "control"):
+        for scenario in ("accept", "input_changed", "link_changed", "readiness_failed", "control"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "container-tmp"
@@ -1447,6 +1656,13 @@ exec(compile(script, '<container-check>', 'exec'),
                 input_bytes = b"\x00pre-existing input\r\n"
                 (ws / ".input.bin").write_bytes(input_bytes)
                 (ws / ".input-dir" / "empty").mkdir(parents=True)
+                link = ws / ".input-link"
+                if scenario == "link_changed":
+                    try:
+                        link.symlink_to(".input.bin")
+                    except OSError as exc:
+                        self.skipTest(str(exc))
+                input_inode = (ws / ".input.bin").stat().st_ino
 
                 def on_turn(turn):
                     if turn == 1:
@@ -1460,6 +1676,9 @@ exec(compile(script, '<container-check>', 'exec'),
                             (ws / ".input-dir" / "empty").rmdir()
                             (ws / ".input-dir").rmdir()
                             (ws / ".input-dir").write_bytes(b"damaged")
+                        if scenario == "link_changed":
+                            link.unlink()
+                            link.symlink_to("calc.xlsx")
                         if scenario == "readiness_failed":
                             (ws / ".readiness-fail").touch()
 
@@ -1473,7 +1692,7 @@ exec(compile(script, '<container-check>', 'exec'),
                     )),
                     patch.object(acp_driver, "get_personal_token", return_value="tok"),
                     patch.object(acp_driver, "ACPClient", _FakeACPClient),
-                    patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)),
+                    patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)) as docker,
                     patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(root / "rollback")),
                 ):
                     receipt = acp_driver.run_acp_episode(
@@ -1494,16 +1713,32 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertEqual(receipt["post_turn2"]["rollback_applied"], scenario != "accept")
                     if scenario != "accept":
                         self.assertEqual(receipt["post_turn2"]["reason"],
-                                         "pre_existing_input_changed" if scenario == "input_changed" else scenario)
+                                         "pre_existing_input_changed" if scenario in {"input_changed", "link_changed"}
+                                         else scenario)
+                    payloads = {
+                        call.args[3][4]: json.loads(call.kwargs["stdin_text"])["helpers"]
+                        for call in docker.call_args_list
+                        if len(call.args[3]) >= 5 and call.args[3][4] in
+                        {"d_evg", "manifest", "readiness", "snapshot", "rollback", "cleanup"}
+                    }
+                    required_actions = {"d_evg", "manifest", "readiness", "snapshot", "cleanup"}
+                    self.assertEqual(set(payloads), required_actions | ({"rollback"} if scenario != "accept" else set()))
+                    for action, helpers in payloads.items():
+                        self.assertEqual(".fm_d_evg_initial_snapshot.json" in helpers, action == "d_evg")
                 saved = (root / "receipt.json").read_text(encoding="utf-8")
                 for private in ("PrivateSheet", "#DIV/0!", ".input.bin"):
                     self.assertNotIn(private, saved)
                 self.assertEqual(
-                    {p.name: p.read_bytes() for p in ws.iterdir() if p.is_file()},
+                    {p.name: p.read_bytes() for p in ws.iterdir() if not p.is_symlink() and p.is_file()},
                     {".input.bin": input_bytes, "calc.xlsx": valid if scenario == "accept" else broken},
                 )
                 self.assertEqual(list((ws / ".input-dir").iterdir()), [ws / ".input-dir" / "empty"])
-                self.assertEqual(set(ws.iterdir()), {ws / n for n in (".input.bin", ".input-dir", "calc.xlsx")})
+                expected = {ws / n for n in (".input.bin", ".input-dir", "calc.xlsx")}
+                if scenario == "link_changed":
+                    expected.add(link)
+                    self.assertEqual(os.readlink(link), ".input.bin")
+                    self.assertEqual((ws / ".input.bin").stat().st_ino, input_inode)
+                self.assertEqual(set(ws.iterdir()), expected)
                 self.assertFalse((root / "rollback").exists())
 
 

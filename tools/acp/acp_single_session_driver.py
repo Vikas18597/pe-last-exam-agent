@@ -367,7 +367,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
         receipt = d_evg_mod.inspect_deliverables_extended(
-            [str(root)], d_evg_init, d.get('final_reply') or '',
+            [str(root)], d_evg_init,
         )
         receipt['deliverables'] = [
             pathlib.Path(path).relative_to(root).as_posix() for path in receipt['checked_files']
@@ -377,8 +377,12 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             for record in d['protected_inputs']:
                 try:
                     rel = snapshot._validate_relative_posix(record['relpath'])
-                    digest, size = snapshot._sha256_regular(root / rel, record['size_bytes'])
-                    same = (digest, size) == (record['sha256'], record['size_bytes'])
+                    if 'link' in record:
+                        same = snapshot._entry_record(root / rel) == record['link']
+                    else:
+                        same = snapshot._regular_matches(
+                            root / rel, record['sha256'], record['size_bytes'], record['mode'],
+                        )
                 except (OSError, ValueError):
                     same = False
                 if not same:
@@ -428,12 +432,16 @@ def _run_container_check(
         valid_backup = host_backup.keys() in (_BACKUP_NAMES, _D_EVG_BACKUP_NAMES)
     if not valid_backup:
         raise ValueError("Container helper backup is incomplete")
+    helpers = {
+        name: encoded for name, encoded in host_backup.items()
+        if action == "d_evg" or name != ".fm_d_evg_initial_snapshot.json"
+    }
     return _docker_exec_in_task(
         toolbox,
         task_container,
         workdir,
         ["python3", "-I", "-c", _RUN_CONTAINER_CHECK, action, workdir, *args],
-        stdin_text=json.dumps({"helpers": host_backup, **payload}),
+        stdin_text=json.dumps({"helpers": helpers, **payload}),
         timeout_s=30,
     )
 
@@ -444,12 +452,11 @@ def run_container_d_evg(
     workdir: str,
     *,
     host_backup: dict[str, str],
-    final_reply: str = "",
     protected_inputs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     protection = {} if protected_inputs is None else {"protected_inputs": protected_inputs}
     proc = _run_container_check(
-        toolbox, task_container, workdir, host_backup, "d_evg", final_reply=final_reply,
+        toolbox, task_container, workdir, host_backup, "d_evg",
         **protection,
     )
     out = proc.stdout.strip()
@@ -469,16 +476,13 @@ def should_trigger_d_evg(
     d_evg_result: dict[str, Any],
     manifest: dict[str, Any],
     time_left_s: float,
-    gate_turns_used: int,
 ) -> tuple[bool, str]:
     """Trigger the single bounded D-EVG repair turn only on concrete defects with enough budget."""
-    if gate_turns_used >= d_evg.MAX_D_EVG_TURNS:
-        return False, "gate_turn_cap_reached"
     if time_left_s < wm.MIN_TIME_LEFT_FOR_TURN2_S:
         return False, f"insufficient_time_left:{time_left_s:.1f}s"
     if d_evg_result.get("gate_error"):
         return False, "d_evg_gate_error"
-    findings = list(d_evg_result.get("findings") or [])
+    findings = d_evg_result["repair_findings"]
     if not findings:
         return False, "no_d_evg_defects"
     if manifest.get("inventory_complete") is not True:
@@ -1562,7 +1566,6 @@ def _run_acp_episode(
                             interlude_d_evg,
                             interlude_manifest,
                             time_left_s,
-                            gate_turns_used,
                         )
                     return wm.should_trigger_verification(
                         interlude_manifest,
@@ -1592,6 +1595,11 @@ def _run_acp_episode(
                                 record for record in snapshot_meta["snapshotted_outputs"]
                                 if record["relpath"] not in deliverables
                             ]
+                            protected_inputs.extend(
+                                {"relpath": path, "link": entry}
+                                for path, entry in snapshot_meta["pre_turn2_entries"].items()
+                                if entry.startswith("link:")
+                            )
                         else:
                             covered = required == captured
                         if not covered:
@@ -1629,7 +1637,7 @@ def _run_acp_episode(
                     if d_evg_mode:
                         assert interlude_d_evg is not None
                         t2_prompt = d_evg.build_d_evg_repair_prompt(
-                            interlude_d_evg.get("findings") or []
+                            interlude_d_evg["repair_findings"]
                         )
                     else:
                         t2_prompt = wm.build_verification_prompt(

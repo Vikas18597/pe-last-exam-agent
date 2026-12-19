@@ -680,6 +680,9 @@ def _write_snapshot(
     for relpath in pre_turn2_entries:
         _relative_path(relpath, full_workspace=full_workspace)
     if full_workspace:
+        if any(kind not in ("file", "directory") and not kind.startswith(("link:0:", "link:1:"))
+               for kind in pre_turn2_entries.values()):
+            raise ValueError("Snapshot contains an unsupported workspace entry")
         remaining = snapshot.MAX_SNAPSHOT_TOTAL_BYTES
         paths = sorted(rel for rel, kind in pre_turn2_entries.items() if kind == "file")
     else:
@@ -696,7 +699,7 @@ def _write_snapshot(
         src = _regular_path(root, relative)
         dest = files_dir / relative
         if full_workspace:
-            data = snapshot._read_regular_bounded(
+            data, mode = snapshot._capture_regular(
                 src, min(snapshot.MAX_SNAPSHOT_FILE_BYTES, remaining)
             )
             target = dest.relative_to(snap_root) if anchor_fd is not None else dest
@@ -714,11 +717,14 @@ def _write_snapshot(
             shutil.copy2(src, dest)
             digest = _sha256_file(dest)
             size = dest.stat().st_size
-        snapshotted.append({
+        record = {
             "relpath": rel_p,
             "size_bytes": size,
             "sha256": digest,
-        })
+        }
+        if full_workspace:
+            record["mode"] = mode
+        snapshotted.append(record)
 
     meta = {
         "schema_version": SCHEMA_VERSION,
@@ -779,7 +785,11 @@ def _load_snapshot(
         raise ValueError("Full workspace rollback requires the episode snapshot receipt")
     paths = {_relative_path(rel, full_workspace=full_workspace): kind for rel, kind in pre.items()}
     if len(paths) != len(pre) or any(
-        kind not in ("file", "directory", "link", "junction", "special")
+        (not isinstance(kind, str) or not (
+            kind in ("file", "directory")
+            or (kind.startswith(("link:0:", "link:1:")) if full_workspace
+                else kind in ("link", "junction", "special"))
+        ))
         or (not full_workspace and kind in ("directory", "junction")
             and os.path.normcase(path.name) in PRUNE_DIRS)
         or any(parent.parts and paths.get(parent) != "directory" for parent in path.parents)
@@ -797,6 +807,8 @@ def _load_snapshot(
                 or type(item.get("size_bytes")) is not int):
             raise ValueError("Invalid snapshot output")
         if full_workspace:
+            if type(item.get("mode")) is not int or not 0 <= item["mode"] <= 0o7777:
+                raise ValueError("Invalid snapshot file mode")
             src = files_dir / relative
             digest, size = snapshot._sha256_regular(
                 src.relative_to(snap_root) if anchor_fd is not None else src,
@@ -873,7 +885,7 @@ def _restore_outputs(
     deleted_new_files: list[str] = []
     for rel_p, relative, kind in now:
         if relative not in paths or (
-            full_workspace and pre[rel_p] in ("directory", "file") and kind != pre[rel_p]
+            full_workspace and kind.partition(":")[0] != pre[rel_p].partition(":")[0]
         ):
             path = root / relative
             try:
@@ -896,7 +908,14 @@ def _restore_outputs(
                     snapshot._ensure_directory(root / _relative_path(rel, full_workspace=True))
                 except (OSError, ValueError):
                     failures.append(rel)
+        for rel, entry in sorted(pre.items()):
+            if entry.startswith("link:") and current.get(rel) != entry:
+                try:
+                    snapshot._restore_link(root / _relative_path(rel, full_workspace=True), entry)
+                except (OSError, ValueError):
+                    failures.append(rel)
 
+    records = {item["relpath"]: item for item in meta["snapshotted_outputs"]}
     restored_files: list[dict[str, Any]] = []
     for relative, (src, expected_sha) in restore.items():
         if relative in blocked:
@@ -905,11 +924,15 @@ def _restore_outputs(
         pending = None
         try:
             if full_workspace:
-                data = snapshot._read_regular_bounded(
-                    src.relative_to(snapshot_dir) if snapshot_dir is not None and anchor_fd is not None else src,
-                    snapshot.MAX_SNAPSHOT_FILE_BYTES, anchor_fd,
-                )
-                actual_sha = snapshot._restore_regular(dst, data, expected_sha)
+                record = records[relative.as_posix()]
+                if snapshot._regular_matches(dst, expected_sha, record["size_bytes"], record["mode"]):
+                    actual_sha = expected_sha
+                else:
+                    data = snapshot._read_regular_bounded(
+                        src.relative_to(snapshot_dir) if snapshot_dir is not None and anchor_fd is not None else src,
+                        snapshot.MAX_SNAPSHOT_FILE_BYTES, anchor_fd,
+                    )
+                    actual_sha = snapshot._restore_regular(dst, data, expected_sha, record["mode"])
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:

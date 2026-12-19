@@ -366,20 +366,25 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   inside the read-only [gate bridge](../harness/gate_bridge.py) and adds
   pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) OPC integrity, non-empty
   sheet/cell, formula-error (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
-  `#NUM!`, `#NULL!`), and placeholder checks. When defects are found and
+  `#NUM!`, `#NULL!`), and placeholder checks. Only concrete defects admit
+  repair; archives beyond the read limit are reported as unverified. When defects are found and
   remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
-  snapshots all regular workspace files, including hidden files outside `.git`.
+  snapshots regular file bytes and modes and records symlink targets, including
+  hidden workspace entries outside `.git`.
   It skips repair if capture fails or leaves too little time. It keeps at most
   one repair, and only if defects strictly decrease without regressing clean
-  deliverables or ZIP members, corrupting readable artifacts, removing or
-  emptying deliverables, leaving a workbook
+  deliverables, corrupting readable artifacts, dropping deliverables, ZIP
+  members or unresolved missing-file citations, emptying populated workbooks,
+  leaving a workbook
   unverified, or changing pre-repair inputs. The comparison uses full defect
   attribution, independent of the prompt display limit. On rejection it
-  restores captured bytes and directory shapes without following workspace
+  leaves matching files in place and restores changed bytes, modes, symlinks,
+  and directory shapes without following workspace
   symlinks in container file operations, then compares complete inventories.
   If evaluator cancellation prevents further file RPCs,
-  Stage-2 returns the pre-repair summary and logs `rollback=unattempted_cancelled`
-  instead of claiming restoration. D-EVG logs use reason codes and counts.
+  Stage-2 returns the pre-repair summary and logs whether rollback was
+  unattempted, interrupted, or completed but unverified instead of claiming
+  verified restoration. D-EVG logs use reason codes and counts.
 
 ## 7. Tasks and scoring
 

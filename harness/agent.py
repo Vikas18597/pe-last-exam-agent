@@ -242,7 +242,8 @@ class Agent:
             )
             return final
 
-        findings = list(before.get("findings") or [])
+        findings = before["findings"]
+        repair_findings = before["repair_findings"]
         checked_files = list(before.get("checked_files") or [])
         codes = sorted(
             {str(f).split(":", 1)[0].strip() for f in findings if str(f).strip()}
@@ -252,7 +253,7 @@ class Agent:
             f"findings={len(findings)} codes={','.join(codes) or 'none'}"
         )
         if (
-            not findings
+            not repair_findings
             or self.session.cancelled.is_set()
             or self._in_wrap_up()
         ):
@@ -285,8 +286,16 @@ class Agent:
         pre_repair_last_text = self.last_text
         pre_repair_session_final = self.session.final_message
 
-        repair_prompt = d_evg.build_d_evg_repair_prompt(findings)
+        repair_prompt = d_evg.build_d_evg_repair_prompt(repair_findings)
         messages.append({"role": "user", "content": repair_prompt})
+
+        cancel_status = "unattempted_cancelled"
+
+        def mark_rollback_mutation():
+            nonlocal cancel_status
+            if self.session.cancelled.is_set():
+                raise taskbridge.Cancelled()
+            cancel_status = "interrupted_cancelled"
 
         try:
             after_count = 0
@@ -294,7 +303,8 @@ class Agent:
             try:
                 repaired_final = await self._work(messages)
                 after = await self.gate_bridge.inspect_d_evg(
-                    self.session, input_snapshot, repaired_final
+                    self.session, input_snapshot,
+                    "\n".join([repaired_final, *before["missing_citations"]]),
                 )
                 after_count = after["total_findings"]
                 verdict = d_evg.compare_repair_outcome(before, after)
@@ -319,8 +329,12 @@ class Agent:
                     raise
                 except Exception:
                     post_paths = None
-                rb = await rollback_via_session(self.session, snap, post_paths, allowed_roots=roots)
+                rb = await rollback_via_session(
+                    self.session, snap, post_paths, allowed_roots=roots,
+                    on_mutation=mark_rollback_mutation,
+                )
                 if rb["rollback_complete"]:
+                    cancel_status = "completed_unverified_cancelled"
                     try:
                         remaining = await self.gate_bridge.list_workspace_files(self.session)
                         if remaining != inventory:
@@ -344,7 +358,7 @@ class Agent:
         except (taskbridge.Cancelled, asyncio.CancelledError):
             self.last_text = pre_repair_last_text
             self.session.final_message = pre_repair_session_final
-            await self.session.log("d_evg: accepted=false rollback=unattempted_cancelled")
+            await self.session.log(f"d_evg: accepted=false rollback={cancel_status}")
             raise
 
     async def _work(self, messages: list[dict[str, Any]]) -> str:

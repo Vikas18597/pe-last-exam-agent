@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-3 repair integrity and rollback).**
+**Last updated: 2026-12-19 (Wave 20 PR-3 repair scope and rollback fidelity).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -452,3 +452,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   regressions, shares the bounded archive bytes across verifier passes, and
   restores directory shapes through no-follow container file operations.
   ACP keeps D-EVG input templates out of public helper staging.
+- 2026-12-19: Wave 20 PR-3 review preserves missing citations and artifact
+  presence across repair, validates chart sheets and numeric cells, and
+  makes archive read-limit findings non-actionable. The shared rollback paths
+  preserve unchanged files and restore recorded modes and symlinks.
+  Stage-2 distinguishes cancellation before, during, and after rollback.

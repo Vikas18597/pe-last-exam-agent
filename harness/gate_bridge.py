@@ -52,7 +52,7 @@ def stat_entry(fp):
             _check_parents(path)
             st = path.lstat()
             kind = _stat_kind(st)
-            return [st.st_size, st.st_mtime_ns, fp, kind if full else kind == "file"]
+            return [st.st_size, st.st_mtime_ns, fp, _entry_record(path) if full else kind == "file"]
         st = os.stat(fp)
     except (FileNotFoundError, ValueError):
         if full:
@@ -270,38 +270,35 @@ def main():
     contents = {fp: base64.b64decode(b64) for fp, b64 in req["contents_b64"].items()}
     max_decompressed = req["max_decompressed_bytes"]
 
-    gate = {"__name__": "pre_exit_gate_memory"}
+    peg_mod = types.ModuleType("pre_exit_gate")
+    gate = vars(peg_mod)
     exec(compile(req["gate_source"], "pre_exit_gate.py", "exec"), gate)
-
-    paths = SimpleNamespace(**vars(posixpath))
-    paths.realpath = lambda fp: files[fp][2] if fp in files else posixpath.normpath(fp)
-    paths.isfile = lambda fp: fp in files and bool(files[fp][3])
-
-    def _stat(fp):
-        if fp not in files:
-            raise FileNotFoundError(fp)
-        return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
-
-    def _zip_open(fp, mode="r"):
-        return _BoundedZipFile(contents[fp], mode, max_decompressed)
-
-    gate["os"] = SimpleNamespace(path=paths, stat=_stat)
-    gate["_walk"] = lambda _roots: iter(walked)
-    gate["Path"] = lambda fp: SimpleNamespace(read_bytes=lambda: contents[fp])
-    gate["zipfile"] = SimpleNamespace(
-        **{
-            **vars(zipfile),
-            "ZipFile": _zip_open,
-        }
-    )
-
-    devg_ns = None
     if req["action"] == "inspect_d_evg":
-        peg_mod = types.ModuleType("pre_exit_gate")
-        exec(compile(req["gate_source"], "pre_exit_gate.py", "exec"), peg_mod.__dict__)
         sys.modules["pre_exit_gate"] = peg_mod
         devg_ns = {"__name__": "d_evg_memory"}
         exec(compile(req["d_evg_source"], "d_evg.py", "exec"), devg_ns)
+        limited = set(req["limited_archives"])
+
+        def read(path):
+            if path in limited:
+                raise devg_ns["_BoundedReadError"]("workspace read exceeds limits")
+            return contents[path]
+    else:
+        paths = SimpleNamespace(**vars(posixpath))
+        paths.realpath = lambda fp: files[fp][2] if fp in files else posixpath.normpath(fp)
+        paths.isfile = lambda fp: fp in files and bool(files[fp][3])
+
+        def _stat(fp):
+            if fp not in files:
+                raise FileNotFoundError(fp)
+            return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
+
+        gate["os"] = SimpleNamespace(path=paths, stat=_stat)
+        gate["_walk"] = lambda _roots: iter(walked)
+        gate["Path"] = lambda fp: SimpleNamespace(read_bytes=lambda: contents[fp])
+        gate["zipfile"] = SimpleNamespace(
+            **{**vars(zipfile), "ZipFile": lambda fp, mode="r": _BoundedZipFile(contents[fp], mode, max_decompressed)}
+        )
 
     _mem_hit = [False]
     mon = getattr(sys, "monitoring", None)
@@ -342,7 +339,7 @@ def main():
             result = gate["snapshot_workspace"](req["roots"])
         elif req["action"] == "inspect_d_evg":
             result = devg_ns["inspect_workspace_view"](
-                req["roots"], walked, files, contents.__getitem__,
+                req["roots"], walked, files, read,
                 req["input_snapshot"], req["final_reply"]
             )
         else:
@@ -428,7 +425,9 @@ def _is_valid_stat_info(info: Any, full: bool) -> bool:
         and info[0] >= 0
         and type(info[1]) is int
         and isinstance(info[2], str)
-        and (info[3] in ("file", "directory", "link", "junction", "special")
+        and ((isinstance(info[3], str) and
+              (info[3] in ("file", "directory", "link", "junction", "special")
+               or info[3].startswith(("link:0:", "link:1:"))))
              if full else isinstance(info[3], bool))
     )
 
@@ -724,12 +723,15 @@ class PreExitGateBridge:
         payload: dict[str, Any],
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
     ) -> dict[str, Any]:
-        cited = sorted({
+        is_d_evg = payload["action"] == "inspect_d_evg"
+        cited = list(dict.fromkeys(
             match.group(1).rstrip(".")
             for match in pre_exit_gate.CITED_RE.finditer(payload.get("final_reply", ""))
             if not pre_exit_gate._is_scratch(match.group(1).rstrip("."))
             and "/.../" not in match.group(1)
-        })
+        ))
+        if not is_d_evg:
+            cited.sort()
         deadline = asyncio.get_running_loop().time() + timeout_sec
         strict = payload["action"] == "inspect_d_evg" or payload.get("strict", False)
         walked, files = await self._collect_metadata(
@@ -742,16 +744,19 @@ class PreExitGateBridge:
         )
 
         contents_b64: dict[str, str] = {}
+        limited_archives = []
         total_read_bytes = 0
         previous = payload.get("input_snapshot", {}).get("files", {})
         snapshot = payload["action"] == "snapshot"
-        is_d_evg = payload["action"] == "inspect_d_evg"
         inspect_exts = (
             (".json", ".csv", ".tsv", ".zip", ".xlsx")
             if is_d_evg
             else (".json", ".csv", ".tsv", ".zip")
         )
-        for fp in dict.fromkeys([*walked, *cited]):
+        candidates = list(dict.fromkeys([*walked, *cited]))
+        if is_d_evg:
+            candidates.sort(key=lambda fp: posixpath.splitext(fp)[1].lower() == ".xlsx")
+        for fp in candidates:
             info = files.get(fp)
             if info is None or not info[3] or info[0] == 0:
                 continue
@@ -772,6 +777,9 @@ class PreExitGateBridge:
                 info[0] > MAX_FILE_READ_BYTES
                 or total_read_bytes + info[0] > MAX_TOTAL_GATE_BYTES
             ):
+                if is_d_evg and ext in (".zip", ".xlsx"):
+                    limited_archives.append(fp)
+                    continue
                 raise RuntimeError("pre_exit_gate file exceeds server memory budget")
             raw = await self._read_file_bounded(session, fp, info, deadline, timeout_sec, strict=strict)
             total_read_bytes += len(raw)
@@ -791,6 +799,7 @@ class PreExitGateBridge:
         }
         if is_d_evg:
             worker_request["d_evg_source"] = self._d_evg_source
+            worker_request["limited_archives"] = limited_archives
         return await self._run_worker(session, worker_request, deadline, timeout_sec)
 
     async def list_workspace_files(

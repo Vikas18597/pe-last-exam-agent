@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 import hashlib
 import inspect
@@ -105,13 +105,41 @@ def _open_regular(path: Path, anchor_fd=None):
 
 
 def _read_regular_bounded(path: Path, limit: int, anchor_fd=None) -> bytes:
+    return _capture_regular(path, limit, anchor_fd)[0]
+
+
+def _capture_regular(path: Path, limit: int, anchor_fd=None) -> tuple[bytes, int]:
     with _open_regular(path, anchor_fd) as handle:
-        if os.fstat(handle.fileno()).st_size > limit:
+        st = os.fstat(handle.fileno())
+        if st.st_size > limit:
             raise ValueError("file exceeds read bound")
         raw = handle.read(limit + 1)
         if len(raw) > limit:
             raise ValueError("file exceeds read bound")
-        return raw
+        return raw, stat.S_IMODE(st.st_mode)
+
+
+def _entry_record(path: Path) -> str:
+    with _parent_directory(path) as (name, fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISLNK(st.st_mode):
+            return _stat_kind(st)
+        is_dir = bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0))
+        return f"link:{int(is_dir)}:{os.readlink(name, dir_fd=fd)}"
+
+
+def _restore_link(path: Path, record: str):
+    _, is_dir, target = record.split(":", 2)
+    with _parent_directory(path) as (name, fd):
+        pending = _pending_name(path, uuid.uuid4().hex, fd)
+        os.symlink(target, pending, target_is_directory=is_dir == "1", dir_fd=fd)
+        try:
+            os.replace(pending, name, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            try:
+                os.unlink(pending, dir_fd=fd)
+            except FileNotFoundError:
+                pass
 
 
 def _ensure_directory(path: Path, anchor_fd=None):
@@ -126,6 +154,7 @@ def _ensure_directory(path: Path, anchor_fd=None):
 def _remove_entry(path: Path, kind: str):
     with _parent_directory(path) as (name, fd):
         try:
+            kind = kind.partition(":")[0]
             if _stat_kind(os.stat(name, dir_fd=fd, follow_symlinks=False)) != kind:
                 raise ValueError("workspace entry kind changed")
             if kind in ("directory", "junction"):
@@ -141,19 +170,24 @@ def _create_regular(name, fd):
     return os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb")
 
 
-def _replace_leaf(pending, name, fd, expected_sha, expected_size, identity=None):
+def _replace_leaf(pending, name, fd, expected_sha, expected_size, mode, identity=None):
     with _open_leaf(pending, fd) as handle:
         st = os.fstat(handle.fileno())
         if identity is not None and identity != [st.st_dev, st.st_ino]:
             raise ValueError("restore staging file changed")
         if st.st_size != expected_size or hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha:
             raise ValueError("restore bytes do not match snapshot")
+        if os.name != "nt":
+            os.fchmod(handle.fileno(), mode)
     if not os.path.samestat(st, os.stat(pending, dir_fd=fd, follow_symlinks=False)):
         raise ValueError("restore staging file changed")
+    if os.name == "nt" and stat.S_IMODE(st.st_mode) != mode:
+        os.chmod(pending, mode)
     os.replace(pending, name, src_dir_fd=fd, dst_dir_fd=fd)
     with _open_leaf(name, fd) as handle:
-        if os.fstat(handle.fileno()).st_size != expected_size:
-            raise ValueError("restored file size changed")
+        st = os.fstat(handle.fileno())
+        if st.st_size != expected_size or stat.S_IMODE(st.st_mode) != mode:
+            raise ValueError("restored file size or mode changed")
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
@@ -162,14 +196,32 @@ def _pending_name(path: Path, token: str, fd):
     return name if fd is not None else path.with_name(name)
 
 
-def _restore_regular(path: Path, data: bytes, expected_sha: str) -> str:
+def _regular_matches(path: Path, expected_sha: str, size: int, mode: int) -> bool:
+    try:
+        with _open_regular(path) as handle:
+            st = os.fstat(handle.fileno())
+            if st.st_size != size or stat.S_IMODE(st.st_mode) != mode:
+                return False
+            digest = hashlib.sha256()
+            remaining = size
+            while chunk := handle.read(min(65536, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    return False
+                digest.update(chunk)
+            return remaining == 0 and digest.hexdigest() == expected_sha
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+def _restore_regular(path: Path, data: bytes, expected_sha: str, mode: int) -> str:
     with _parent_directory(path) as (name, fd):
         pending = _pending_name(path, uuid.uuid4().hex, fd)
         handle = _create_regular(pending, fd)
         try:
             with handle:
                 handle.write(data)
-            return _replace_leaf(pending, name, fd, expected_sha, len(data))
+            return _replace_leaf(pending, name, fd, expected_sha, len(data), mode)
         finally:
             try:
                 os.unlink(pending, dir_fd=fd)
@@ -179,7 +231,7 @@ def _restore_regular(path: Path, data: bytes, expected_sha: str) -> str:
 
 _PATH_SCRIPT = "import os, stat\nfrom pathlib import Path\nfrom contextlib import contextmanager\n" + "\n".join(
     inspect.getsource(fn)
-    for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf, _open_regular)
+    for fn in (_stat_kind, _entry_kind, _check_parents, _parent_directory, _open_leaf, _open_regular, _entry_record)
 )
 
 
@@ -268,7 +320,7 @@ def _walk_inventory(root: Path) -> dict[str, str]:
         for child in sorted(current.iterdir(), key=lambda p: p.name):
             if os.path.normcase(child.name) == ".git":
                 continue
-            kind = _entry_kind(child)
+            kind = _entry_record(child)
             rel = child.relative_to(root).as_posix()
             records[rel] = kind
             if kind == "directory":
@@ -338,15 +390,19 @@ async def snapshot_via_session(
         normalized_paths = {_validate_posix_session_path(p, allowed_roots) for p in paths}
         inventory = {_validate_posix_session_path(p, allowed_roots): kind
                      for p, kind in pre_repair_inventory.items()}
+        if any(kind not in ("file", "directory") and not kind.startswith(("link:0:", "link:1:"))
+               for kind in inventory.values()):
+            raise ValueError("snapshot contains an unsupported workspace entry")
         if normalized_paths != {p for p, kind in inventory.items() if kind == "file"}:
             raise ValueError("snapshot inventory is incomplete")
         for fp in sorted(normalized_paths):
-            data = await _session_read(session, fp, min(max_file_bytes, max_total_bytes - total_bytes))
+            data, mode = await _session_read(session, fp, min(max_file_bytes, max_total_bytes - total_bytes))
             total_bytes += len(data)
             files[fp] = {
                 "data": data,
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "size_bytes": len(data),
+                "mode": mode,
             }
     except Exception as exc:
         if _is_cancelled_exc(exc):
@@ -364,7 +420,8 @@ async def snapshot_via_session(
 
 _SESSION_FILES = _PATH_SCRIPT + "\nimport base64, hashlib, json, sys, uuid\n" + "\n".join(
     inspect.getsource(fn)
-    for fn in (_ensure_directory, _remove_entry, _create_regular, _replace_leaf, _pending_name)
+    for fn in (_ensure_directory, _remove_entry, _create_regular, _replace_leaf, _pending_name,
+               _regular_matches, _restore_link)
 ) + """
 req = json.loads(sys.argv[1])
 if req["op"] == "unlink":
@@ -381,6 +438,13 @@ else:
     if req["op"] == "mkdir":
         _ensure_directory(path)
         print("{}")
+    elif req["op"] == "link":
+        print(json.dumps({"entry": _entry_record(path)}))
+    elif req["op"] == "restore_link":
+        _restore_link(path, req["entry"])
+        print("{}")
+    elif req["op"] == "matches":
+        print(json.dumps({"matches": _regular_matches(path, req["sha256"], req["size"], req["mode"])}))
     elif req["op"] == "read":
         with _open_regular(path) as handle:
             st = os.fstat(handle.fileno())
@@ -389,9 +453,9 @@ else:
             handle.seek(req["offset"])
             raw = handle.read(req["length"])
             current = os.fstat(handle.fileno())
-            identity = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino]
+            identity = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode)]
             if identity != [current.st_size, current.st_mtime_ns, current.st_ctime_ns,
-                            current.st_dev, current.st_ino]:
+                            current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)]:
                 raise ValueError("file changed during read")
             print(json.dumps({"identity": identity, "data": base64.b64encode(raw).decode("ascii")}))
     else:
@@ -409,7 +473,7 @@ else:
                     handle.write(base64.b64decode(req["data"], validate=True))
                 print(json.dumps({"identity": identity}))
             elif req["op"] == "finish":
-                actual = _replace_leaf(pending, name, fd, req["sha256"], req["size"], req["identity"])
+                actual = _replace_leaf(pending, name, fd, req["sha256"], req["size"], req["mode"], req["identity"])
                 print(json.dumps({"sha256": actual}))
             elif req["op"] == "discard":
                 try:
@@ -439,7 +503,7 @@ async def _session_file_command(session: Any, request: dict[str, Any]) -> dict[s
     return result
 
 
-async def _session_read(session: Any, path: str, limit: int) -> bytes:
+async def _session_read(session: Any, path: str, limit: int) -> tuple[bytes, int]:
     identity = None
     data = bytearray()
     while True:
@@ -457,14 +521,23 @@ async def _session_read(session: Any, path: str, limit: int) -> bytes:
             raise ValueError("incomplete snapshot read")
         data.extend(chunk)
         if len(data) == size:
-            return bytes(data)
+            return bytes(data), current[5]
 
 
 async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bool:
     try:
         for path in snapshot_record["files"].keys() - set(deliverables):
             record = snapshot_record["files"][path]
-            if await _session_read(session, path, record["size_bytes"]) != record["data"]:
+            match = await _session_file_command(session, {
+                "op": "matches", "path": path, "sha256": record["sha256"],
+                "size": record["size_bytes"], "mode": record["mode"],
+            })
+            if match["matches"] is not True:
+                return False
+        for path, entry in snapshot_record["pre_repair_inventory"].items():
+            if entry.startswith("link:") and (
+                await _session_file_command(session, {"op": "link", "path": path})
+            )["entry"] != entry:
                 return False
     except Exception as exc:
         if _is_cancelled_exc(exc):
@@ -479,6 +552,7 @@ async def rollback_via_session(
     post_repair_paths: Mapping[str, str] | None,
     *,
     allowed_roots: Sequence[str],
+    on_mutation: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Restores exact pre-repair bytes and workspace directory shapes."""
     if (
@@ -497,6 +571,11 @@ async def rollback_via_session(
     snap_files: dict[str, dict[str, Any]] = snapshot_record["files"]
     pre_inventory = snapshot_record["pre_repair_inventory"]
 
+    async def mutate(request):
+        if on_mutation is not None:
+            on_mutation()
+        return await _session_file_command(session, request)
+
     failures: list[str] = []
     if post_repair_paths is None:
         failures.append("post_repair_inventory_unavailable")
@@ -510,7 +589,7 @@ async def rollback_via_session(
             failures.append(str(raw_p))
             continue
         old_kind = pre_inventory.get(norm)
-        if old_kind is None or (old_kind in ("directory", "file") and kind != old_kind):
+        if old_kind is None or kind.partition(":")[0] != old_kind.partition(":")[0]:
             new_paths[norm] = kind
 
     batches: list[dict[str, str]] = []
@@ -527,7 +606,7 @@ async def rollback_via_session(
         batches.append(batch)
     for batch in batches:
         try:
-            receipt = await _session_file_command(session, {"op": "unlink", "entries": batch})
+            receipt = await mutate({"op": "unlink", "entries": batch})
             removed = receipt["removed"]
             if not isinstance(removed, list) or not set(removed) <= set(batch):
                 raise ValueError("invalid cleanup receipt")
@@ -542,7 +621,17 @@ async def rollback_via_session(
         if kind == "directory" and (post_repair_paths or {}).get(path) != kind:
             try:
                 _validate_posix_session_path(path, allowed_roots)
-                await _session_file_command(session, {"op": "mkdir", "path": path})
+                await mutate({"op": "mkdir", "path": path})
+            except Exception as exc:
+                if _is_cancelled_exc(exc):
+                    raise
+                failures.append(path)
+
+    for path, entry in sorted(pre_inventory.items()):
+        if entry.startswith("link:") and (post_repair_paths or {}).get(path) != entry:
+            try:
+                _validate_posix_session_path(path, allowed_roots)
+                await mutate({"op": "restore_link", "path": path, "entry": entry})
             except Exception as exc:
                 if _is_cancelled_exc(exc):
                     raise
@@ -560,18 +649,23 @@ async def rollback_via_session(
         pending = False
         try:
             _validate_posix_session_path(fp, allowed_roots)
-            for offset in range(0, max(1, len(raw_bytes)), _SESSION_CHUNK_BYTES):
-                pending = True
-                written = await _session_file_command(session, {
-                    **request, "op": "write", "offset": offset,
-                    "data": base64.b64encode(raw_bytes[offset:offset + _SESSION_CHUNK_BYTES]).decode("ascii"),
-                })
-                request["identity"] = written["identity"]
-            receipt = await _session_file_command(session, {
-                **request, "op": "finish", "sha256": expected_sha, "size": expected_size,
+            expected = {"sha256": expected_sha, "size": expected_size, "mode": entry["mode"]}
+            match = await _session_file_command(session, {
+                **expected, "op": "matches", "path": fp,
             })
-            pending = False
-            actual_sha = receipt["sha256"]
+            if match["matches"] is True:
+                actual_sha = expected_sha
+            else:
+                for offset in range(0, max(1, len(raw_bytes)), _SESSION_CHUNK_BYTES):
+                    pending = True
+                    written = await mutate({
+                        **request, "op": "write", "offset": offset,
+                        "data": base64.b64encode(raw_bytes[offset:offset + _SESSION_CHUNK_BYTES]).decode("ascii"),
+                    })
+                    request["identity"] = written["identity"]
+                receipt = await mutate({**request, **expected, "op": "finish"})
+                pending = False
+                actual_sha = receipt["sha256"]
             if actual_sha != expected_sha:
                 failures.append(fp)
         except Exception as exc:
@@ -580,7 +674,7 @@ async def rollback_via_session(
             failures.append(fp)
             if pending:
                 try:
-                    await _session_file_command(session, {**request, "op": "discard"})
+                    await mutate({**request, "op": "discard"})
                 except Exception as cleanup_exc:
                     if _is_cancelled_exc(cleanup_exc):
                         raise
