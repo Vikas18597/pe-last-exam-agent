@@ -272,7 +272,8 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     helpers = {name: base64.b64decode(encoded) for name, encoded in d['helpers'].items()}
     for name, content in helpers.items():
         (stage / name).write_bytes(content)
-        install(stage, target / name, content)
+        if name not in ('d_evg.py', 'snapshot.py'):
+            install(stage, target / name, content)
     install(stage, target / '.fm_tool_calls', b'0\n')
     sys.path.insert(0, tmp)
     import readiness_check_v15a as rc_mod
@@ -307,7 +308,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
         import d_evg as d_evg_mod
         try:
             d_evg_init = d_evg_mod.snapshot_workspace([str(root)])
-        except d_evg_mod._BoundedReadError:
+        except Exception:
             d_evg_init = None
         d_evg_init_bytes = (json.dumps(d_evg_init) + '\n').encode('utf-8')
         out['d_evg_initial_snapshot_b64'] = base64.b64encode(d_evg_init_bytes).decode('ascii')
@@ -354,7 +355,8 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
     for name, encoded in d['helpers'].items():
         expected = base64.b64decode(encoded)
         (stage / name).write_bytes(expected)
-        if (action != 'cleanup' and name != '.fm_d_evg_initial_snapshot.json'
+        if (action != 'cleanup'
+                and name not in ('d_evg.py', 'snapshot.py', '.fm_d_evg_initial_snapshot.json')
                 and not matches(target / name, expected)):
             install(stage, target / name, expected)
     sys.path.insert(0, tmp)
@@ -1730,6 +1732,7 @@ def _run_acp_episode(
                                         after_manifest,
                                         after_readiness,
                                         turn2_status=turn2_status,
+                                        byte_shrink_veto=False,
                                     )
                                     post_valid = wm_ok
                                     post_valid_reason = (

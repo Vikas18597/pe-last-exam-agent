@@ -979,6 +979,7 @@ def validate_post_turn2(
     readiness_result: dict[str, Any] | None,
     *,
     turn2_status: str = "ok",
+    byte_shrink_veto: bool = True,
 ) -> tuple[bool, str]:
     """Validate Turn-2 outputs; returns (False, reason) to trigger auto-rollback on regression."""
     if turn2_status != "ok":
@@ -1009,7 +1010,7 @@ def validate_post_turn2(
         a_size = int(a_rec.get("size_bytes") or 0)
         if b_size > 0 and a_size == 0:
             return False, f"output_emptied:{rel_p}"
-        if b_size > 0 and a_size / b_size < DESTRUCTIVE_SHRINK_RATIO:
+        if byte_shrink_veto and b_size > 0 and a_size / b_size < DESTRUCTIVE_SHRINK_RATIO:
             return False, f"destructive_byte_shrinkage:{rel_p}({b_size}->{a_size})"
 
         b_meta = b_rec.get("metadata")

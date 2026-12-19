@@ -381,12 +381,14 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   It skips repair if capture fails, the
   [visible files or absent citations change](../harness/d_evg.py), or too little
   time remains. It keeps at most
-  one repair, and only if defects strictly decrease without regressing clean
+  one repair, and only if concrete defects strictly decrease (restored read
+  coverage is not progress) without regressing clean
   deliverables, corrupting readable artifacts, dropping deliverables, ZIP
   members or corrupting their previously readable bytes, dropping unresolved
   missing-file citations, emptying populated workbooks,
   leaving an artifact unverified, or changing pre-repair inputs, including
-  empty directories. Reinspection includes exact paths and explicit
+  empty directories and unchanged inputs inspected only because a summary cited
+  them. Reinspection includes exact paths and explicit
   `archive.zip::member` references from both summaries, distinguishing unreadable
   archives from confirmed missing members. The comparison uses exact defect
   locations and occurrence counts, independent of the prompt display limit. On rejection it

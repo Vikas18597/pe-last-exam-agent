@@ -115,18 +115,13 @@ class _BoundedZipFile(zipfile.ZipFile):
             self.close()
             raise zipfile.BadZipFile("duplicate member or unsupported compression")
 
-    def check_member(self, info: zipfile.ZipInfo) -> None:
+    def check_member(self, info: zipfile.ZipInfo, budget: list[int] | None = None) -> None:
         with self.open(info) as handle:
-            while handle.read(_READ_CHUNK_BYTES):
-                pass
-
-    def testzip(self):
-        for info in self.infolist():
-            try:
-                self.check_member(info)
-            except _ZIP_ERRORS:
-                return info.filename
-        return None
+            while chunk := handle.read(_READ_CHUNK_BYTES):
+                if budget is not None:
+                    if len(chunk) > budget[0]:
+                        raise _BoundedReadError("archive expansion budget exhausted")
+                    budget[0] -= len(chunk)
 
 
 class _SpreadsheetXML(ET.TreeBuilder):
@@ -138,14 +133,14 @@ def _read_zip_member_bounded(
     zf: zipfile.ZipFile,
     member: str | zipfile.ZipInfo,
     max_member_bytes: int,
-    budget: list[int],
+    *budgets: list[int],
 ) -> bytes:
     info = zf.getinfo(member) if isinstance(member, str) else member
     if info.file_size > max_member_bytes:
         raise _BoundedReadError(
             f"member {info.filename} exceeds XML byte limit ({info.file_size} > {max_member_bytes})"
         )
-    if info.file_size > budget[0]:
+    if any(info.file_size > budget[0] for budget in budgets):
         raise _BoundedReadError(
             f"workbook exceeds total XML byte limit while reading {info.filename}"
         )
@@ -159,11 +154,12 @@ def _read_zip_member_bounded(
                 raise _BoundedReadError(
                     f"member {info.filename} decompressed past XML byte limit"
                 )
-            if len(chunk) > budget[0]:
+            if any(len(chunk) > budget[0] for budget in budgets):
                 raise _BoundedReadError(
                     f"workbook decompressed past total XML byte limit on {info.filename}"
                 )
-            budget[0] -= len(chunk)
+            for budget in budgets:
+                budget[0] -= len(chunk)
             buf.extend(chunk)
     return bytes(buf)
 
@@ -267,7 +263,7 @@ def inspect_xlsx_bytes(raw: bytes, label: str) -> list[str]:
     return sorted({text for text, _ in _xlsx_issues(raw, label)})
 
 
-def _xlsx_issues(raw: bytes, label: str):
+def _xlsx_issues(raw: bytes, label: str, expansion: list[int] | None = None):
     """Pure-stdlib bounded ``.xlsx`` integrity and formula-error check."""
     if len(raw) > MAX_XLSX_BYTES:
         return [(f"UNVERIFIED_XLSX: {label} (file exceeds {MAX_XLSX_BYTES} byte limit)",
@@ -277,14 +273,18 @@ def _xlsx_issues(raw: bytes, label: str):
 
     findings: list[str] = []
     budget = [MAX_XLSX_TOTAL_XML_BYTES]
+    if expansion is None:
+        expansion = [MAX_DECOMPRESSED_BYTES]
+    verified = set()
 
     try:
         with _BoundedZipFile(raw) as zf:
             def read_xml(part: str) -> ET.Element:
-                return ET.fromstring(
-                    _read_zip_member_bounded(zf, part, MAX_XLSX_MEMBER_XML_BYTES, budget),
-                    parser=ET.XMLParser(target=_SpreadsheetXML()),
+                data = _read_zip_member_bounded(
+                    zf, part, MAX_XLSX_MEMBER_XML_BYTES, budget, expansion,
                 )
+                verified.add(zf.getinfo(part).filename)
+                return ET.fromstring(data, parser=ET.XMLParser(target=_SpreadsheetXML()))
 
             types = read_xml("[Content_Types].xml")
             if types.tag != _OPC_CT + "Types":
@@ -334,6 +334,8 @@ def _xlsx_issues(raw: bytes, label: str):
             if wb_root.tag != ns + "workbook" or ns not in _SHEETS:
                 raise ValueError("invalid workbook part")
             rel_ns = _SHEETS[ns]
+            if len(wb_root.findall(ns + "sheets")) != 1:
+                raise ValueError("workbook must have exactly one sheets container")
             sheets = wb_root.findall(f"{ns}sheets/{ns}sheet")
             if len(sheets) > MAX_XLSX_SHEETS:
                 raise _BoundedReadError("sheet limit exceeded")
@@ -394,7 +396,7 @@ def _xlsx_issues(raw: bytes, label: str):
                     raise ValueError("invalid sheet part")
                 if kind == "chartsheet":
                     continue
-                if ws_root.find(ns + "sheetData") is None:
+                if len(ws_root.findall(ns + "sheetData")) != 1:
                     raise ValueError("invalid worksheet part")
 
                 row_num = 0
@@ -458,8 +460,15 @@ def _xlsx_issues(raw: bytes, label: str):
                                 ("XLSX_DEFECT", sname, cell_ref, issue),
                             ))
 
-            if zf.testzip() is not None:
-                raise zipfile.BadZipFile("CRC error")
+            for info in zf.infolist():
+                if info.filename in verified:
+                    continue
+                try:
+                    zf.check_member(info, expansion)
+                except _BoundedReadError:
+                    raise
+                except _ZIP_ERRORS:
+                    raise zipfile.BadZipFile("CRC error") from None
             if total_populated_cells == 0:
                 findings.append((f"EMPTY_XLSX: {label}", ("EMPTY_XLSX",)))
     except _BoundedReadError as exc:
@@ -547,12 +556,12 @@ def _csv_issues(raw, label, delimiter, templates):
                 f"CSV_DEFECT: {label} (ragged row {row_index}: {len(row)} cols != {len(header)})",
                 ("CSV_RAGGED", row_index, len(row), len(header)),
             ))
-            break
         for column, cell in enumerate(row):
             if cell.strip().lower() in PLACEHOLDERS:
+                name = header[column] if column < len(header) else ""
                 findings.append((
-                    f"CSV_DEFECT: {label} (placeholder/NaN at row {row_index} col {header[column] or column})",
-                    ("CSV_PLACEHOLDER", row_index, column, header[column]),
+                    f"CSV_DEFECT: {label} (placeholder/NaN at row {row_index} col {name or column})",
+                    ("CSV_PLACEHOLDER", row_index, column, name),
                 ))
     if templates:
         match = pre_exit_gate._match_tmpl(set(header), label, {k: set(v) for k, v in templates.items()})
@@ -588,7 +597,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
                 if visible and info.file_size and (structured or ext == ".xlsx"):
                     data = _read_zip_member_bounded(zf, info, workspace_file_read_limit(name), budget)
                 else:
-                    zf.check_member(info)
+                    zf.check_member(info, budget)
                     data = b""
             except _BoundedReadError:
                 raise
@@ -608,7 +617,7 @@ def _inspect_zip_members(raw, path, templates, track_workbook):
             elif structured:
                 issues, invalid = _structured_issues(data, label, ext, templates)
             elif ext == ".xlsx":
-                issues = _xlsx_issues(data, label)
+                issues = _xlsx_issues(data, label, budget)
                 track_workbook(path, name, issues)
                 invalid = any(identity[0] in ("INVALID_XLSX", "UNVERIFIED_XLSX") for _, identity in issues)
             else:
@@ -744,13 +753,15 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         {**vars(pre_exit_gate), **overrides},
     )
     base = frozen(roots, input_snapshot, "")
-    sizes = {path: files[path][0] for path in base["checked_files"]}
+    deliverables = sorted(base["checked_files"])
+    sizes = {path: files[path][0] for path in deliverables}
     direct_citations = {path for path, member in citations if not member}
     checked = sizes.keys() | direct_citations
     sizes.update({path: files[path][0] for path, member in citations
                   if path in files and (member or not files[path][0])})
     display = set()
     defects = Counter()
+    unverified = 0
     defective_files = set()
     templates = input_snapshot.get("templates") or {}
     incomplete = False
@@ -764,10 +775,13 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
     populated_workbooks = []
 
     def record(path, member, text, identity):
-        nonlocal incomplete
+        nonlocal incomplete, unverified
         display.add(text)
-        incomplete |= identity[0].startswith("UNVERIFIED_")
-        defects[json.dumps((path, member, identity))] += 1
+        if identity[0].startswith("UNVERIFIED_"):
+            incomplete = True
+            unverified += 1
+        else:
+            defects[json.dumps((path, member, identity))] += 1
         if path is not None:
             defective_files.add(path)
 
@@ -850,8 +864,8 @@ def inspect_workspace_view(roots, walked, files, read, input_snapshot, final_rep
         "findings": display[:MAX_FINDINGS],
         "repair_findings": [f for f in display if not f.startswith("UNVERIFIED_")][:MAX_FINDINGS],
         "defect_counts": dict(defects),
-        "total_findings": sum(defects.values()),
-        "checked_files": sorted(sizes),
+        "total_findings": sum(defects.values()) + unverified,
+        "checked_files": deliverables,
         "file_sizes": sizes,
         "file_sha256": hashes,
         "defective_files": sorted(defective_files),
@@ -941,6 +955,8 @@ def compare_repair_outcome(
     emptied_workbooks = {tuple(book) for book in before_result.get("populated_workbooks", ())} & {
         tuple(book) for book in after_result.get("empty_workbooks", ())
     }
+    before_defects = Counter(before_result.get("defect_counts", {}))
+    after_defects = Counter(after_result.get("defect_counts", {}))
     accepted = False
     if before_result.get("gate_error") or after_result.get("gate_error"):
         reason = "post_repair_gate_error"
@@ -954,13 +970,13 @@ def compare_repair_outcome(
         reason = "regression_on_clean_file"
     elif invalidated or member_regressions or emptied_workbooks:
         reason = "deliverable_integrity_regression"
-    elif not Counter(after_result["defect_counts"]) <= Counter(before_result["defect_counts"]):
+    elif not after_defects <= before_defects:
         reason = "new_defects_introduced"
-    elif after_count >= before_count:
+    elif after_defects.total() >= before_defects.total():
         reason = "zero_progress"
     else:
         accepted = True
-        reason = "all_defects_resolved" if after_count == 0 else "strict_improvement"
+        reason = "all_defects_resolved" if not after_defects.total() else "strict_improvement"
     return {
         "accepted": accepted,
         "should_rollback": not accepted,

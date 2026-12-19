@@ -45,7 +45,8 @@ snapshot the workspace or run Turn 2 unless the caller opts in with:
   `D-EVG` during the read-only interlude, triggers at most one bounded Turn-2
   repair when concrete defects exist and remaining time is at least 180 s,
   validates post-Turn-2 outcomes with both `d_evg.compare_repair_outcome` and
-  `validate_post_turn2`, rolls back byte-for-byte on rejection, and records a
+  `validate_post_turn2` (without its legacy byte-shrink veto, as in Stage-2),
+  rolls back byte-for-byte on rejection, and records a
   `d_evg` block with counts, booleans, and reason codes (no paths or cell content).
   Partial improvements must pass the same readiness check as complete repairs.
 
@@ -55,7 +56,10 @@ post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
 atomically replaces missing or changed files without writing through symlinks.
 Checks use `python3 -I` and freshly staged backup files rather than importing
 from the public `/tmp` paths. Backup bytes are not included in receipts.
-D-EVG's input-template metadata is staged privately only for D-EVG inspection, and its manifests
+D-EVG's input-template metadata and its `d_evg.py` and `snapshot.py` helpers are staged
+privately only for D-EVG checks and are never installed at public `/tmp` paths. If the
+initial D-EVG template snapshot fails, Turn 1 still runs and D-EVG reports
+`snapshot_unavailable`. Its manifests
 leave workbook parsing to the bounded shared verifier.
 
 ### Snapshot and rollback

@@ -584,6 +584,37 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(f.startswith("UNVERIFIED_STRUCTURED_INPUT:") for f in result["findings"]))
             self.assertTrue(any("#DIV/0!" in f for f in result["findings"]))
 
+    async def test_restored_read_coverage_is_not_repair_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+            (root / "results.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            session, bridge = _DiskSession(root), PreExitGateBridge()
+            original = bridge._read_file_bounded
+
+            async def fail_stage2(session, path, *args, **kwargs):
+                if path.endswith("results.csv"):
+                    raise OSError("read failed")
+                return await original(session, path, *args, **kwargs)
+
+            read_local = snapshot_helpers._read_regular_bounded
+
+            def fail_local(leaf, *args, **kwargs):
+                if Path(leaf).name == "results.csv":
+                    raise OSError("read failed")
+                return read_local(leaf, *args, **kwargs)
+
+            with patch.object(bridge, "_read_file_bounded", side_effect=fail_stage2):
+                stage2 = await bridge.inspect_d_evg(session, {}, "")
+            with patch.object(snapshot_helpers, "_read_regular_bounded", side_effect=fail_local):
+                local = d_evg.inspect_deliverables_extended([str(root)])
+            stage2_after = await bridge.inspect_d_evg(session, {}, "")
+            local_after = d_evg.inspect_deliverables_extended([str(root)])
+            for before, after in ((stage2, stage2_after), (local, local_after)):
+                self.assertTrue(before["inspection_incomplete"])
+                self.assertFalse(after["inspection_incomplete"])
+                self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"], "zero_progress")
+
     async def test_explicit_archive_citation_checks_the_named_member(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -599,7 +630,8 @@ class SnapshotSessionTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(after["findings"],
                              ["MISSING_OR_EMPTY: /app/bundle.zip::Missing Report.xlsx"])
-            self.assertIn("/app/bundle.zip", after["checked_files"])
+            self.assertIn("/app/bundle.zip", after["file_sizes"])
+            self.assertNotIn("/app/bundle.zip", after["checked_files"])
             dotted = "Included `/app/bundle.zip::Final Report.xlsx.`"
             self.assertEqual((await bridge.inspect_d_evg(session, snapshot, dotted))["findings"],
                              ["MISSING_OR_EMPTY: /app/bundle.zip::Final Report.xlsx."])
@@ -1201,6 +1233,68 @@ class DEvgUnitTests(unittest.TestCase):
             self.assertEqual(result["findings"], [])
             self.assertEqual(len(result["checked_files"]), 2)
 
+    def test_ragged_csv_row_does_not_hide_later_defects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calc, results = root / "calc.xlsx", root / "results.csv"
+            calc.write_bytes(_div0_xlsx_bytes())
+            results.write_text("a,b\n1\n3,4\n", encoding="utf-8")
+            before = d_evg.inspect_deliverables_extended([str(root)])
+            calc.write_bytes(_valid_xlsx_bytes())
+            results.write_text("a,b\n1\n3,TODO\n", encoding="utf-8")
+            after = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertTrue(any("placeholder/NaN at row 3" in f for f in after["findings"]))
+            self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"], "new_defects_introduced")
+
+    def test_duplicate_spreadsheet_containers_are_invalid(self) -> None:
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        dup_sheets = _build_xlsx_bytes([("S1", [[{"v": "1"}]])], workbook_xml_override=(
+            f'<workbook xmlns="{main}" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets><sheets/></workbook>'
+        ))
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(_valid_xlsx_bytes())) as source, zipfile.ZipFile(out, "w") as target:
+            for name in source.namelist():
+                body = source.read(name)
+                if name == "xl/worksheets/sheet1.xml":
+                    body = (f'<worksheet xmlns="{main}"><sheetData><row r="1"><c r="A1"><v>1</v></c>'
+                            '</row></sheetData><sheetData/></worksheet>').encode()
+                target.writestr(name, body)
+        dup_sheet_data = out.getvalue()
+        for raw in (dup_sheets, dup_sheet_data):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.assertTrue(d_evg.inspect_xlsx_bytes(raw, "book.xlsx")[0].startswith("INVALID_XLSX:"))
+                (root / "direct.xlsx").write_bytes(_div0_xlsx_bytes())
+                with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                    archive.writestr("nested.xlsx", _div0_xlsx_bytes())
+                before = d_evg.inspect_deliverables_extended([str(root)])
+                (root / "direct.xlsx").write_bytes(raw)
+                with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                    archive.writestr("nested.xlsx", raw)
+                after = d_evg.inspect_deliverables_extended([str(root)])
+                self.assertEqual(len(after["findings"]), 2)
+                self.assertTrue(all(f.startswith("INVALID_XLSX:") for f in after["findings"]))
+                self.assertEqual(d_evg.compare_repair_outcome(before, after)["reason"],
+                                 "deliverable_integrity_regression")
+
+    def test_nested_workbook_expansion_shares_the_archive_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
+            book = _build_xlsx_bytes([("S", [[{"t": "inlineStr", "is": "x" * 200_000}]])])
+            with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                for index in range(5):
+                    archive.writestr(f"book{index}.xlsx", book)
+            with patch.object(d_evg, "MAX_DECOMPRESSED_BYTES", 300_000):
+                result = d_evg.inspect_deliverables_extended([str(root)])
+            self.assertIsNone(result["gate_error"])
+            self.assertTrue(result["inspection_incomplete"])
+            self.assertTrue(any(f.startswith("UNVERIFIED_") and "bundle.zip" in f for f in result["findings"]))
+            self.assertEqual(len(result["repair_findings"]), 1)
+            self.assertIn("#DIV/0!", result["repair_findings"][0])
+
     def test_valid_xlsx_passes_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1629,6 +1723,54 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 if remove_input:
                     self.assertTrue(any("reason=pre_existing_input_changed" in line for line in evaluator.logs),
                                     evaluator.logs)
+
+    async def test_cited_unchanged_inputs_stay_protected(self) -> None:
+        def zipped(text):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                archive.writestr("data.csv", text)
+            return buf.getvalue()
+
+        for kind in ("archive", "empty_file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if kind == "archive":
+                    name, cited, changed = "bundle.zip", "/app/bundle.zip::data.csv", zipped("a,b\n9,9\n")
+                    (root / name).write_bytes(zipped("a,b\n1,2\n"))
+                else:
+                    name, changed = "notes.csv", b"a,b\n9,9\n"
+                    cited = f"/app/{name}"
+                    (root / name).write_bytes(b"")
+                input_bytes = (root / name).read_bytes()
+                broken, fixed = _div0_xlsx_bytes(), _valid_xlsx_bytes()
+                original = f"Wrote /app/calc.xlsx from `{cited}`"
+
+                def write(call_id, path, data):
+                    return (call_id, "bash", {"command": f"WRITE_B64 {path} "
+                                              + base64.b64encode(data).decode("ascii")})
+
+                client = ScriptedModelClient([
+                    make_tool_reply([write("solve", "/app/calc.xlsx", broken)]),
+                    make_text_reply(original),
+                    make_tool_reply([write("repair", "/app/calc.xlsx", fixed),
+                                     write("input", f"/app/{name}", changed)]),
+                    make_text_reply("Fixed the formula"),
+                ])
+                server, url = await _start_serve_ws(
+                    client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+                )
+                try:
+                    evaluator = _WorkspaceMockEvaluator(root)
+                    done = await evaluator.run_task(url, "Build calc")
+                finally:
+                    server.close()
+                    await server.wait_closed()
+                self.assertEqual(len(client.requests), 4)
+                self.assertEqual(done["final_message"], original, evaluator.logs)
+                self.assertEqual((root / "calc.xlsx").read_bytes(), broken)
+                self.assertEqual((root / name).read_bytes(), input_bytes)
+                self.assertTrue(any("reason=pre_existing_input_changed" in line for line in evaluator.logs),
+                                evaluator.logs)
 
     async def test_repair_skipped_when_deliverable_changes_before_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2298,12 +2440,14 @@ exec(compile(script, '<container-check>', 'exec'),
                             if enabled:
                                 self.assertEqual(records[0]["metadata"], "unknown")
                         (workspace / "calc.xlsx").unlink()
+                        private = set()
                         if enabled:
-                            expected |= {"d_evg.py", "snapshot.py"}
-                            canonical.update({
-                                name: Path(__file__).resolve().parents[1] / "harness" / name
-                                for name in ("d_evg.py", "snapshot.py")
-                            })
+                            private = {"d_evg.py", "snapshot.py"}
+                            for name in private:
+                                self.assertEqual(
+                                    base64.b64decode(info["_host_backup"][name]),
+                                    (Path(__file__).resolve().parents[1] / "harness" / name).read_bytes(),
+                                )
                             (workspace / "calc.xlsx").write_bytes(_div0_xlsx_bytes())
                             report = acp_driver.run_container_d_evg(
                                 "tb", "tc", str(workspace), host_backup=info["_host_backup"]
@@ -2311,7 +2455,8 @@ exec(compile(script, '<container-check>', 'exec'),
                             self.assertEqual(report["total_findings"], 1)
                             self.assertIn("#DIV/0!", report["findings"][0])
                         self.assertEqual(set(info["_host_backup"]),
-                                         expected | ({".fm_d_evg_initial_snapshot.json"} if enabled else set()))
+                                         expected | private
+                                         | ({".fm_d_evg_initial_snapshot.json"} if enabled else set()))
                         self.assertEqual({p.name for p in target.iterdir()}, expected | {".fm_tool_calls"})
                         self.assertEqual(hashlib.sha256((target / "pre_exit_gate.py").read_bytes()).hexdigest(),
                                          _FROZEN_GATE_HASH)
@@ -2431,21 +2576,44 @@ exec(compile(script, '<container-check>', 'exec'),
             def close(self):
                 return 0
 
-        def workbook(a, b):
-            return _build_xlsx_bytes([("PrivateSheet", [[a], [b], [{"v": "1234"}]])])
+        def workbook(a, b, filler=()):
+            return _build_xlsx_bytes([("PrivateSheet", [[a], [b], [{"v": "1234"}], *filler])])
+
+        def stored(raw):
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(raw)) as source, zipfile.ZipFile(out, "w") as target:
+                for info in source.infolist():
+                    target.writestr(info.filename, source.read(info), zipfile.ZIP_STORED)
+            return out.getvalue()
 
         error = {"t": "e", "v": "#DIV/0!"}
         fixed = {"v": "42"}
         broken, partial, valid = workbook(error, error), workbook(fixed, error), workbook(fixed, fixed)
+        filler = [[{"v": "1234"}, {"t": "inlineStr", "is": "steady state load"}]] * 400
+        stored_broken, compressed_valid = stored(workbook(error, error, filler)), workbook(fixed, fixed, filler)
+        self.assertLess(len(compressed_valid), 0.8 * len(stored_broken))
         resolve_helper = acp_driver._resolve_helper_file
+        accepted = {"accept", "compressed"}
         for scenario in ("accept", "input_changed", "directory_changed", "link_changed",
-                         "readiness_failed", "control", "late_first_output", "template_budget"):
+                         "readiness_failed", "control", "late_first_output", "template_budget",
+                         "snapshot_permission", "compressed"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "container-tmp"
                 ws.mkdir()
                 target.mkdir()
                 rc = self._readiness_fixture(root)
+                faulty = root / "faulty_d_evg.py"
+                faulty.write_text(
+                    resolve_helper("d_evg.py").read_text(encoding="utf-8")
+                    + "\n\ndef snapshot_workspace(roots):\n"
+                    "    raise PermissionError(13, 'Permission denied', roots[0])\n",
+                    encoding="utf-8",
+                )
+                first, repaired = (
+                    (stored_broken, compressed_valid) if scenario == "compressed"
+                    else (broken, partial if scenario == "readiness_failed" else valid)
+                )
                 input_bytes = b"\x00pre-existing input\r\n"
                 (ws / ".input.bin").write_bytes(input_bytes)
                 (ws / ".input-dir" / "empty").mkdir(parents=True)
@@ -2464,9 +2632,9 @@ exec(compile(script, '<container-check>', 'exec'),
                 def on_turn(turn):
                     if turn == 1:
                         if scenario != "late_first_output":
-                            (ws / "calc.xlsx").write_bytes(broken)
+                            (ws / "calc.xlsx").write_bytes(first)
                     else:
-                        (ws / "calc.xlsx").write_bytes(partial if scenario == "readiness_failed" else valid)
+                        (ws / "calc.xlsx").write_bytes(repaired)
                         if scenario == "input_changed":
                             (ws / ".input.bin").unlink()
                             (ws / ".input.bin" / "nested").mkdir(parents=True)
@@ -2495,6 +2663,7 @@ exec(compile(script, '<container-check>', 'exec'),
                     patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
                     patch.object(acp_driver, "_resolve_helper_file", side_effect=lambda name: (
                         rc if name in ("readiness_check_v15a.py", "task_container_mcp_v5.py")
+                        else faulty if scenario == "snapshot_permission" and name == "d_evg.py"
                         else resolve_helper(name)
                     )),
                     patch.object(acp_driver, "get_personal_token", return_value="tok"),
@@ -2507,12 +2676,12 @@ exec(compile(script, '<container-check>', 'exec'),
                         mode="control" if scenario == "control" else "d_evg", model="m1",
                         wall_clock_cap_s=3600.0, out_receipt_path=root / "receipt.json",
                     )
-                if scenario in ("late_first_output", "template_budget"):
+                if scenario in ("late_first_output", "template_budget", "snapshot_permission"):
                     self.assertEqual(receipt["turn1"]["status"], "ok")
                     self.assertEqual(_FakeACPClient.prompts_sent, ["Solve task"])
                     self.assertFalse(receipt["turn2"]["executed"])
                     self.assertEqual(receipt["interlude"]["trigger_reason"], "snapshot_unavailable")
-                    if scenario == "template_budget":
+                    if scenario != "late_first_output":
                         self.assertEqual(receipt["d_evg"]["before_skipped"], "snapshot_unavailable")
                     else:
                         self.assertEqual(receipt["d_evg"]["before_findings_count"], 1)
@@ -2528,9 +2697,9 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertEqual(receipt["d_evg"]["before_findings_count"], 2)
                     self.assertEqual(receipt["d_evg"]["after_findings_count"],
                                      1 if scenario == "readiness_failed" else 0)
-                    self.assertEqual(receipt["post_turn2"]["validated"], scenario == "accept")
-                    self.assertEqual(receipt["post_turn2"]["rollback_applied"], scenario != "accept")
-                    if scenario != "accept":
+                    self.assertEqual(receipt["post_turn2"]["validated"], scenario in accepted)
+                    self.assertEqual(receipt["post_turn2"]["rollback_applied"], scenario not in accepted)
+                    if scenario not in accepted:
                         self.assertEqual(receipt["post_turn2"]["reason"],
                                          "pre_existing_input_changed"
                                          if scenario in {"input_changed", "directory_changed", "link_changed"}
@@ -2542,7 +2711,8 @@ exec(compile(script, '<container-check>', 'exec'),
                         {"d_evg", "manifest", "readiness", "snapshot", "rollback", "cleanup"}
                     }
                     required_actions = {"d_evg", "manifest", "readiness", "snapshot", "cleanup"}
-                    self.assertEqual(set(payloads), required_actions | ({"rollback"} if scenario != "accept" else set()))
+                    self.assertEqual(set(payloads),
+                                     required_actions | ({"rollback"} if scenario not in accepted else set()))
                     for action, helpers in payloads.items():
                         self.assertEqual(".fm_d_evg_initial_snapshot.json" in helpers, action == "d_evg")
                 saved = (root / "receipt.json").read_text(encoding="utf-8")
@@ -2550,7 +2720,7 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertNotIn(private, saved)
                 self.assertEqual(
                     {p.name: p.read_bytes() for p in ws.iterdir() if not p.is_symlink() and p.is_file()},
-                    {".input.bin": input_bytes, "calc.xlsx": valid if scenario == "accept" else broken},
+                    {".input.bin": input_bytes, "calc.xlsx": repaired if scenario in accepted else first},
                 )
                 self.assertEqual(list((ws / ".input-dir").iterdir()), [ws / ".input-dir" / "empty"])
                 expected = {ws / n for n in (".input.bin", ".input-dir", "calc.xlsx")}
