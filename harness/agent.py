@@ -19,8 +19,8 @@ from typing import Any
 from harness import VENDOR_DIR  # noqa: F401
 from harness.config import Settings
 from harness.context_elision import (
+    ElisionState,
     elide_messages_in_place,
-    estimate_messages_tokens,
     message_char_length,
     proactive_stage_for,
 )
@@ -98,10 +98,12 @@ class Agent:
         self.client = client
         self.settings = settings
         self.system_prompt = load_system_prompt()
+        self._elision = ElisionState() if settings.enable_overflow_elision else None
         self.tools = ToolRunner(
             session,
             exec_timeout_sec=settings.exec_timeout_sec,
             enable_surgical_tools=settings.enable_surgical_tools,
+            written_paths=self._elision.written_paths if self._elision else None,
         )
         self.gate_bridge = (
             PreExitGateBridge() if gate_bridge is None else gate_bridge
@@ -120,10 +122,11 @@ class Agent:
         return left is not None and left <= self.settings.wrap_up_sec
 
     def _estimate_context_tokens(self, messages: list[dict[str, Any]]) -> int:
-        char_est = estimate_messages_tokens(messages)
+        chars = message_char_length(messages)
+        char_est = chars // 4
         if self._last_turn_input_tokens <= 0:
             return char_est
-        delta_chars = message_char_length(messages) - self._chars_at_last_reply
+        delta_chars = chars - self._chars_at_last_reply
         observed_est = max(
             0,
             self._last_turn_input_tokens
@@ -217,26 +220,6 @@ class Agent:
             if wrap_up and not wrap_up_prompted:
                 messages.append({"role": "user", "content": WRAP_UP_NOTE})
                 wrap_up_prompted = True
-            elif (
-                not wrap_up
-                and self.settings.enable_time_pacing
-                and not self._time_pacing_noticed
-                and self._episode_budget_sec is not None
-            ):
-                left = self.session.time_left()
-                if (
-                    left is not None
-                    and self.settings.wrap_up_sec
-                    < left
-                    <= 0.20 * self._episode_budget_sec
-                ):
-                    messages.append(
-                        {"role": "user", "content": TIME_PACING_NOTE}
-                    )
-                    self._time_pacing_noticed = True
-                    await self.session.log(
-                        f"time_pacing: noticed remaining_sec={left:.1f}"
-                    )
 
             try:
                 reply = await self._call_with_recovery(messages, wrap_up=wrap_up)
@@ -270,26 +253,25 @@ class Agent:
                     f"(finish_reason={reply.finish_reason!r})",
                 )
 
+            messages.append(reply.raw_message)
+            if self._elision is not None:
+                self._last_turn_input_tokens = reply.usage.input_tokens
+                self._last_turn_output_tokens = reply.usage.output_tokens
+                self._chars_at_last_reply = message_char_length(messages)
+
             if not reply.tool_calls or wrap_up:
                 final_text = reply.content or ""
                 if not final_text.strip():
                     raise ModelError(None, "empty final model output")
                 self.last_text = final_text
                 self.session.final_message = final_text
-                messages.append(reply.raw_message)
-                self._last_turn_input_tokens = reply.usage.input_tokens
-                self._last_turn_output_tokens = reply.usage.output_tokens
-                self._chars_at_last_reply = message_char_length(messages)
                 return final_text
 
             if reply.content and reply.content.strip():
                 self.last_text = reply.content
                 self.session.final_message = reply.content
 
-            messages.append(reply.raw_message)
-            self._last_turn_input_tokens = reply.usage.input_tokens
-            self._last_turn_output_tokens = reply.usage.output_tokens
-            self._chars_at_last_reply = message_char_length(messages)
+            written_before = len(self._elision.written_paths) if self._elision else 0
             results = await self.tools.run_turn(reply.tool_calls)
             for call, output in zip(reply.tool_calls, results):
                 call_id = str(call.get("id") or "")
@@ -300,28 +282,46 @@ class Agent:
                         "content": output,
                     }
                 )
+            if self._elision and len(self._elision.written_paths) != written_before:
+                self._elision.refresh_known_files(messages)
 
     async def _call_with_recovery(
         self, messages: list[dict[str, Any]], *, wrap_up: bool
     ) -> ModelReply:
         waits = iter(RETRY_WAITS)
         applied_stage = 0
-
-        if self.settings.enable_overflow_elision:
-            est_tokens = self._estimate_context_tokens(messages)
-            p_stage = proactive_stage_for(
-                est_tokens, self.settings.context_budget_tokens
-            )
-            if p_stage > 0:
-                res = elide_messages_in_place(messages, stage=p_stage)
-                applied_stage = p_stage
-                if res.freed_chars > 0:
-                    await self.session.log(
-                        f"context_elision: stage={p_stage} "
-                        f"freed_chars={res.freed_chars}"
-                    )
+        first_attempt = True
+        elision = self._elision
 
         while True:
+            if (
+                not wrap_up
+                and not self._time_pacing_noticed
+                and self._episode_budget_sec is not None
+            ):
+                left = self.session.time_left()
+                if (
+                    left is not None
+                    and self.settings.wrap_up_sec < left <= 0.20 * self._episode_budget_sec
+                ):
+                    messages.append({"role": "user", "content": TIME_PACING_NOTE})
+                    self._time_pacing_noticed = True
+                    await self.session.log(f"time_pacing: noticed remaining_sec={left:.1f}")
+
+            if first_attempt and elision is not None:
+                applied_stage = proactive_stage_for(
+                    self._estimate_context_tokens(messages),
+                    self.settings.context_budget_tokens,
+                )
+                if applied_stage:
+                    res = elide_messages_in_place(
+                        messages, stage=applied_stage, state=elision
+                    )
+                    if res.freed_chars > 0:
+                        await self.session.log(
+                            f"context_elision: stage={applied_stage} freed_chars={res.freed_chars}"
+                        )
+            first_attempt = False
             request = build_request(
                 self.settings.model,
                 messages,
@@ -337,7 +337,7 @@ class Agent:
                 if status == 400:
                     detail = f"{exc} {exc.body}"
                     if CONTEXT_FULL_RE.search(detail):
-                        if not self.settings.enable_overflow_elision:
+                        if elision is None:
                             raise ModelError(
                                 400,
                                 "model context overflow; stopping without rewriting history",
@@ -346,7 +346,7 @@ class Agent:
                         while applied_stage < 3:
                             applied_stage += 1
                             res = elide_messages_in_place(
-                                messages, stage=applied_stage
+                                messages, stage=applied_stage, state=elision
                             )
                             if res.freed_chars > 0:
                                 await self.session.log(

@@ -106,7 +106,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.
-- Prompt compaction, gate-disable/shadow modes, reasoning-disable aliases,
+- Manifest activation of the default-off Wave 20 PR-2 features.
+- Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See
   [runtime behavior](docs/competition-notes.md#6-the-harness-interface).

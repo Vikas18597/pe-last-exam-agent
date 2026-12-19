@@ -16,22 +16,30 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import nullcontext
+from copy import deepcopy
+from functools import partial
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import serve
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness import gate_bridge
 from harness.agent import Agent, TIME_PACING_NOTE, WRAP_UP_NOTE, make_handler
-from harness.config import DEFAULT_CONTEXT_BUDGET_TOKENS, Settings
+from harness.config import Settings
 from harness.context_elision import (
     ELIDED_MARKER,
     KNOWN_FILES_MARKER,
-    elide_messages,
+    ElisionState,
+    elide_messages_in_place,
     is_error_tool_output,
     proactive_stage_for,
 )
@@ -48,7 +56,25 @@ from tests.test_mcp_pagination import _synthetic_catalog
 from tests.test_pre_exit_gate_integration import _run_gate_command_locally
 
 
-async def _run_server(handler):
+_OVERFLOW_ENV = {"HARNESS_OVERFLOW_ELISION": "true"}
+
+
+async def _run_server(client, *, env=None, gate=None):
+    handler_factory = (
+        nullcontext()
+        if gate is None
+        else patch.object(serve, "make_handler", partial(make_handler, gate_bridge=gate))
+    )
+    with (
+        handler_factory,
+        patch.dict(os.environ, env or {}, clear=True),
+        patch.object(serve, "OpenAIModelClient", return_value=client),
+        patch.object(taskbridge, "run", new_callable=Mock) as run,
+    ):
+        serve.main()
+        run.assert_called_once()
+        (handler,) = run.call_args.args
+
     async def on_connect(ws):
         await taskbridge._session(ws, handler)
 
@@ -222,7 +248,6 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
         self.assertFalse(defaults.enable_overflow_elision)
         self.assertFalse(defaults.enable_surgical_tools)
         self.assertFalse(defaults.enable_time_pacing)
-        self.assertEqual(defaults.context_budget_tokens, DEFAULT_CONTEXT_BUDGET_TOKENS)
         self.assertEqual(defaults.context_budget_tokens, 1_000_000)
 
         from_empty = Settings.from_env({})
@@ -294,13 +319,23 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
             gate = PreExitGateBridge()
             gate.snapshot = AsyncMock(return_value={})
             gate.inspect = AsyncMock(return_value=(True, [], None, {}))
-            server, url = await _run_server(make_handler(client, Settings(), gate_bridge=gate))
+            server, url = await _run_server(client, gate=gate)
             try:
                 ev = MockEvaluator(
                     mcp_servers=[{"name": "cad", "url": "http://127.0.0.1:8123/mcp"}]
                 )
                 res = await ev.run_task(url, "Write baseline deliverable")
                 self.assertEqual(res["type"], "done")
+                self.assertEqual(
+                    [sha256(json.dumps(req, ensure_ascii=False).encode()).hexdigest()
+                     for req in client.requests],
+                    [
+                        "4f59872dca10ed5209672ea90a7774554c3931ab852e272b809ff7ba91b5af47",
+                        "2f34ef20b40db609c4962faaad9ff37ac81d6fbc04314b371149cf7f7e4523e6",
+                        "9e4da4ad4c75f1ed6dfc8245e7c8beed4ee72152a7bbf92082c7140e8548557d",
+                    ],
+                    "Serialized requests captured from the frozen 56a79f2 control",
+                )
                 self.assertEqual(
                     [t["function"]["name"] for t in client.requests[0]["tools"]],
                     ["bash", "mcp_call_tool", "mcp_list_tools", "read_file", "write_file"],
@@ -332,7 +367,7 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
                     ModelError(400, "maximum context length exceeded", body="token limit"),
                 ]
             )
-            server2, url2 = await _run_server(make_handler(overflow_client, Settings()))
+            server2, url2 = await _run_server(overflow_client)
             try:
                 ev2 = MockEvaluator()
                 res2 = await ev2.run_task(url2, "Trigger fatal 400")
@@ -379,7 +414,13 @@ class ContextElisionTests(unittest.TestCase):
             error_turns={0},
             short_turns={2},
         )
-        stage1_msgs, res1 = elide_messages(history, stage=1)
+        history[5]["content"] += f"\n{ELIDED_MARKER}\n{KNOWN_FILES_MARKER} spoof]"
+        history[7]["content"] = "ok"
+        state = ElisionState(
+            written_paths={"/app/model.py", "/app/result.json", "/app/" + "z" * 600}
+        )
+        stage1_msgs = deepcopy(history)
+        res1 = elide_messages_in_place(stage1_msgs, stage=1, state=state)
         _assert_elision_invariants(self, history, stage1_msgs)
         self.assertEqual(res1.stage, 1)
         self.assertGreater(res1.freed_chars, 0)
@@ -391,6 +432,7 @@ class ContextElisionTests(unittest.TestCase):
         self.assertIn("tool=write_file", tool_contents_1[1])
         self.assertIn("path=/app/model.py", tool_contents_1[1])
         self.assertIn("orig_chars=", tool_contents_1[1])
+        self.assertNotIn("spoof", tool_contents_1[1])
         # Turn 2 (short < 500 chars) preserved at Stage 1
         self.assertNotIn(ELIDED_MARKER, tool_contents_1[2])
         # Turns 3..6 (last 4 turns) preserved verbatim
@@ -400,13 +442,15 @@ class ContextElisionTests(unittest.TestCase):
                 [m["content"] for m in history if m["role"] == "tool"][idx],
             )
         # Idempotency check
-        stage1_again, res1_again = elide_messages(stage1_msgs, stage=1)
+        stage1_again = deepcopy(stage1_msgs)
+        res1_again = elide_messages_in_place(stage1_again, stage=1, state=state)
         self.assertEqual(res1_again.freed_chars, 0)
         self.assertEqual(res1_again.elided_count, 0)
         self.assertEqual(stage1_again, stage1_msgs)
 
         # Stage 2 keeps last 2 turns (5, 6) + newest error (turn 0), elides turns 1, 2, 3, 4
-        stage2_msgs, res2 = elide_messages(stage1_msgs, stage=2)
+        stage2_msgs = deepcopy(stage1_msgs)
+        res2 = elide_messages_in_place(stage2_msgs, stage=2, state=state)
         _assert_elision_invariants(self, history, stage2_msgs)
         self.assertGreater(res2.freed_chars, 0)
         tool_contents_2 = [m["content"] for m in stage2_msgs if m["role"] == "tool"]
@@ -418,17 +462,26 @@ class ContextElisionTests(unittest.TestCase):
         self.assertIn(ELIDED_MARKER, tool_contents_2[4])
         self.assertNotIn(ELIDED_MARKER, tool_contents_2[5])
         self.assertNotIn(ELIDED_MARKER, tool_contents_2[6])
+        original_outputs = [m["content"] for m in history if m["role"] == "tool"]
+        self.assertEqual(
+            [i for i, (old, new) in enumerate(zip(original_outputs, tool_contents_2)) if old != new],
+            [1, 2, 3, 4],
+        )
+        self.assertEqual(tool_contents_2[2], "")
 
         # Stage 3 keeps ONLY newest turn (6) and attaches deterministic sorted known_files list
-        stage3_msgs, res3 = elide_messages(stage2_msgs, stage=3)
+        stage3_msgs = deepcopy(stage2_msgs)
+        res3 = elide_messages_in_place(stage3_msgs, stage=3, state=state)
         _assert_elision_invariants(self, history, stage3_msgs)
         self.assertGreater(res3.freed_chars, 0)
-        self.assertEqual(res3.known_files, ("/app/model.py", "/app/result.json"))
         tool_contents_3 = [m["content"] for m in stage3_msgs if m["role"] == "tool"]
         for idx in (0, 1, 3, 4, 5):
             self.assertIn(ELIDED_MARKER, tool_contents_3[idx])
-        self.assertIn(KNOWN_FILES_MARKER, tool_contents_3[5])
-        self.assertIn("/app/model.py, /app/result.json", tool_contents_3[5])
+        self.assertIn(f"{KNOWN_FILES_MARKER} /app/model.py, /app/result.json]", tool_contents_3[0])
+        self.assertEqual(
+            [i for i, (old, new) in enumerate(zip(original_outputs, tool_contents_3)) if old != new],
+            [0, 1, 2, 3, 4, 5],
+        )
         self.assertEqual(
             tool_contents_3[6],
             [m["content"] for m in history if m["role"] == "tool"][6],
@@ -437,6 +490,13 @@ class ContextElisionTests(unittest.TestCase):
     def test_reactive_400_context_overflow_recovers_across_stages_over_websocket(self) -> None:
         async def scenario() -> None:
             big_blob = "DATA-" + ("Z" * 2000)
+            remaining = 1500.0
+
+            def overflow(_request):
+                nonlocal remaining
+                remaining = 290.0
+                raise ModelError(400, "maximum context length exceeded")
+
             steps: list[Any] = [
                 make_tool_reply(
                     [("c0", "write_file", {"path": "/app/deliverable.txt", "content": "ok\n"})],
@@ -463,19 +523,28 @@ class ContextElisionTests(unittest.TestCase):
                     extra={"extra_content": {"google": {"thought_signature": "sig-5"}}},
                 ),
                 # 3 consecutive reactive 400 overflows force Stage 1 -> Stage 2 -> Stage 3
-                ModelError(400, "maximum context length exceeded", body="too many tokens"),
+                overflow,
                 ModelError(400, "prompt is too long", body="context window overflow"),
                 ModelError(400, "token limit exceeded", body="too many tokens"),
+                make_tool_reply([
+                    ("new", "write_file", {"path": "new.txt", "content": "new"}),
+                    ("duplicate", "write_file", {"path": "/app/new.txt", "content": "new"}),
+                    ("edited", "edit_file", {"path": "existing.txt", "old_str": "before", "new_str": "after"}),
+                    ("refused", "edit_file", {"path": "missing.txt", "old_str": "a", "new_str": "b"}),
+                ]),
                 make_text_reply("Recovered cleanly after staged elision. Deliverable: /app/deliverable.txt"),
             ]
             client = ScriptedModelClient(steps)
             gate = PreExitGateBridge()
             gate.snapshot = AsyncMock(return_value={})
             gate.inspect = AsyncMock(return_value=(True, [], None, {}))
-            settings = Settings(enable_overflow_elision=True)
-            server, url = await _run_server(make_handler(client, settings, gate_bridge=gate))
+            server, url = await _run_server(
+                client, gate=gate,
+                env={**_OVERFLOW_ENV, "HARNESS_SURGICAL_TOOLS": "1", "HARNESS_TIME_PACING": "yes"},
+            )
             try:
                 ev = MockEvaluator(
+                    files={"/app/existing.txt": b"before"},
                     exec_handler=lambda cmd, _t: {
                         "ok": True,
                         "exit_code": 0,
@@ -484,11 +553,11 @@ class ContextElisionTests(unittest.TestCase):
                         "timed_out": False,
                     }
                 )
-                result = await ev.run_task(url, "Run 6 steps and survive overflow")
+                with patch.object(taskbridge.Session, "time_left", lambda _: remaining):
+                    result = await ev.run_task(url, "Run 6 steps and survive overflow")
                 self.assertEqual(result["type"], "done")
                 self.assertIn("Recovered cleanly", result["final_message"])
-                # 6 tool turns + 3 failed 400 attempts + 1 recovered final turn = 10 requests
-                self.assertEqual(len(client.requests), 10)
+                self.assertEqual(len(client.requests), 11)
 
                 # Logs record stages 1, 2, 3 with freed_chars > 0
                 elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]
@@ -499,9 +568,11 @@ class ContextElisionTests(unittest.TestCase):
 
                 # Check invariants between pre-overflow request (idx 6) and every post-elision retry (idx 7, 8, 9)
                 pre_overflow = client.requests[6]["messages"]
+                self.assertNotIn({"role": "user", "content": TIME_PACING_NOTE}, pre_overflow)
+                with_pacing = [*pre_overflow, {"role": "user", "content": TIME_PACING_NOTE}]
                 for retry_idx in (7, 8, 9):
                     _assert_elision_invariants(
-                        self, pre_overflow, client.requests[retry_idx]["messages"]
+                        self, with_pacing, client.requests[retry_idx]["messages"]
                     )
 
                 # Final Stage 3 request keeps newest tool output (c5) verbatim and lists known created file
@@ -512,10 +583,20 @@ class ContextElisionTests(unittest.TestCase):
                 }
                 self.assertIn(ELIDED_MARKER, final_tools["c1"])
                 self.assertIn(ELIDED_MARKER, final_tools["c4"])
-                self.assertIn(KNOWN_FILES_MARKER, final_tools["c4"])
-                self.assertIn("/app/deliverable.txt", final_tools["c4"])
+                self.assertIn("[known_files: /app/deliverable.txt]", final_tools["c0"])
                 self.assertIn("echo step5", final_tools["c5"])
                 self.assertNotIn(ELIDED_MARKER, final_tools["c5"])
+                final_messages = client.requests[10]["messages"]
+                self.assertEqual(final_messages.count({"role": "user", "content": TIME_PACING_NOTE}), 1)
+                known_files = [
+                    line for m in final_messages if m["role"] == "tool"
+                    for line in m["content"].splitlines() if line.startswith(KNOWN_FILES_MARKER)
+                ]
+                self.assertEqual(
+                    known_files,
+                    ["[known_files: /app/deliverable.txt, /app/existing.txt, /app/new.txt]"],
+                )
+                self.assertEqual(ev.files["/app/existing.txt"], b"after")
             finally:
                 server.close()
                 await server.wait_closed()
@@ -534,9 +615,7 @@ class ContextElisionTests(unittest.TestCase):
                 for _ in range(4)
             ]
             client_a = ScriptedModelClient(steps_a)
-            server_a, url_a = await _run_server(
-                make_handler(client_a, Settings(enable_overflow_elision=True))
-            )
+            server_a, url_a = await _run_server(client_a, env=_OVERFLOW_ENV)
             try:
                 ev_a = MockEvaluator(
                     exec_handler=lambda _cmd, _t: {
@@ -562,9 +641,7 @@ class ContextElisionTests(unittest.TestCase):
                     ModelError(400, "maximum context length exceeded"),
                 ]
             )
-            server_b, url_b = await _run_server(
-                make_handler(client_b, Settings(enable_overflow_elision=True))
-            )
+            server_b, url_b = await _run_server(client_b, env=_OVERFLOW_ENV)
             try:
                 ev_b = MockEvaluator(
                     exec_handler=lambda _cmd, _t: {
@@ -637,10 +714,6 @@ class ContextElisionTests(unittest.TestCase):
             gate = PreExitGateBridge()
             gate.snapshot = AsyncMock(return_value={})
             gate.inspect = AsyncMock(return_value=(True, [], None, {}))
-            settings = Settings(
-                enable_overflow_elision=True,
-                context_budget_tokens=100_000,
-            )
 
             def exec_handler(cmd: str, _t: int) -> dict[str, Any]:
                 if "fail_cmd" in cmd:
@@ -659,7 +732,10 @@ class ContextElisionTests(unittest.TestCase):
                     "timed_out": False,
                 }
 
-            server, url = await _run_server(make_handler(client, settings, gate_bridge=gate))
+            server, url = await _run_server(
+                client, gate=gate,
+                env={**_OVERFLOW_ENV, "HARNESS_CONTEXT_BUDGET_TOKENS": "100000"},
+            )
             try:
                 ev = MockEvaluator(exec_handler=exec_handler)
                 result = await ev.run_task(url, "Test proactive elision")
@@ -708,8 +784,7 @@ class ContextElisionTests(unittest.TestCase):
                 self.assertIn(ELIDED_MARKER, req9_tools["p1"])
                 self.assertIn(ELIDED_MARKER, req9_tools["p5"])
                 self.assertIn(ELIDED_MARKER, req9_tools["p6"])
-                self.assertIn(KNOWN_FILES_MARKER, req9_tools["p6"])
-                self.assertIn("/app/out.py", req9_tools["p6"])
+                self.assertIn("[known_files: /app/out.py]", req9_tools["p0"])
                 self.assertNotIn(ELIDED_MARKER, req9_tools["p7"])
 
                 elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]
@@ -838,6 +913,7 @@ class SurgicalToolsTests(unittest.TestCase):
                 {"path": "/app/code.py", "old_str": "gamma = 3", "new_str": "x", "expected_count": -1},
                 {"path": "/app/code.py", "old_str": "gamma = 3", "new_str": "x", "expected_count": True},
                 {"path": "/app/code.py", "old_str": "gamma = 3", "new_str": "x", "expected_count": "1"},
+                {"path": "/app/code.py", "old_str": "gamma = 3", "new_str": "x", "expected_count": None},
             ):
                 with self.subTest(bad_args=bad_args):
                     out_bad = await runner.run(
@@ -866,7 +942,7 @@ class SurgicalToolsTests(unittest.TestCase):
             self.assertEqual(session.files["/app/code.py"].count(b"alpha = 7"), 3)
 
             # 6) Multi-replace with explicit expected_count=2.
-            session.files["/app/pair.txt"] = b"foo\nbar\nfoo\n"
+            session.files["/app/pair.txt"] = b"foo\r\nbar\nfoo\r\n"
             out_two = json.loads(
                 await runner.run(
                     {
@@ -883,7 +959,7 @@ class SurgicalToolsTests(unittest.TestCase):
                 )
             )
             self.assertEqual(out_two["replacements"], 2)
-            self.assertEqual(session.files["/app/pair.txt"], b"baz\nbar\nbaz\n")
+            self.assertEqual(session.files["/app/pair.txt"], b"baz\r\nbar\nbaz\r\n")
 
         asyncio.run(scenario())
 
@@ -946,6 +1022,8 @@ class SurgicalToolsTests(unittest.TestCase):
                 {"path": "/app/big.txt", "start_line": 20, "end_line": 10},
                 {"path": "/app/big.txt", "start_line": True},
                 {"path": "/app/big.txt", "end_line": "10"},
+                {"path": "/app/big.txt", "start_line": None},
+                {"path": "/app/big.txt", "end_line": None},
             ):
                 with self.subTest(bad=bad):
                     err = await runner.run(
@@ -974,6 +1052,93 @@ class SurgicalToolsTests(unittest.TestCase):
             self.assertIn("truncated=true", bash_out)
             self.assertIn("total_chars=", bash_out)
             self.assertEqual(session.write_calls, [])
+
+        asyncio.run(scenario())
+
+    def test_serve_surgical_contract_and_pacing_on_transient_retry(self) -> None:
+        async def scenario() -> None:
+            remaining = 1500.0
+            original = b"one\r\ntwo\r\ntwo\r\n"
+            non_utf8 = b"\xff beta\n"
+
+            def transient(_request):
+                nonlocal remaining
+                remaining = 299.0
+                raise ModelError(429, "rate limited")
+
+            client = ScriptedModelClient([
+                make_tool_reply([
+                    ("range", "read_file", {"path": "small.txt", "start_line": 2, "end_line": 2}),
+                    ("large", "read_file", {"path": "large.txt"}),
+                    ("bridge", "read_file", {"path": "oversize.txt", "start_line": 1, "end_line": 2}),
+                    ("eval", "bash", {"command": "evaluator-only"}),
+                    ("both", "bash", {"command": "both"}),
+                    ("mismatch", "edit_file", {"path": "small.txt", "old_str": "two", "new_str": "bad"}),
+                    ("invalid-utf8", "edit_file", {"path": "legacy.txt", "old_str": "beta", "new_str": "new"}),
+                ]),
+                transient,
+                make_text_reply("Checked tool results."),
+            ])
+            gate = PreExitGateBridge()
+            gate.snapshot = AsyncMock(return_value={})
+            gate.inspect = AsyncMock(return_value=(True, [], None, {}))
+            server, url = await _run_server(
+                client, gate=gate,
+                env={"HARNESS_SURGICAL_TOOLS": "ON", "HARNESS_TIME_PACING": "true"},
+            )
+            try:
+                ev = MockEvaluator(
+                    files={"/app/small.txt": original, "/app/legacy.txt": non_utf8,
+                           "/app/large.txt": b"long line\n" * 7000},
+                    exec_handler=lambda cmd, _: {
+                        "ok": True, "exit_code": 0, "truncated": True,
+                        "output": "x" * (17 if cmd == "evaluator-only" else 35_000),
+                    },
+                )
+                read = ev._handle_read
+
+                def capped_read(msg):
+                    if msg["path"] == "/app/oversize.txt":
+                        return {"ok": True, "size": 11_000_000, "truncated": True, "content_b64": ""}
+                    return read(msg)
+
+                with (
+                    patch.object(ev, "_handle_read", side_effect=capped_read),
+                    patch.object(taskbridge.Session, "time_left", lambda _: remaining),
+                    patch("harness.agent.RETRY_WAITS", (0.0,)),
+                ):
+                    result = await ev.run_task(url, "Exercise surgical tools")
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(len(client.requests), 3)
+                outputs = {
+                    m["tool_call_id"]: m["content"]
+                    for m in client.requests[-1]["messages"] if m["role"] == "tool"
+                }
+                self.assertEqual(
+                    outputs["range"],
+                    "[read_file path=/app/small.txt lines 2-2 of 3 truncated=false]\ntwo\r\n",
+                )
+                self.assertIn("total_chars=70000", outputs["large"])
+                self.assertIn("truncated=true", outputs["large"])
+                self.assertIn("Use bash with sed, head, or tail", outputs["bridge"])
+                self.assertNotIn("read it in parts", outputs["bridge"])
+                self.assertIn("by=evaluator captured_chars=17", outputs["eval"])
+                self.assertIn("output truncated by the evaluator", outputs["both"])
+                self.assertIn("by=harness captured_chars=35000", outputs["both"])
+                self.assertLessEqual(len(outputs["both"]), 30_000)
+                self.assertIn("found 2", outputs["mismatch"])
+                self.assertIn("requires UTF-8 text", outputs["invalid-utf8"])
+                self.assertEqual(ev.files["/app/small.txt"], original)
+                self.assertEqual(ev.files["/app/legacy.txt"], non_utf8)
+                self.assertFalse(any(frame["type"] == "write_file" for frame in ev.frames))
+                pacing = {"role": "user", "content": TIME_PACING_NOTE}
+                self.assertNotIn(pacing, client.requests[1]["messages"])
+                self.assertEqual(client.requests[2]["messages"].count(pacing), 1)
+                self.assertEqual([log for log in ev.logs if log.startswith("time_pacing:")],
+                                 ["time_pacing: noticed remaining_sec=299.0"])
+            finally:
+                server.close()
+                await server.wait_closed()
 
         asyncio.run(scenario())
 
@@ -1067,16 +1232,9 @@ class TimePacingTests(unittest.TestCase):
 
 
 class CombinedFaultInjectionSmokeTests(unittest.TestCase):
-    def _all_flags_settings(self) -> Settings:
-        return Settings(
-            enable_overflow_elision=True,
-            enable_surgical_tools=True,
-            enable_time_pacing=True,
-        )
-
     def test_cancel_zero_file_pre_exit_gate_and_144_mcp_tools_with_all_flags_enabled(self) -> None:
         async def scenario() -> None:
-            settings = self._all_flags_settings()
+            env = {**_OVERFLOW_ENV, "HARNESS_SURGICAL_TOOLS": "true", "HARNESS_TIME_PACING": "true"}
 
             # 1) Cancellation smoke over real WebSocket.
             async def slow_model(_req: dict[str, Any]):
@@ -1084,7 +1242,7 @@ class CombinedFaultInjectionSmokeTests(unittest.TestCase):
                 return make_text_reply("too late")
 
             cancel_client = ScriptedModelClient([slow_model])
-            server1, url1 = await _run_server(make_handler(cancel_client, settings))
+            server1, url1 = await _run_server(cancel_client, env=env)
             try:
                 ev1 = MockEvaluator()
                 t0 = time.monotonic()
@@ -1118,7 +1276,7 @@ class CombinedFaultInjectionSmokeTests(unittest.TestCase):
                         make_text_reply("Deliverable written and verified at /app/result.json (ans=42)."),
                     ]
                 )
-                server2, url2 = await _run_server(make_handler(gate_client, settings))
+                server2, url2 = await _run_server(gate_client, env=env)
                 try:
                     ev2 = MockEvaluator(
                         files={"/app/input.txt": b"seed=1\n"},
@@ -1156,7 +1314,8 @@ class CombinedFaultInjectionSmokeTests(unittest.TestCase):
 
             # 3) 144-tool MCP pagination over real WebSocket with all 6 tools (<= 128).
             catalog = _synthetic_catalog(144)
-            offsets = list(range(0, 144, 50))
+            sorted_catalog = sorted(catalog, key=lambda t: t["name"])
+            offset = 0
 
             def http_handler(msg: dict[str, Any]) -> dict[str, Any]:
                 body = json.loads(msg["body"].decode("utf-8"))
@@ -1189,19 +1348,30 @@ class CombinedFaultInjectionSmokeTests(unittest.TestCase):
                     "truncated": False,
                 }
 
-            mcp_client = ScriptedModelClient(
-                [
-                    make_tool_reply(
-                        [(f"m{off}", "mcp_list_tools", {"server": "cad", "offset": off})]
-                    )
-                    for off in offsets
-                ]
-                + [make_text_reply("Enumerated all 144 tools with all PR-2 flags enabled.")]
-            )
+            def list_page():
+                return make_tool_reply([
+                    (f"m{offset}", "mcp_list_tools", {"server": "cad", "offset": offset}),
+                ])
+
+            def next_page(request):
+                nonlocal offset
+                page = json.loads(request["messages"][-1]["content"])
+                expected_end = min(offset + 50, len(catalog))
+                self.assertEqual(page["tools"], sorted_catalog[offset:expected_end])
+                self.assertIs(page["has_more"], expected_end < len(catalog))
+                if not page["has_more"]:
+                    self.assertIsNone(page["next_offset"])
+                    return make_text_reply("Enumerated all 144 tools with all PR-2 flags enabled.")
+                self.assertEqual(page["next_offset"], expected_end)
+                self.assertGreater(page["next_offset"], offset)
+                offset = page["next_offset"]
+                return list_page()
+
+            mcp_client = ScriptedModelClient([list_page(), next_page, next_page, next_page])
             gate3 = PreExitGateBridge()
             gate3.snapshot = AsyncMock(return_value={})
             gate3.inspect = AsyncMock(return_value=(True, [], None, {}))
-            server3, url3 = await _run_server(make_handler(mcp_client, settings, gate_bridge=gate3))
+            server3, url3 = await _run_server(mcp_client, env=env, gate=gate3)
             try:
                 ev3 = MockEvaluator(
                     mcp_servers=[{"name": "cad", "url": "http://127.0.0.1:8123/mcp"}],
@@ -1209,7 +1379,7 @@ class CombinedFaultInjectionSmokeTests(unittest.TestCase):
                 )
                 res3 = await ev3.run_task(url3, "Enumerate all 144 MCP tools")
                 self.assertEqual(res3["type"], "done")
-                self.assertEqual(len(mcp_client.requests), len(offsets) + 1)
+                self.assertEqual(len(mcp_client.requests), 4)
                 for req in mcp_client.requests:
                     self.assertEqual(len(req["tools"]), 6)
                     self.assertLessEqual(len(req["tools"]), 128)
@@ -1230,7 +1400,7 @@ class CombinedFaultInjectionSmokeTests(unittest.TestCase):
                     if m["role"] == "tool"
                 ]
                 recovered = [t for page in tool_pages for t in page["tools"]]
-                self.assertEqual(recovered, sorted(catalog, key=lambda t: t["name"]))
+                self.assertEqual(recovered, sorted_catalog)
             finally:
                 server3.close()
                 await server3.wait_closed()

@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-18 (Wave 19-C outcomes and Wave 20 PR-1 CI fix).**
+**Last updated: 2026-12-19 (Wave 20 PR-2 review fixes).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -10,7 +10,7 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (18 Dec 2026)
+## Status (19 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
@@ -20,6 +20,8 @@ Issues; each work item below becomes one Issue when it starts.
   the earlier Hydrogen package, not this Neon revision. `artifacts/`
   still await the first scored dev runs.
   Licence approval is recorded in [readiness](readiness.md#submission-release).
+- **Wave 20 PR-2:** opt-in context elision, surgical file tools, and pacing
+  are under review. The submission manifest still leaves them disabled.
 - **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0` remains
   the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
   reuses its model and effort, not its [ACP harness](../tools/acp/README.md)
@@ -425,3 +427,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   gate changed or evaluation run executed.
 - 2026-12-18: fixed the [offline Neon/high wire test](../tests/test_manifest_and_frozen.py)
   to use `httpx2`, the transport installed by the pinned OpenAI SDK.
+- 2026-12-19: Wave 20 PR-2 review tightened elision, exact-match edits,
+  truncation notices, and retry pacing. Added frozen baseline request and
+  `serve.py` WebSocket regression coverage. No readiness gate changed.
