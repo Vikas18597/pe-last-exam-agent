@@ -73,7 +73,7 @@ DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 _T1_EXPORT_TIMEOUT_S = 120.0
 _T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
 _T1_EXPORT_PUBLISHER_ERRORS = frozenset({
-    "t1_export_invalid_container", "t1_export_invalid_workdir",
+    "t1_export_invalid_container",
     "t1_export_invalid_path", "t1_export_path_escape", "t1_export_target_exists",
     "t1_export_timeout", "t1_export_source_failed", "t1_export_invalid_archive",
     "t1_export_size_mismatch", "t1_export_os_error", "t1_export_unexpected_error",
@@ -224,9 +224,17 @@ def validate_t1_export_path(path: str) -> str:
 
 
 _EXPORT_T1_SOURCE_SCRIPT = f"snapshot_dir = {DEFAULT_SNAPSHOT_DIR!r}\n" + r"""
-import json, os, re, subprocess, sys, time
+import json, os, re, signal, subprocess, sys, time
 
 workdir, *archive_args = sys.argv[1:]
+if archive_args:
+    expected, deadline_arg = archive_args
+    deadline = float(deadline_arg)
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        sys.exit(1)
+    signal.signal(signal.SIGALRM, lambda *_: sys.exit(1))
+    signal.setitimer(signal.ITIMER_REAL, remaining)
 if not os.path.isabs(workdir) or os.path.normpath(workdir) != workdir.rstrip(os.sep):
     sys.exit(1)
 workdir = os.path.normpath(workdir)
@@ -247,7 +255,6 @@ identity = workspace_id()
 if not archive_args:
     print(json.dumps(identity))
     sys.exit(0)
-expected, deadline = archive_args
 if identity != json.loads(expected):
     sys.exit(1)
 
@@ -270,7 +277,6 @@ def inventory():
     return entries
 
 before = inventory()
-deadline = float(deadline)
 remaining = deadline - time.time()
 if remaining <= 0:
     sys.exit(1)
@@ -312,9 +318,6 @@ if (not isinstance(task_container, str) or not task_container
         or task_container.startswith('-')
         or any(ch.isspace() or ord(ch) < 32 for ch in task_container)):
     fail('t1_export_invalid_container')
-if (not isinstance(workdir, str) or not workdir.startswith('/') or '\x00' in workdir
-        or os.path.normpath(workdir).strip('/') == ''):
-    fail('t1_export_invalid_workdir')
 
 parts = archive_path.split('/')[1:]
 if (not archive_path.startswith('/work/') or len(parts) < 2
@@ -2098,8 +2101,12 @@ def _run_acp_episode(
     token = get_personal_token(gh_config_dir)
 
     episode_t0 = time.monotonic()
+    export_workspace_id = (
+        _identify_t1_export_workspace(toolbox, task_container, workdir)
+        if validated_export_path is not None else None
+    )
+    t_end = time.monotonic() + float(wall_clock_cap_s)
     episode_started_epoch = time.time()
-    t_end = episode_t0 + float(wall_clock_cap_s)
     cc_deadline = t_end - max(cancel_margin_s, 30.0)
 
     inject_kwargs: dict[str, Any] = {
@@ -2127,10 +2134,6 @@ def _run_acp_episode(
         expected_backup = _BACKUP_NAMES
     if not isinstance(host_backup, dict) or host_backup.keys() != expected_backup:
         raise ValueError("Container helper backup is incomplete")
-    export_workspace_id = (
-        _identify_t1_export_workspace(toolbox, task_container, workdir)
-        if validated_export_path is not None else None
-    )
 
     with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
         blind_cwd = os.path.join(tmp_root, "blind_cwd")
@@ -2316,6 +2319,15 @@ def _run_acp_episode(
                 t_end += export_elapsed_s
                 cc_deadline += export_elapsed_s
                 t1_export_failed = not t1_export["ok"]
+                if not t1_export_failed:
+                    turn1_events = _read_session_events(cop_home, session_id)
+                    turn1_summary = _summarize_events_slice(
+                        turn1_events,
+                        turn1_resp,
+                        turn_status=turn1_status,
+                        requested_model=model,
+                    )
+                    turn1_verified = turn1_summary["route_verified"]
 
             if t1_export_failed:
                 trigger_bool = False
@@ -2634,7 +2646,7 @@ def _run_acp_episode(
                 turn1_skip_reason = (
                     "turn1_model_unverified" if turn1_status == "ok" else f"turn1_status_{turn1_status}"
                 )
-                if validated_export_path is not None:
+                if validated_export_path is not None and not t1_export["ok"]:
                     t1_export["error"] = turn1_skip_reason
                 if verify_opt_in:
                     trigger_reason = turn1_skip_reason

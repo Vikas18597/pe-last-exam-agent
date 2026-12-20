@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-4 CC-EVG documentation).**
+**Last updated: 2026-12-20 (Wave 20 PR-5 ACP export review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -38,7 +38,8 @@ Issues; each work item below becomes one Issue when it starts.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
 - **ACP practice tooling:** see the [local driver guide](../tools/acp/README.md)
-  for usage accounting, workspace verification, and live prerequisites.
+  for usage accounting, workspace verification, the optional Turn-1 archive,
+  and live prerequisites.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -451,3 +452,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-4 review and documentation clarified the final
   [workspace guard and repair contract](competition-notes.md#cold-context-executable-verifier-cc-evg)
   and [ACP admission](../tools/acp/README.md#default-off-turn-2-posture).
+- 2026-12-20: Wave 20 PR-5 review kept ACP export diagnostics outside the
+  episode budget, refreshed model routing before interlude, and bounded both
+  source inventories by the export deadline.

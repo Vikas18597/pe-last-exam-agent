@@ -1534,6 +1534,8 @@ exec(compile(script, '<container-check>', 'exec'),
         export_t1_archive: str | None = None,
         toolbox_exec=None,
         turn1_route_records: tuple[str | None, str | None] | None = None,
+        route_record_during_export: str | None = None,
+        turn1_timeouts: list[float] | None = None,
         call_log: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
         sent_prompts: list[tuple[str, str]] = []
@@ -1588,6 +1590,8 @@ exec(compile(script, '<container-check>', 'exec'),
                 sent_prompts.append((session_id, text))
                 if session_id == "sess-1" and len([s for s, _ in sent_prompts if s == "sess-1"]) == 1:
                     log_call("turn1")
+                    if turn1_timeouts is not None:
+                        turn1_timeouts.append(timeout_s)
                     if on_turn1:
                         on_turn1()
                     reply = turn1_reply
@@ -1626,14 +1630,15 @@ exec(compile(script, '<container-check>', 'exec'),
                     {"type": "assistant.message", "data": {"turnId": turn_id, "content": reply}},
                     {"type": "assistant.turn_end", "data": {"turnId": turn_id, "model": "m1"}},
                 ]
-                if turn1_route_records is not None and not self._cold and self._turn_counter == 1:
+                if not self._cold and self._turn_counter == 1:
                     turn1_log = ev_path
-                    for row in rows:
-                        row["data"].pop("model", None)
+                    if turn1_route_records is not None:
+                        for row in rows:
+                            row["data"].pop("model", None)
                 with ev_path.open("a", encoding="utf-8") as fh:
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
-                if turn1_log == ev_path and self._turn_counter == 1:
+                if turn1_log == ev_path and turn1_route_records is not None and self._turn_counter == 1:
                     append_model_record(turn1_log, turn1_route_records[0])
                 if self._cold:
                     self._verifier_log = ev_path
@@ -1689,7 +1694,10 @@ exec(compile(script, '<container-check>', 'exec'),
 
         def export(*args, **kwargs):
             log_call("export")
-            return toolbox_exec(*args, **kwargs)
+            result = toolbox_exec(*args, **kwargs)
+            if route_record_during_export is not None:
+                append_model_record(turn1_log, route_record_during_export)
+            return result
 
         toolbox_ctx = (
             patch.object(acp_driver, "_docker_exec_in_toolbox", side_effect=export)
@@ -2370,6 +2378,82 @@ exec(compile(script, '<container-check>', 'exec'),
                 self.assertEqual((fake_work / "t1.tar.gz").exists(), exported)
                 self.assertEqual(receipt["t1_export"]["error"], None if exported else "turn1_model_unverified")
 
+    def test_export_preflight_and_publication_preserve_episode_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            (ws / "output").mkdir()
+            result = ws / "output" / "result.json"
+            identify = acp_driver._identify_t1_export_workspace
+            publish = self._fake_toolbox_exporter(root / "toolbox")
+            now = 100.0
+            turn1_timeouts: list[float] = []
+
+            def slow_probe(*args):
+                nonlocal now
+                now += 20
+                return identify(*args)
+
+            def turn1():
+                nonlocal now
+                now += 15
+                result.write_bytes(b'{"total": 10}')
+
+            def slow_publish(*args, **kwargs):
+                nonlocal now
+                now += 15
+                return publish(*args, **kwargs)
+
+            clock = Mock(wraps=acp_driver.time)
+            clock.monotonic.side_effect = lambda: now
+            with (
+                patch.object(acp_driver, "time", clock),
+                patch.object(acp_driver, "_identify_t1_export_workspace", side_effect=slow_probe),
+            ):
+                receipt, _, _ = self._run_fake_acp_episode(
+                    ws, target, mode="cc_evg", prompt="Write total=42 in output/result.json",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(42),
+                    on_turn1=turn1, on_turn2=lambda: result.write_bytes(b'{"total": 42}'),
+                    wall_clock_cap_s=195, turn1_timeouts=turn1_timeouts,
+                    export_t1_archive="/work/t1.tar.gz", toolbox_exec=slow_publish,
+                )
+            self.assertEqual(turn1_timeouts, [195.0])
+            self.assertTrue(receipt["t1_export"]["ok"])
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertEqual(receipt["total_elapsed_s"], 50.0)
+
+    def test_route_mismatch_during_export_skips_every_interlude(self) -> None:
+        for mode in acp_driver.VALID_MODES:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                fake_work = root / "toolbox"
+                call_log: list[str] = []
+                receipt, _, sessions = self._run_fake_acp_episode(
+                    ws, target, mode=mode, prompt="Write a deliverable",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(42),
+                    on_turn1=lambda: (ws / "result.txt").write_bytes(b"untouched"),
+                    export_t1_archive="/work/t1.tar.gz",
+                    toolbox_exec=self._fake_toolbox_exporter(fake_work),
+                    route_record_during_export="m2", call_log=call_log,
+                )
+                self.assertEqual(call_log, ["turn1", "export"])
+                self.assertEqual(sessions, ["sess-1"])
+                self.assertFalse(receipt["turn2"]["executed"])
+                if mode != "control":
+                    self.assertEqual(receipt["interlude"]["trigger_reason"], "turn1_model_unverified")
+                self.assertFalse(receipt["served_model_verified_chk2"])
+                self.assertEqual(receipt["served_models"], ["m1", "m2"])
+                self.assertTrue(receipt["t1_export"]["ok"])
+                self.assertIsNone(receipt["t1_export"]["error"])
+                with tarfile.open(fake_work / "t1.tar.gz", "r:gz") as archive:
+                    self.assertEqual(archive.extractfile("result.txt").read(), b"untouched")
+
     def test_export_turn1_workspace_archive_error_and_receipt_validation(self) -> None:
         path = "/work/w20/t1_exports/edge.tar.gz"
         export = partial(acp_driver.export_turn1_workspace_archive, "ple-practice", "tc-1", "/app", path,
@@ -2451,8 +2535,7 @@ exec(compile(script, '<container-check>', 'exec'),
                     return io.StringIO("mnt_id:\t-1\n")
                 return open(path, *args, **kwargs)
 
-            def publish(path, *, race=False, expire=False, alarm_at_link=False,
-                        workdir="/app", stream=None, source_rc=0):
+            def publish(path, *, race=False, expire=False, alarm_at_link=False, stream=None, source_rc=0):
                 def copy(argv, *, stdout, stderr):
                     self.assertEqual(argv[:8], ["docker", "exec", "-w", "/", "task", "python3", "-I", "-c"])
                     if race:
@@ -2470,7 +2553,7 @@ exec(compile(script, '<container-check>', 'exec'),
                         signal.raise_signal(signal.SIGALRM)
 
                 stdin = io.StringIO(json.dumps({
-                    "task_container": "task", "workdir": workdir,
+                    "task_container": "task", "workdir": "/app",
                     "archive_path": path, "deadline": deadline,
                     "source_script": acp_driver._EXPORT_T1_SOURCE_SCRIPT, "workspace_id": [1, 2],
                 }))
@@ -2515,7 +2598,6 @@ exec(compile(script, '<container-check>', 'exec'),
             self.assertEqual(list((work / "mounted").iterdir()), [])
 
             dest.unlink()
-            self.assertEqual(publish(archive, workdir="/"), ({"ok": False, "error": "t1_export_invalid_workdir"}, 0))
             self.assertEqual(publish(archive, source_rc=1), ({"ok": False, "error": "t1_export_source_failed"}, 1))
             self.assertEqual(publish(archive, stream=tar_bytes.getvalue()[:1024]),
                              ({"ok": False, "error": "t1_export_invalid_archive"}, 1))
@@ -2563,6 +2645,40 @@ exec(compile(script, '<container-check>', 'exec'),
             ws.rename(ws.with_name("old"))
             ws.mkdir()
             self.assertNotEqual(run(ws, *args).returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("tar"), "producer uses Linux GNU tar")
+    def test_toolbox_archive_source_deadline_bounds_both_inventories(self) -> None:
+        delay_inventory = """
+import os, sys, time
+source = sys.argv.pop(1)
+remaining_walks = int(sys.argv.pop(1))
+fwalk = os.fwalk
+def delayed_fwalk(*args, **kwargs):
+    global remaining_walks
+    remaining_walks -= 1
+    if remaining_walks == 0:
+        print("inventory blocked", file=sys.stderr, flush=True)
+        time.sleep(30)
+    return fwalk(*args, **kwargs)
+os.fwalk = delayed_fwalk
+exec(source)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            source = acp_driver._EXPORT_T1_SOURCE_SCRIPT
+            identity = subprocess.run(
+                [sys.executable, "-I", "-c", source, str(ws)],
+                capture_output=True, text=True, timeout=10, check=True,
+            ).stdout.strip()
+            for walk in (1, 2):
+                with self.subTest(walk=walk):
+                    deadline = str(acp_driver.time.time() + 2)
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", delay_inventory, source, str(walk), str(ws), identity, deadline],
+                        capture_output=True, timeout=10,
+                    )
+                    self.assertIn(b"inventory blocked\n", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
