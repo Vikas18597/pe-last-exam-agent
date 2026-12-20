@@ -1,7 +1,8 @@
 # ACP Single-Session Driver & Telemetry Tools (`tools/acp/`)
 
-Pure-Python standard-library tooling for single-session `copilot --acp`
-experiments, separate from the Stage-2 entry point and submission manifest.
+Pure-Python standard-library tooling for local `copilot --acp` experiments,
+separate from the Stage-2 entry point and submission manifest. The solver
+uses one session; CC-EVG adds a separate verifier session.
 
 ## Modules
 
@@ -36,9 +37,9 @@ The offline tests require no credentials, helpers, task data or spend.
 
 `--mode` defaults to **`control`** (single-turn baseline). A pre-repair
 rollback snapshot and Turn 2 require one of the opt-ins below. They allow at
-most one follow-up, require verified routing for Turn 1 and at least 180 s
-remaining at dispatch, and bound the follow-up by the sub-deadline cap and
-cancellation margin.
+most one follow-up, require verified routing for Turn 1, and bound the follow-up
+by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
+`d_evg` also require at least 180 s remaining at dispatch.
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
@@ -51,15 +52,28 @@ cancellation margin.
   driver requires a nonblank assistant reply in the last closed Turn 2
   frame, in addition to confirmed ACP shutdown and verified routing. An
   `end_turn` without that reply is rejected as `turn2_reply_missing`.
+- `--mode cc_evg` and `--mode cc_evg_shadow` — use the
+  [shared CC-EVG verdict and repair rules](../../docs/competition-notes.md#cold-context-executable-verifier-cc-evg).
+  After a successful, route-verified Turn 1, the driver starts a separate
+  ACP process with a fresh Copilot home, no tools, and permissions denied.
+  It accepts the verifier's reply only after bounded shutdown and confirmation
+  that the prompt completed, there were no tool calls or permission requests,
+  and the finalized events verify the requested model. Both modes write a
+  `cc_evg` receipt, including the verifier session ID when available and
+  whether it was distinct. `cc_evg_shadow` never sends Turn 2. `cc_evg` can
+  send a repair in the original warm solver session if the shared checks
+  admit it, Turn 1's reply and route still match, and there is time for
+  validation and cleanup. Unconfirmed solver shutdown prevents post-repair
+  validation and rollback; it does not change legacy shutdown behavior.
 
 In legacy modes, the driver keeps host-side copies of the injected helpers,
 the boot manifest, and the initial inventory. Legacy checks leave intact
 public `/tmp` copies alone and atomically replace missing or changed copies.
-All checks use `python3 -I` and freshly staged backup files. D-EVG stages
-only the helpers required for each action and never installs them or its
-initial inventory at public `/tmp` paths. If the initial D-EVG inventory
-cannot be captured, for example because of a timeout or a symlinked workspace
-root, Turn 1 still runs; the interlude reports `snapshot_unavailable`.
+All checks use `python3 -I` and freshly staged backup files. The D-EVG and
+CC-EVG modes stage only the helpers required for each action and never install
+them or the initial D-EVG inventory at public `/tmp` paths. If that inventory
+cannot be captured, Turn 1 still runs. `d_evg` reports `snapshot_unavailable`;
+an executable `FAIL` in `cc_evg` cannot trigger repair without that baseline.
 
 The D-EVG receipt block contains counts, booleans and reason codes, not paths
 or cell contents. Check `post_turn2.reason` for rejections before reinspection,
@@ -74,10 +88,10 @@ An admitted Turn 2 uses a create-only Turn-1 snapshot at
 workspace and has its write bits removed. Legacy rollback covers only the
 manifest's visible workspace, restoring file bytes without copying the
 snapshot's read-only modes. It retains per-file hash checks without a final
-rehash. D-EVG uses the full-workspace snapshot and requires the captured
-episode snapshot identity for rollback. In this mode, ACP runs snapshot,
-rollback and cleanup helpers from `/`, so they do not have to start inside
-the mutable workspace root.
+rehash. `d_evg` and `cc_evg` use the full-workspace snapshot and require the
+captured episode snapshot identity for rollback. In these modes, ACP runs
+snapshot, rollback, and cleanup helpers from `/`, so they do not have to
+start inside the mutable workspace root.
 
 The driver attempts ownership-checked cleanup on episode exit, even if the
 snapshot command did not return a receipt. In returned receipts,
@@ -132,6 +146,11 @@ rates in
 Usage reconciliation is verified only when every reconciled counter is known.
 Unconfirmed counts and costs are `null`, not zero.
 
+With a CC-EVG verifier session, its per-turn usage is recorded separately in
+`telemetry.verifier_telemetry` and `cc_evg.verifier_telemetry`. The solver totals
+remain unchanged; `telemetry.episode_totals_including_verifier` adds each solver
+and verifier counter, leaving the sum `null` when either side is unknown.
+
 For model-specific reference costs, pass `model=` to
 `telemetry.reconcile_session_usage(...)`. See
 [`resolve_stage2_pricing`](telemetry.py#L41) for accepted IDs and aliases.
@@ -142,7 +161,9 @@ Each executed turn must resolve to the requested model only. For completed
 turns, Turn 1 can use unframed `data.usage` model IDs or session-wide
 `data.modelMetrics` as route evidence. Turn 2 needs model evidence from its own
 closed assistant frames; session-wide metrics do not establish its route or
-supply per-call counters.
+supply per-call counters. If a distinct CC-EVG verifier session was established,
+its finalized model evidence must also match for `served_model_verified_chk2`
+to be true.
 
 After ACP shutdown is confirmed, a cancelled turn can still verify its route
 without `assistant.turn_end`. Its last frame must contain attributable

@@ -313,8 +313,8 @@ For tooling outside the submission, see the
 ### Opt-in harness features
 
 In addition to `MODEL_NAME` and `REASONING_EFFORT`,
-[`Settings.from_env`](../harness/config.py) reads the four independent
-switches below. Only the exact lowercase value `true` enables a switch.
+[`Settings.from_env`](../harness/config.py) reads the switches below.
+Only the exact lowercase value `true` enables a switch.
 The [submission manifest](../submission.yaml) sets none of them, so the
 default model requests preserve the frozen S0 wire format. Output-token,
 wrap-up and tool-timeout settings still use fixed defaults; legacy
@@ -371,6 +371,65 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   further file RPCs, the agent returns the pre-repair summary and distinguishes
   rollback not attempted, interrupted, or completed but unverified. It logs
   reason codes and counts, not artifact content.
+- **`HARNESS_CC_EVG`:** Enables the
+  [Cold-Context Executable Verifier (`CC-EVG`)](#cold-context-executable-verifier-cc-evg)
+  after the usual pre-exit verification (`D-EVG` if selected). The
+  [Stage-2 agent](../harness/agent.py) sends a fresh tool-free request and
+  counts its completed reply in session usage. Both gates share one repair
+  turn. If the preceding gate used it, non-shadow CC-EVG logs
+  `repair_budget_exhausted` with `repair_skipped=true` and makes no cold request.
+- **`HARNESS_CC_EVG_SHADOW`:** With `HARNESS_CC_EVG=true`, records the CC-EVG
+  verdict without a CC-EVG repair, even if the earlier gate used the repair
+  turn, subject to the verifier deadline. This does not disable the earlier
+  gate or skip the verifier script and its workspace guard. This switch
+  alone has no effect.
+
+### Cold-Context Executable Verifier (CC-EVG)
+
+The [shared verifier](../harness/cc_evg.py) uses only the Python 3.12 standard
+library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off-turn-2-posture).
+
+1. **Cold-context isolation:** The verifier prompt accepts only the raw task
+   instruction, a sorted workspace inventory that does not follow symlinks,
+   and bounded UTF-8 text excerpts. Solver transcripts, reasoning, tool-call
+   history, and final summaries are never passed.
+2. **Executable verdict and workspace guard:** Both runtimes set aside
+   time for script execution and cleanup before dispatching the cold request.
+   The reply must be a single JSON object, raw or in one lowercase `json`
+   fence. It must contain a `checklist` of 1 to 25 items with unique valid IDs
+   and a syntactically valid Python 3.12 `verification_script` of at most
+   32,768 characters. The script runs in the task container with an
+   allowlisted environment, bounded output capture, and a default 30 s
+   subprocess timeout. `PASS` requires all assertions to pass; `FAIL` requires at least
+   one failing assertion. Both require a zero exit and valid JSON results
+   covering every ID exactly once. Invalid replies or results, timeout,
+   nonzero exit, or a detected workspace change yield `INCONCLUSIVE`.
+   The runner captures a byte-bounded snapshot before launch. After subprocess
+   cleanup (POSIX process group or Windows Job Object), it compares entry
+   metadata and file hashes across all configured roots, including roots
+   absent at capture. Detected differences trigger [restoration](../harness/snapshot.py)
+   even after timeout or crash; incomplete restoration is reported separately.
+   This is a before-and-after guard, not a read-only mount or an OS sandbox.
+   It shares the workspace exclusions of [D-EVG rollback](#deterministic-extended-verification-d-evg).
+   The [Stage-2 relay](../harness/gate_bridge.py) sends only checklist IDs and
+   returns each result once to limit payload size. For the protocol default
+   cwd `/`, it uses `/app` if present, otherwise the first existing guarded root.
+3. **Frozen-script monotonic comparison & rollback:** When `status == "FAIL"`
+   outside shadow mode, repair requires a usable D-EVG baseline and a snapshot
+   of the verified workspace generation. The warm solver receives only the
+   failed assertion IDs, codes, and bounded details as repair findings. The
+   runtime re-runs the **same script**, checked by SHA-256, without another
+   verifier request. Acceptance requires a conclusive result with fewer
+   failures and no assertion regressions, complete D-EVG evidence with no
+   [deliverable regressions](#deterministic-extended-verification-d-evg),
+   unchanged snapshot entries outside the D-EVG checked file set, and matching
+   generations for the verdict and validation. D-EVG need not show progress
+   of its own. On rejection, Stage-2 keeps the pre-repair summary, and both
+   runtimes attempt byte-exact rollback when they can safely do so.
+4. **Privacy-safe verdicts:** The shared receipt uses status, allowed reason
+   codes, counts, checklist positions, a script hash prefix, and outcome flags.
+   The Stage-2 log omits the hash. Neither includes verifier-generated labels,
+   task prompts, solver text, or file excerpts.
 
 ### Deterministic extended verification (D-EVG)
 

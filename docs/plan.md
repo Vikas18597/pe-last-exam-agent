@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-3 verification guidance).**
+**Last updated: 2026-12-20 (Wave 20 PR-4 CC-EVG documentation).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -32,7 +32,8 @@ Issues; each work item below becomes one Issue when it starts.
   19-C logging), **PR-2** ([opt-in harness features](competition-notes.md#opt-in-harness-features),
   merged), **PR-3** (opt-in [D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
   for Stage-2 and [local ACP](../tools/acp/README.md#default-off-turn-2-posture)),
-  and **PR-4** (`CC-EVG` cold-context executable verifier behind flags).
+  and **PR-4** ([CC-EVG](competition-notes.md#cold-context-executable-verifier-cc-evg)
+  in Stage-2 and [local ACP](../tools/acp/README.md#default-off-turn-2-posture)).
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
@@ -440,3 +441,13 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   changed or scored evaluation run executed.
 - 2026-12-20: Wave 20 PR-3 review tightened [verification and rollback](competition-notes.md#deterministic-extended-verification-d-evg)
   and [ACP repair admission](../tools/acp/README.md#default-off-turn-2-posture).
+- 2026-12-20: Wave 20 PR-4 added
+  [CC-EVG](competition-notes.md#cold-context-executable-verifier-cc-evg) with
+  [ACP opt-ins](../tools/acp/README.md#default-off-turn-2-posture) and
+  offline coverage in [`tests/test_cc_evg.py`](../tests/test_cc_evg.py).
+  Frozen artifacts (`system_baseline.txt`, `pre_exit_gate.py`), vendored PLE
+  files, and `submission.yaml` remain untouched; no readiness gate changed or
+  scored evaluation run executed.
+- 2026-12-20: Wave 20 PR-4 review and documentation clarified the final
+  [workspace guard and repair contract](competition-notes.md#cold-context-executable-verifier-cc-evg)
+  and [ACP admission](../tools/acp/README.md#default-off-turn-2-posture).

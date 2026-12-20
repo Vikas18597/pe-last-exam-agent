@@ -44,6 +44,8 @@ class Settings:
     enable_surgical_tools: bool = False
     enable_time_pacing: bool = False
     enable_d_evg: bool = False
+    enable_cc_evg: bool = False
+    cc_evg_shadow: bool = False
     context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
 
     @classmethod
@@ -58,6 +60,8 @@ class Settings:
             enable_surgical_tools=env.get("HARNESS_SURGICAL_TOOLS") == "true",
             enable_time_pacing=env.get("HARNESS_TIME_PACING") == "true",
             enable_d_evg=env.get("HARNESS_D_EVG") == "true",
+            enable_cc_evg=env.get("HARNESS_CC_EVG") == "true",
+            cc_evg_shadow=env.get("HARNESS_CC_EVG_SHADOW") == "true",
             context_budget_tokens=_parse_context_budget(
                 env.get("HARNESS_CONTEXT_BUDGET_TOKENS")
             ),

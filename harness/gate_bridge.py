@@ -15,9 +15,13 @@ from typing import Any
 import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness import d_evg, pre_exit_gate
+from harness import cc_evg, d_evg, pre_exit_gate, snapshot
 from harness.snapshot import (
-    RELAY_MAX_ARG_BYTES, _PATH_SCRIPT, _inventory_children, _is_directory_record, _with_directory_access,
+    RELAY_MAX_ARG_BYTES,
+    _PATH_SCRIPT,
+    _inventory_children,
+    _is_directory_record,
+    _with_directory_access,
 )
 import protocol
 import taskbridge
@@ -429,6 +433,28 @@ except _GateGuardLostError as exc:
 """
 
 
+_CC_EVG_EXEC = """
+import base64, json, linecache, sys, time, types, zlib
+req = json.loads(sys.argv[1])
+deadline = time.monotonic() + req["run_budget_s"]
+for name in ("snapshot", "cc_evg"):
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    filename = "<cc-evg-" + name + ">"
+    source = zlib.decompress(base64.b64decode(req[name])).decode("utf-8")
+    linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+    exec(compile(source, filename, "exec"), module.__dict__)
+script = zlib.decompress(base64.b64decode(req["script_zlib_b64"])).decode("utf-8")
+verdict = module.run_verification_script(
+    script, [{"id": cid} for cid in req["checklist_ids"]], req["roots"], workdir=req["workdir"],
+    timeout_s=req["timeout_s"], deadline=deadline,
+)
+del verdict["passed_assertions"], verdict["failed_assertions"]
+sys.stdout.buffer.write(json.dumps(verdict, ensure_ascii=False, separators=(",", ":"))
+                        .encode("utf-8", "backslashreplace"))
+"""
+
+
 def verify_pre_exit_gate_hash() -> bytes:
     """Returns gate bytes after asserting the frozen Wave 11 SHA-256."""
     data = PRE_EXIT_GATE_PATH.read_bytes()
@@ -440,10 +466,14 @@ def verify_pre_exit_gate_hash() -> bytes:
     return data
 
 
+def _is_root_workdir(workdir: str) -> bool:
+    return posixpath.normpath(workdir) in ("/", "//")
+
+
 def _roots_for(workdir: str | None, *, strict: bool = False) -> tuple[str, ...]:
     roots = list(pre_exit_gate.DEFAULT_ROOTS)
     if workdir and workdir.startswith("/") and workdir not in ("/", *roots) and (
-        not strict or posixpath.normpath(workdir) != "/"
+        not strict or not _is_root_workdir(workdir)
     ):
         roots.append(workdir)
     return tuple(roots)
@@ -956,6 +986,13 @@ class PreExitGateBridge:
         self._remaining(deadline, timeout_sec)
         return {path: (info[3], tuple(info[4])) for path, info in files.items()}
 
+    async def cc_evg_workspace_inventory(
+        self, session: Any, *, roots: list[str], deadline: float | None = None,
+    ) -> dict[str, tuple[str, tuple[int, ...]]]:
+        return cc_evg.generation_inventory(
+            await self._workspace_inventory(session, roots=roots, deadline=deadline)
+        )
+
     async def inspect_d_evg(
         self,
         session: Any,
@@ -1057,3 +1094,178 @@ class PreExitGateBridge:
             gate_turns_used,
             roots=roots,
         )
+
+    async def collect_cold_context(
+        self,
+        session: Any,
+        *,
+        timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        """Collects cold-context workspace inventory and bounded read-only excerpts."""
+        gate_deadline = asyncio.get_running_loop().time() + timeout_sec
+        deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
+        roots = _canonical_workspace_roots(
+            list(_roots_for(getattr(session, "workdir", None), strict=True))
+        )
+        try:
+            walked, files = await self._collect_metadata(
+                session,
+                roots,
+                [],
+                deadline,
+                timeout_sec,
+                strict=True,
+                full=True,
+            )
+            candidates: list[tuple[str, list[Any], str]] = []
+            for fp in sorted(set(walked) & files.keys()):
+                info = files[fp]
+                if info[3] != "file":
+                    continue
+                if (
+                    pre_exit_gate._is_scratch(fp)
+                    or not d_evg.workspace_path_visible(fp, roots)
+                ):
+                    continue
+                ext = posixpath.splitext(fp)[1].lower()
+                candidates.append((fp, info, ext))
+
+            inventory: list[dict[str, Any]] = []
+            for fp, info, ext in candidates[: cc_evg.MAX_INVENTORY_ENTRIES]:
+                matched_root = next(
+                    (
+                        r for r in roots
+                        if fp == r or fp.startswith(r.rstrip("/") + "/")
+                    ),
+                    roots[0],
+                )
+                relpath = posixpath.relpath(fp, matched_root)
+                inventory.append({
+                    "path": fp,
+                    "relpath": relpath,
+                    "size_bytes": int(info[0]),
+                    "ext": ext,
+                })
+
+            excerpts: dict[str, str] = {}
+            remaining_bytes = cc_evg.MAX_TOTAL_EXCERPT_BYTES
+            for fp, info, ext in candidates[: cc_evg.MAX_INVENTORY_ENTRIES]:
+                if len(excerpts) >= cc_evg.MAX_EXCERPT_FILES or remaining_bytes <= 0:
+                    break
+                size_bytes = int(info[0])
+                if (
+                    ext not in cc_evg.TEXT_EXCERPT_EXTS
+                    or size_bytes <= 0
+                    or size_bytes > cc_evg.MAX_EXCERPT_FILE_BYTES
+                ):
+                    continue
+                try:
+                    raw = await self._read_file_bounded(
+                        session, fp, info, deadline, timeout_sec, strict=True,
+                    )
+                except (taskbridge.Cancelled, asyncio.CancelledError):
+                    raise
+                except TimeoutError:
+                    raise
+                except Exception:
+                    continue
+                per_cap = min(cc_evg.MAX_EXCERPT_BYTES_PER_FILE, remaining_bytes)
+                excerpt = cc_evg.extract_safe_text_excerpt(raw, max_bytes=per_cap)
+                if excerpt is not None:
+                    excerpts[fp] = excerpt
+                    remaining_bytes -= len(excerpt.encode("utf-8"))
+
+            return {
+                "ok": True,
+                "error": None,
+                "roots": roots,
+                "inventory": inventory,
+                "excerpts": excerpts,
+            }
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception:
+            return {
+                "ok": False,
+                "error": "cold_context_unavailable",
+                "roots": [],
+                "inventory": [],
+                "excerpts": {},
+            }
+
+    async def run_cc_evg_script(
+        self,
+        session: Any,
+        script: str,
+        checklist: list[dict[str, str]],
+        roots: list[str],
+        *,
+        timeout_sec: float | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        """Relays a frozen verifier to the task container under the CC-EVG workspace guard."""
+        script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        canonical_roots = _canonical_workspace_roots(list(roots))
+        timeout_sec = cc_evg.DEFAULT_SCRIPT_TIMEOUT_S if timeout_sec is None else timeout_sec
+        gate_deadline = asyncio.get_running_loop().time() + timeout_sec + 15.0
+        deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
+
+        def inconclusive(reason):
+            return cc_evg.evaluate_script_execution(
+                checklist=checklist, script_sha256=script_sha, timed_out=False,
+                exit_code=None, stdout_text="", stdout_truncated=False,
+                workspace_mutated=False, failure_reason=reason,
+            )
+
+        try:
+            modules = {
+                module.__name__.rsplit(".", 1)[-1]: base64.b64encode(
+                    zlib.compress(Path(module.__file__).read_bytes(), 9)
+                ).decode("ascii")
+                for module in (snapshot, cc_evg)
+            }
+            before_inv = await self.cc_evg_workspace_inventory(
+                session, roots=canonical_roots, deadline=deadline,
+            )
+            workdir = getattr(session, "workdir", None)
+            if workdir is not None and _is_root_workdir(workdir):
+                workdir = "/app" if "/app" in before_inv else None
+            exec_budget = self._remaining(deadline, timeout_sec)
+            run_budget = exec_budget - cc_evg.SCRIPT_EXEC_RESERVE_S
+            if run_budget <= 0:
+                return inconclusive("script_timeout")
+            request = {
+                **modules,
+                "script_zlib_b64": base64.b64encode(zlib.compress(script.encode("utf-8"), 9)).decode("ascii"),
+                "checklist_ids": [item["id"] for item in checklist],
+                "roots": canonical_roots,
+                "workdir": workdir,
+                "timeout_s": timeout_sec,
+                "run_budget_s": run_budget,
+            }
+            cmd = _build_python_cmd(_CC_EVG_EXEC, request)
+            async with asyncio.timeout(self._remaining(deadline, timeout_sec)):
+                res = await session.exec(cmd, timeout_sec=int(exec_budget))
+            if res.get("timed_out"):
+                return inconclusive("script_timeout")
+            if res.get("truncated"):
+                return inconclusive("script_stdout_truncated")
+            if res.get("exit_code") != 0:
+                return inconclusive("script_execution_failed")
+            payload = _extract_json(str(res.get("output", "")))
+            payload["passed_assertions"] = [row for row in payload["results"] if row["passed"]]
+            payload["failed_assertions"] = [row for row in payload["results"] if not row["passed"]]
+            if payload["status"] in ("PASS", "FAIL"):
+                if payload["script_sha256"] != script_sha or before_inv != await self.cc_evg_workspace_inventory(
+                    session, roots=canonical_roots, deadline=deadline,
+                ):
+                    return inconclusive("verdict_generation_mismatch")
+                payload["workspace_generation"] = before_inv
+            return payload
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except TimeoutError:
+            return inconclusive("script_timeout")
+        except Exception:
+            return inconclusive("script_execution_failed")

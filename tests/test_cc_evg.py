@@ -1,0 +1,1927 @@
+"""Unit and end-to-end tests for Wave 20 PR-4 (Shared Cold-Context Executable Verifier CC-EVG).
+
+Covers all 9 acceptance-criteria areas across both Stage-2 (serve.py) and ACP (tools/acp/):
+1. Cold-context isolation canary tests (Stage-2 & ACP).
+2. Fail-closed INCONCLUSIVE matrix (empty, prose-only, malformed JSON, syntax error,
+   timeout, runtime crash, workspace mutation -> 0 repairs).
+3. Shadow mode (HARNESS_CC_EVG_SHADOW=true & ACP --mode cc_evg_shadow -> 0 repairs,
+   byte-identical workspace, privacy-safe receipt).
+4. Passing executable assertions (PASS -> 0 repairs).
+5. Failing assertion -> surgical repair -> exact frozen script re-run PASS (verifier LLM
+   called only once).
+6. Failing assertion -> bad repair (regression, still failing, pre-existing input mutation,
+   junk file, D-EVG defect) -> rejected + byte-exact rollback + pre-repair reply restored.
+7. Shared <= 1 repair budget across D-EVG and CC-EVG.
+8. Privacy-safe logging and receipts (zero raw instruction, canary, or file content).
+9. ACP driver modes, distinct cold session/new, telemetry accounting, frozen gate SHA-256,
+   and backward compatibility for existing modes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextlib import nullcontext
+from functools import partial
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path, PurePosixPath
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Any
+from unittest.mock import Mock, patch
+import zipfile
+
+import serve
+
+from harness import VENDOR_DIR  # noqa: F401
+from harness import cc_evg
+from harness import d_evg
+from harness import pre_exit_gate
+from harness.agent import make_handler
+from harness.config import Settings
+from harness.gate_bridge import PreExitGateBridge
+import taskbridge
+from tools.acp import acp_single_session_driver as acp_driver
+import websockets
+
+from tests.fakes import ScriptedModelClient, make_text_reply, make_tool_reply
+from tests.mock_evaluator import MockEvaluator
+import protocol
+
+_FROZEN_GATE_HASH = "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
+_FROZEN_BASELINE_HASH = "7e302627d5d6ec264bac7d48ddc164a72194be84e179494fd1820940d5faedae"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _minimal_div0_xlsx_bytes() -> bytes:
+    """Builds a minimal valid .xlsx containing a #DIV/0! error cell."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Calc" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            'Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1">'
+            '<c r="A1" t="e"><f>1/0</f><v>#DIV/0!</v></c>'
+            "</row></sheetData></worksheet>",
+        )
+    return buf.getvalue()
+
+
+def _minimal_clean_xlsx_bytes() -> bytes:
+    """Builds a minimal valid .xlsx with zero formula errors."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Calc" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            'Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1">'
+            '<c r="A1" t="n"><f>21+21</f><v>42</v></c>'
+            "</row></sheetData></worksheet>",
+        )
+    return buf.getvalue()
+
+
+def _verifier_json_payload(checklist: list[dict[str, str]], script: str) -> str:
+    return json.dumps({
+        "checklist": checklist,
+        "verification_script": script,
+    })
+
+
+def _result_total_verifier_payload(expected_total: int = 42) -> str:
+    script = f"""import json, os
+p = os.path.join("output", "result.json")
+if not os.path.isfile(p):
+    out = [{{"id": "total_exact", "passed": False, "code": "MISSING_FILE", "detail": "output/result.json missing"}}]
+else:
+    data = json.loads(open(p, encoding="utf-8").read())
+    ok = data.get("total") == {expected_total}
+    out = [{{
+        "id": "total_exact",
+        "passed": ok,
+        "code": "OK" if ok else "TOTAL_MISMATCH",
+        "detail": "ok" if ok else f"SECRET_DETAIL_TOKEN got={{data.get('total')}}",
+    }}]
+print(json.dumps({{"results": out}}))
+"""
+    return _verifier_json_payload(
+        [{"id": "total_exact", "requirement": f"output/result.json total must equal {expected_total}"}],
+        script,
+    )
+
+
+def _run_gate_command_in_workspace(
+    cmd: str,
+    workspace: Path,
+    workdir: str = "/app",
+) -> dict[str, Any]:
+    """Executes a PreExitGateBridge PY=... command locally against a temp workspace."""
+    resolved_cwd = workspace.resolve()
+    parts = cmd.split(" && ", 1)
+    if len(parts) != 2:
+        raise AssertionError(f"Unexpected gate command format: {cmd[:120]}")
+    argv = shlex.split(parts[1])
+    request = json.loads(argv[-1])
+    program = argv[-2]
+    is_metadata = "roots" in request and "script_zlib_b64" not in request and "op" not in request
+    remote_roots: dict[str, str] = {}
+    absent_roots: dict[str, Path] = {}
+    paths: dict[str, str] = {}
+
+    def map_remote(path: str) -> str:
+        if path == workdir:
+            local = str(resolved_cwd)
+        elif path.startswith(workdir + "/"):
+            local = str(resolved_cwd / path[len(workdir) + 1 :])
+        else:
+            mapped = resolved_cwd.parent / "_absent" / path.lstrip("/")
+            absent_roots[path] = mapped
+            local = str(mapped)
+        paths[local] = path
+        return local
+
+    if "roots" in request:
+        mapped_roots = []
+        for r in request["roots"]:
+            lr = map_remote(r)
+            remote_roots[lr] = r
+            mapped_roots.append(lr)
+        request["roots"] = mapped_roots
+    if "cited" in request and isinstance(request["cited"], list):
+        request["cited"] = [map_remote(p) for p in request["cited"]]
+    if "workspace_roots" in request and isinstance(request["workspace_roots"], list):
+        request["workspace_roots"] = [map_remote(p) for p in request["workspace_roots"]]
+    if "workdir" in request and isinstance(request["workdir"], str):
+        request["workdir"] = map_remote(request["workdir"])
+    if "root" in request and isinstance(request["root"], str):
+        request["root"] = map_remote(request["root"])
+    if "path" in request and isinstance(request["path"], str):
+        request["path"] = map_remote(request["path"])
+    if "paths" in request and isinstance(request["paths"], list):
+        request["paths"] = [map_remote(p) for p in request["paths"]]
+    if "files" in request and isinstance(request["files"], list):
+        for item in request["files"]:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                item["path"] = map_remote(item["path"])
+    if "entries" in request and isinstance(request["entries"], dict):
+        request["entries"] = {
+            map_remote(k): v for k, v in request["entries"].items()
+        }
+    elif "entries" in request and isinstance(request["entries"], list):
+        for item in request["entries"]:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                item["path"] = map_remote(item["path"])
+    if "directories" in request and isinstance(request["directories"], list):
+        for item in request["directories"]:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                item["path"] = map_remote(item["path"])
+    if "links" in request and isinstance(request["links"], list):
+        for item in request["links"]:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                item["path"] = map_remote(item["path"])
+
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", program, json.dumps(request)],
+        capture_output=True,
+        cwd=str(resolved_cwd),
+        timeout=20,
+        check=False,
+    )
+    output = proc.stdout.decode("utf-8", "replace")
+    if proc.returncode == 0 and is_metadata:
+        view = json.loads(output)
+
+        def remote(path: str) -> str:
+            p = Path(path)
+            try:
+                rel = p.relative_to(resolved_cwd)
+                return workdir if not rel.parts else f"{workdir}/{rel.as_posix()}"
+            except ValueError:
+                pass
+            for root_str, mapped in absent_roots.items():
+                try:
+                    rel = p.relative_to(mapped)
+                    return root_str if not rel.parts else f"{root_str}/{rel.as_posix()}"
+                except ValueError:
+                    continue
+            raise AssertionError(f"Unexpected local path: {path}")
+
+        mapped_entries = []
+        for kind, fp, info in view["entries"]:
+            mapped_info = (
+                [info[0], info[1], remote(info[2]), *info[3:]]
+                if info is not None
+                else None
+            )
+            mapped_entries.append([kind, remote_roots.get(fp, remote(fp)), mapped_info])
+        view["entries"] = mapped_entries
+        output = json.dumps(view)
+    if proc.returncode == 0 and request.get("op") == "unlink":
+        output = json.dumps({"removed": [paths[p] for p in json.loads(output)["removed"]]})
+
+    combined = output + proc.stderr.decode("utf-8", "replace")
+    raw_bytes = combined.encode("utf-8")
+    truncated = len(raw_bytes) > protocol.MAX_OUTPUT_BYTES
+    if truncated:
+        combined = raw_bytes[: protocol.MAX_OUTPUT_BYTES].decode("utf-8", "replace")
+    return {
+        "exit_code": proc.returncode,
+        "output": combined,
+        "truncated": truncated,
+        "timed_out": False,
+    }
+
+
+class _WorkspaceMockEvaluator(MockEvaluator):
+    """MockEvaluator backed by a real temporary directory."""
+
+    def __init__(self, workspace: Path, workdir: str = "/app"):
+        super().__init__(workdir=workdir)
+        self.workspace = workspace.resolve()
+        self.workspace_root = PurePosixPath(workdir).as_posix()
+
+    def _map_path(self, path: str) -> Path:
+        if path == self.workspace_root:
+            return self.workspace
+        if path.startswith(self.workspace_root + "/"):
+            return self.workspace / path[len(self.workspace_root) + 1 :]
+        raise AssertionError(f"Unexpected container path: {path}")
+
+    def _handle_read(self, msg: dict[str, Any]) -> dict[str, Any]:
+        target = self._map_path(msg["path"])
+        if not target.is_file():
+            return {"ok": False, "error": f"file not found: {msg['path']}"}
+        data = target.read_bytes()
+        return {
+            "ok": True,
+            "content_b64": base64.b64encode(data).decode("ascii"),
+            "size": len(data),
+            "truncated": False,
+        }
+
+    def _handle_write(self, msg: dict[str, Any]) -> dict[str, Any]:
+        target = self._map_path(msg["path"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        chunk = msg["content"]
+        if msg.get("append") and target.exists():
+            data = target.read_bytes() + chunk
+        else:
+            data = chunk
+        target.write_bytes(data)
+        return {"ok": True, "size": len(data)}
+
+    def _handle_exec(self, msg: dict[str, Any]) -> dict[str, Any]:
+        cmd = msg["command"]
+        if cmd.startswith("PY="):
+            res = _run_gate_command_in_workspace(cmd, self.workspace, self.workspace_root)
+            return {"ok": True, **res}
+
+        if cmd.startswith("WRITE_B64 "):
+            _, path_str, b64_data = cmd.split(" ", 2)
+            target = self._map_path(path_str)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(base64.b64decode(b64_data))
+            return {
+                "ok": True,
+                "exit_code": 0,
+                "output": f"wrote {path_str}\n",
+                "truncated": False,
+                "timed_out": False,
+            }
+
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "output": "ok\n",
+            "truncated": False,
+            "timed_out": False,
+        }
+
+
+async def _start_serve_ws(client, *, env=None, gate=None):
+    handler_factory = (
+        nullcontext()
+        if gate is None
+        else patch.object(serve, "make_handler", partial(make_handler, gate_bridge=gate))
+    )
+    with (
+        handler_factory,
+        patch.dict(os.environ, env or {}, clear=True),
+        patch.object(serve, "OpenAIModelClient", return_value=client),
+        patch.object(taskbridge, "run", new_callable=Mock) as run,
+    ):
+        serve.main()
+        run.assert_called_once()
+        (handler,) = run.call_args.args
+
+    async def on_connect(ws):
+        await taskbridge._session(ws, handler)
+
+    server = await websockets.serve(on_connect, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, f"ws://127.0.0.1:{port}"
+
+
+class ConfigCCEvgFlagTests(unittest.TestCase):
+    def test_cc_evg_flags_default_off_and_require_exact_lowercase_true(self) -> None:
+        s_default = Settings.from_env({})
+        self.assertFalse(s_default.enable_cc_evg)
+        self.assertFalse(s_default.cc_evg_shadow)
+
+        for non_true in ("", "1", "True", "TRUE", "yes", "false", "0"):
+            s = Settings.from_env({
+                "HARNESS_CC_EVG": non_true,
+                "HARNESS_CC_EVG_SHADOW": non_true,
+            })
+            self.assertFalse(s.enable_cc_evg, non_true)
+            self.assertFalse(s.cc_evg_shadow, non_true)
+
+        s_on = Settings.from_env({
+            "HARNESS_CC_EVG": "true",
+            "HARNESS_CC_EVG_SHADOW": "true",
+            "HARNESS_MAX_REPAIR_TURNS": "99",
+        })
+        self.assertTrue(s_on.enable_cc_evg)
+        self.assertTrue(s_on.cc_evg_shadow)
+
+    def test_frozen_files_sha256_intact(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        gate_hash = _sha256_bytes((repo_root / "harness" / "pre_exit_gate.py").read_bytes())
+        prompt_hash = _sha256_bytes(
+            (repo_root / "harness" / "prompts" / "system_baseline.txt").read_bytes()
+        )
+        self.assertEqual(gate_hash, _FROZEN_GATE_HASH)
+        self.assertEqual(prompt_hash, _FROZEN_BASELINE_HASH)
+
+
+class CCEvgCoreUnitTests(unittest.TestCase):
+    def test_cold_context_builder_bounds_excerpts_and_skips_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            (ws / "output").mkdir()
+            multi_byte = "\u20ac" * 155
+            (ws / "output" / "summary.json").write_text(json.dumps({"note": multi_byte}, ensure_ascii=False), encoding="utf-8")
+            (ws / "output" / "binary.bin").write_bytes(b"\x00\x01\x02\x03PNGDATA")
+            (ws / "output" / "big.txt").write_text("X" * 5000, encoding="utf-8")
+            (ws / "output" / "zr.txt").write_text(multi_byte, encoding="utf-8")
+
+            ctx = cc_evg.collect_cold_workspace_context(
+                [ws], max_file_bytes=512, max_total_excerpt_bytes=403, max_excerpt_bytes_per_file=400,
+            )
+            self.assertTrue(ctx["ok"], ctx)
+            rel_paths = [Path(row["path"]).relative_to(ws).as_posix() for row in ctx["inventory"]]
+            self.assertEqual(
+                rel_paths,
+                ["output/big.txt", "output/binary.bin", "output/summary.json", "output/zr.txt"],
+            )
+            excerpt_rels = [Path(p).relative_to(ws).as_posix() for p in ctx["excerpts"]]
+            self.assertIn("output/summary.json", excerpt_rels)
+            self.assertNotIn("output/binary.bin", excerpt_rels)
+            self.assertLessEqual(sum(len(v.encode("utf-8")) for v in ctx["excerpts"].values()), 403)
+            self.assertIn("\u20ac", ctx["excerpts"][str(ws / "output" / "summary.json")])
+
+            cold_messages = cc_evg.build_cold_verifier_messages(
+                "Compute total=42 in output/summary.json",
+                ctx["inventory"],
+                ctx["excerpts"],
+            )
+            self.assertEqual(len(cold_messages), 2)
+            self.assertEqual(cold_messages[0]["role"], "system")
+            self.assertIn("verification_script", cold_messages[0]["content"])
+            self.assertEqual(cold_messages[1]["role"], "user")
+            self.assertIn("Compute total=42", cold_messages[1]["content"])
+            self.assertIn("summary.json", cold_messages[1]["content"])
+
+    def test_cold_prompt_keeps_the_instruction_and_bounds_encoded_excerpts(self) -> None:
+        raw = "Task description\n" + "x" * 49_000 + "\x00\nRequired final deliverable."
+        excerpts = {f"{i}.txt": "\u20ac" * 4000 for i in range(10)}
+        for content in (
+            cc_evg.build_cold_verifier_messages(raw, [], excerpts)[1]["content"],
+            cc_evg.build_cold_verifier_prompt(raw, [], excerpts),
+        ):
+            payload = json.loads(content.split("\n\n")[-1])
+            self.assertEqual(payload["task_instruction"], raw)
+            sizes = [len(text.encode("utf-8")) for text in payload["readonly_excerpts"].values()]
+            self.assertGreater(sum(sizes), 0)
+            self.assertLessEqual(max(sizes), 4000)
+            self.assertLessEqual(sum(sizes), 24000)
+
+    def test_parse_verifier_response_accepts_raw_and_single_json_fence(self) -> None:
+        raw = _result_total_verifier_payload(42)
+        parsed_raw = cc_evg.parse_verifier_response(raw)
+        self.assertEqual(parsed_raw["status"], "READY")
+        self.assertEqual(len(parsed_raw["checklist"]), 1)
+        self.assertEqual(parsed_raw["checklist"][0]["id"], "total_exact")
+
+        fenced = f"```json\n{raw}\n```"
+        parsed_fenced = cc_evg.parse_verifier_response(fenced)
+        self.assertEqual(parsed_fenced["status"], "READY")
+        self.assertEqual(parsed_fenced["verification_script"], parsed_raw["verification_script"])
+
+    def test_parse_verifier_response_fail_closed_inconclusive_matrix(self) -> None:
+        cases = [
+            ("empty", "", "empty_verifier_response"),
+            ("whitespace", "   \n\t ", "empty_verifier_response"),
+            ("prose_only", "The deliverable looks wrong. Please fix total.", "malformed_or_prose_response"),
+            (
+                "mixed_prose_and_fence",
+                f"Here is my review:\n```json\n{_result_total_verifier_payload(42)}\n```",
+                "malformed_or_prose_response",
+            ),
+            ("malformed_json", '{"checklist": [}', "invalid_json"),
+            ("not_object", "[1, 2, 3]", "malformed_or_prose_response"),
+            ("bare_fence", f"```\n{_result_total_verifier_payload()}\n```", "malformed_or_prose_response"),
+            ("uppercase_fence", f"```JSON\n{_result_total_verifier_payload()}\n```", "malformed_or_prose_response"),
+            ("duplicate_keys", '{"checklist": [], "checklist": [], "verification_script": "print(1)"}', "invalid_json"),
+            ("whitespace_id", _verifier_json_payload([{"id": " check ", "requirement": "r"}], "print(1)"), "invalid_checklist"),
+            ("empty_checklist", json.dumps({"checklist": [], "verification_script": "print(1)"}), "invalid_checklist"),
+            (
+                "duplicate_ids",
+                json.dumps({
+                    "checklist": [
+                        {"id": "dup_id", "requirement": "a"},
+                        {"id": "dup_id", "requirement": "b"},
+                    ],
+                    "verification_script": "print(1)",
+                }),
+                "invalid_checklist",
+            ),
+            (
+                "invalid_id_chars",
+                json.dumps({
+                    "checklist": [{"id": "../escape", "requirement": "bad"}],
+                    "verification_script": "print(1)",
+                }),
+                "invalid_checklist",
+            ),
+            (
+                "too_many_checklist_items",
+                json.dumps({
+                    "checklist": [
+                        {"id": f"c_{i}", "requirement": "req"}
+                        for i in range(26)
+                    ],
+                    "verification_script": "print(1)",
+                }),
+                "invalid_checklist",
+            ),
+            (
+                "missing_script",
+                json.dumps({"checklist": [{"id": "a", "requirement": "r"}]}),
+                "missing_verification_script",
+            ),
+            (
+                "script_too_large",
+                json.dumps({
+                    "checklist": [{"id": "a", "requirement": "r"}],
+                    "verification_script": "x = 1\n" * 6000,
+                }),
+                "script_too_large",
+            ),
+            (
+                "syntax_error",
+                json.dumps({
+                    "checklist": [{"id": "a", "requirement": "r"}],
+                    "verification_script": "def broken(:\n    pass\n",
+                }),
+                "invalid_script_syntax",
+            ),
+        ]
+        for label, text, expected_reason in cases:
+            with self.subTest(case=label):
+                res = cc_evg.parse_verifier_response(text)
+                self.assertEqual(res["status"], "INCONCLUSIVE", res)
+                self.assertEqual(res["reason"], expected_reason, res)
+
+    def test_run_verification_script_pass_fail_timeout_crash_mutation_and_env_strip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "output").mkdir()
+            (ws / "output" / "result.json").write_text('{"total": 42}', encoding="utf-8")
+
+            # 1. PASS
+            parsed = cc_evg.parse_verifier_response(_result_total_verifier_payload(42))
+            res_pass = cc_evg.run_verification_script(
+                parsed["verification_script"], parsed["checklist"], [ws], timeout_s=10.0,
+            )
+            self.assertEqual(res_pass["status"], "PASS", res_pass)
+            self.assertEqual(res_pass["passed_count"], 1)
+            self.assertEqual(res_pass["failed_count"], 0)
+            self.assertFalse(res_pass["workspace_mutated"])
+
+            # 2. FAIL
+            (ws / "output" / "result.json").write_text('{"total": 7}', encoding="utf-8")
+            res_fail = cc_evg.run_verification_script(
+                parsed["verification_script"], parsed["checklist"], [ws], timeout_s=10.0,
+            )
+            self.assertEqual(res_fail["status"], "FAIL", res_fail)
+            self.assertEqual(res_fail["failed_count"], 1)
+            self.assertEqual(res_fail["failed_assertions"][0]["id"], "total_exact")
+            self.assertEqual(res_fail["failed_assertions"][0]["code"], "TOTAL_MISMATCH")
+
+            # 3. Timeout -> INCONCLUSIVE
+            res_timeout = cc_evg.run_verification_script(
+                "import time\ntime.sleep(5)\nprint('{\"results\": []}')\n",
+                parsed["checklist"],
+                [ws],
+                timeout_s=0.3,
+            )
+            self.assertEqual(res_timeout["status"], "INCONCLUSIVE", res_timeout)
+            self.assertEqual(res_timeout["reason"], "script_timeout")
+
+            # 4. Runtime crash -> INCONCLUSIVE
+            res_crash = cc_evg.run_verification_script(
+                "raise RuntimeError('boom')\n",
+                parsed["checklist"],
+                [ws],
+                timeout_s=5.0,
+            )
+            self.assertEqual(res_crash["status"], "INCONCLUSIVE", res_crash)
+            self.assertEqual(res_crash["reason"], "script_runtime_error")
+
+            # 5. Missing checklist ID -> INCONCLUSIVE
+            res_missing = cc_evg.run_verification_script(
+                'import json; print(json.dumps({"results": []}))\n',
+                parsed["checklist"],
+                [ws],
+                timeout_s=5.0,
+            )
+            self.assertEqual(res_missing["status"], "INCONCLUSIVE", res_missing)
+            self.assertEqual(res_missing["reason"], "missing_checklist_results")
+
+            # 6. Script mutates workspace -> INCONCLUSIVE (even if it prints PASS!)
+            mut_script = (
+                'import json\n'
+                'open("output/sneaky.txt", "w").write("mutated")\n'
+                'print(json.dumps({"results": [{"id": "total_exact", "passed": True, "code": "OK", "detail": "ok"}]}))\n'
+            )
+            res_mut = cc_evg.run_verification_script(
+                mut_script, parsed["checklist"], [ws], timeout_s=5.0,
+            )
+            self.assertEqual(res_mut["status"], "INCONCLUSIVE", res_mut)
+            self.assertEqual(res_mut["reason"], "workspace_mutated_by_verifier")
+            self.assertTrue(res_mut["workspace_mutated"])
+            self.assertEqual(sorted(p.name for p in (ws / "output").iterdir()), ["result.json"])
+
+            # 7. Credential stripping in subprocess environment
+            env_script = (
+                'import json, os\n'
+                'leaked = [k for k in ("OPENAI_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "COPILOT_TOKEN") if k in os.environ]\n'
+                'print(json.dumps({"results": [{"id": "total_exact", "passed": not leaked, "code": "OK" if not leaked else "LEAK", "detail": ",".join(leaked)}]}))\n'
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "OPENAI_API_KEY": "sk-secret",
+                    "GH_TOKEN": "ghp_secret",
+                    "AWS_SECRET_ACCESS_KEY": "aws_secret",
+                    "COPILOT_TOKEN": "cop_secret",
+                },
+            ):
+                res_env = cc_evg.run_verification_script(
+                    env_script, parsed["checklist"], [ws], timeout_s=5.0,
+                )
+            self.assertEqual(res_env["status"], "PASS", res_env)
+
+    def test_verifier_restores_absent_roots_on_success_or_crash(self) -> None:
+        creations = [
+            "root.write_bytes(b'new')",
+            "root.mkdir(); (root / 'nested.txt').write_bytes(b'new')",
+        ]
+        if os.name != "nt":
+            creations.append("root.symlink_to('missing-target')")
+        for create in creations:
+            for crash in (False, True):
+                with self.subTest(create=create, crash=crash), tempfile.TemporaryDirectory() as tmp:
+                    workspace = Path(tmp).resolve() / "workspace"
+                    workspace.mkdir()
+                    (workspace / "original.txt").write_bytes(b"original")
+                    absent = workspace.with_name("absent")
+                    script = (
+                        "from pathlib import Path\n"
+                        "assert Path('original.txt').read_bytes() == b'original'\n"
+                        f"root = Path({str(absent)!r})\n"
+                        f"{create}\n"
+                        'print(\'{"results":[{"id":"check","passed":true,"code":"OK","detail":"ok"}]}\')\n'
+                        + ("raise SystemExit(2)\n" if crash else "")
+                    )
+                    verdict = cc_evg.run_verification_script(
+                        script, [{"id": "check"}], [absent, workspace],
+                    )
+                    self.assertEqual(verdict["status"], "INCONCLUSIVE", verdict)
+                    self.assertEqual(verdict["reason"], "workspace_mutated_by_verifier")
+                    self.assertFalse(os.path.lexists(absent))
+                    self.assertEqual((workspace / "original.txt").read_bytes(), b"original")
+
+    def test_verifier_generation_and_restore_exclude_git_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            report = workspace / "report.txt"
+            report.write_bytes(b"original")
+            git = workspace / ".git"
+            git.mkdir()
+            index = git / "index"
+            index.write_bytes(b"old index")
+            nested = workspace / "nested"
+            nested.mkdir()
+            generation = cc_evg.workspace_generation([workspace])
+
+            index.write_bytes(b"new index")
+            git_file = nested / ".git"
+            git_file.write_bytes(b"gitdir: elsewhere\n")
+            self.assertEqual(cc_evg.workspace_generation([workspace]), generation)
+
+            verdict = cc_evg.run_verification_script(
+                "from pathlib import Path\n"
+                "Path('report.txt').write_bytes(b'mutated')\n",
+                [{"id": "check"}], [workspace],
+            )
+            self.assertEqual(verdict["status"], "INCONCLUSIVE", verdict)
+            self.assertEqual(verdict["reason"], "workspace_mutated_by_verifier")
+            self.assertEqual(report.read_bytes(), b"original")
+            self.assertEqual(index.read_bytes(), b"new index")
+            self.assertEqual(git_file.read_bytes(), b"gitdir: elsewhere\n")
+
+    def test_verifier_rolls_back_readonly_file_replacement_and_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            report = workspace / "report.txt"
+            report.write_bytes(b"original")
+            report.chmod(stat.S_IREAD)
+            original_mode = stat.S_IMODE(report.stat().st_mode)
+            verdict = cc_evg.run_verification_script(
+                "from pathlib import Path\n"
+                "import stat\n"
+                "report, extra = Path('report.txt'), Path('extra.txt')\n"
+                "report.chmod(stat.S_IREAD | stat.S_IWRITE)\n"
+                "for path in (report, extra):\n"
+                "    path.write_bytes(b'mutated')\n"
+                "    path.chmod(stat.S_IREAD)\n"
+                "raise SystemExit(2)\n",
+                [{"id": "check"}], [workspace],
+            )
+            self.assertEqual(verdict["status"], "INCONCLUSIVE", verdict)
+            self.assertEqual(verdict["reason"], "workspace_mutated_by_verifier")
+            self.assertEqual(report.read_bytes(), b"original")
+            self.assertEqual(stat.S_IMODE(report.stat().st_mode), original_mode)
+            self.assertFalse((workspace / "extra.txt").exists())
+
+    def test_script_failure_rejects_nonzero_and_ambiguous_results(self) -> None:
+        checklist = [{"id": "check", "requirement": "r"}]
+        valid = '{"results":[{"id":"check","passed":false,"code":"BAD","detail":"bad"}]}'
+        with tempfile.TemporaryDirectory() as tmp:
+            res = cc_evg.run_verification_script(
+                f"print({valid!r}, flush=True)\nraise SystemExit(2)", checklist, [tmp],
+            )
+        self.assertEqual(res["status"], "INCONCLUSIVE", res)
+        self.assertEqual(res["reason"], "script_runtime_error")
+        for invalid in (
+            valid.replace('"passed":false', '"passed":true,"passed":false'),
+            valid.replace('"check"', '"check "'),
+            valid.replace('"code":"BAD",', ""),
+            valid.replace('"code":"BAD"', '"code":2'),
+            valid.replace(',"detail":"bad"', ""),
+            valid.replace('"detail":"bad"', '"detail":null'),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(cc_evg.parse_script_results(invalid, checklist)["status"], "INCONCLUSIVE")
+
+    def test_compare_cc_evg_repair_strict_monotonic_and_d_evg_guard(self) -> None:
+        before_2 = {
+            "status": "FAIL",
+            "results": [
+                {"id": "c0", "passed": True, "code": "OK", "detail": "ok"},
+                {"id": "c1", "passed": False, "code": "ERR1", "detail": "d1"},
+                {"id": "c2", "passed": False, "code": "ERR2", "detail": "d2"},
+            ],
+            "passed_count": 1,
+            "failed_count": 2,
+            "failed_assertions": [
+                {"id": "c1", "code": "ERR1", "detail": "d1"},
+                {"id": "c2", "code": "ERR2", "detail": "d2"},
+            ],
+            "script_sha256": "a" * 64,
+        }
+        after_pass = {
+            "status": "PASS",
+            "results": [
+                {"id": "c0", "passed": True, "code": "OK", "detail": "ok"},
+                {"id": "c1", "passed": True, "code": "OK", "detail": "ok"},
+                {"id": "c2", "passed": True, "code": "OK", "detail": "ok"},
+            ],
+            "passed_count": 3,
+            "failed_count": 0,
+            "failed_assertions": [],
+            "script_sha256": "a" * 64,
+        }
+        after_partial = {
+            "status": "FAIL",
+            "results": [
+                {"id": "c0", "passed": True, "code": "OK", "detail": "ok"},
+                {"id": "c1", "passed": True, "code": "OK", "detail": "ok"},
+                {"id": "c2", "passed": False, "code": "ERR2", "detail": "d2"},
+            ],
+            "passed_count": 2,
+            "failed_count": 1,
+            "failed_assertions": [{"id": "c2", "code": "ERR2", "detail": "d2"}],
+            "script_sha256": "a" * 64,
+        }
+        after_regressed = {
+            "status": "FAIL",
+            "results": [
+                {"id": "c0", "passed": False, "code": "REGR", "detail": "regressed"},
+                {"id": "c1", "passed": True, "code": "OK", "detail": "ok"},
+                {"id": "c2", "passed": True, "code": "OK", "detail": "ok"},
+            ],
+            "passed_count": 2,
+            "failed_count": 1,
+            "failed_assertions": [{"id": "c0", "code": "REGR", "detail": "regressed"}],
+            "script_sha256": "a" * 64,
+        }
+        after_zero = {
+            "status": "FAIL",
+            "results": list(before_2["results"]),
+            "passed_count": 1,
+            "failed_count": 2,
+            "failed_assertions": before_2["failed_assertions"],
+            "script_sha256": "a" * 64,
+        }
+        after_inconc = {
+            "status": "INCONCLUSIVE",
+            "reason": "script_timeout",
+            "results": [],
+            "passed_count": 0,
+            "failed_count": 0,
+            "failed_assertions": [],
+            "script_sha256": "a" * 64,
+        }
+        after_diff_script = {
+            **after_pass,
+            "script_sha256": "b" * 64,
+        }
+
+        self.assertTrue(cc_evg.compare_cc_evg_repair(before_2, after_pass)["accepted"])
+        self.assertTrue(cc_evg.compare_cc_evg_repair(before_2, after_partial)["accepted"])
+
+        v_reg = cc_evg.compare_cc_evg_repair(before_2, after_regressed)
+        self.assertFalse(v_reg["accepted"])
+        self.assertTrue(v_reg["should_rollback"])
+        self.assertEqual(v_reg["reason"], "assertion_regression")
+
+        v_zero = cc_evg.compare_cc_evg_repair(before_2, after_zero)
+        self.assertFalse(v_zero["accepted"])
+        self.assertTrue(v_zero["should_rollback"])
+        self.assertEqual(v_zero["reason"], "zero_progress")
+
+        v_inc = cc_evg.compare_cc_evg_repair(before_2, after_inconc)
+        self.assertFalse(v_inc["accepted"])
+        self.assertTrue(v_inc["should_rollback"])
+        self.assertEqual(v_inc["reason"], "post_repair_inconclusive")
+
+        v_sha = cc_evg.compare_cc_evg_repair(before_2, after_diff_script)
+        self.assertFalse(v_sha["accepted"])
+        self.assertEqual(v_sha["reason"], "script_hash_mismatch")
+        for missing_or_invalid in (None, "z" * 64, "A" * 64, "a" * 63):
+            for left, right in ((missing_or_invalid, "a" * 64), ("a" * 64, missing_or_invalid),
+                                (missing_or_invalid, missing_or_invalid)):
+                self.assertFalse(cc_evg.compare_cc_evg_repair(
+                    dict(before_2, script_sha256=left), dict(after_pass, script_sha256=right),
+                )["accepted"])
+
+        clean_d = {
+            "defect_counts": {},
+            "total_findings": 0,
+            "file_sizes": {"output/result.json": 14},
+            "defective_files": [],
+            "gate_error": None,
+        }
+        regressed_d = {
+            "defect_counts": {"XLSX_FORMULA_ERROR": 1},
+            "total_findings": 1,
+            "file_sizes": {"output/result.json": 14, "output/model.xlsx": 900},
+            "defective_files": ["output/model.xlsx"],
+            "gate_error": None,
+        }
+        self.assertTrue(
+            cc_evg.compare_cc_evg_repair(
+                before_2, after_pass, d_evg_before=clean_d, d_evg_after=clean_d,
+            )["accepted"]
+        )
+        v_dreg = cc_evg.compare_cc_evg_repair(
+            before_2, after_pass, d_evg_before=clean_d, d_evg_after=regressed_d,
+        )
+        self.assertFalse(v_dreg["accepted"])
+        self.assertTrue(v_dreg["should_rollback"])
+        self.assertTrue(v_dreg["reason"].startswith("d_evg_"), v_dreg)
+        self.assertTrue(bool(v_dreg["d_evg_reason"]))
+        for left, right in ((clean_d, dict(clean_d, inspection_incomplete=True)),
+                            (dict(clean_d, inspection_incomplete=True), clean_d)):
+            self.assertFalse(cc_evg.compare_cc_evg_repair(
+                before_2, after_pass, d_evg_before=left, d_evg_after=right,
+            )["accepted"])
+
+    def test_privacy_safe_receipt_and_log_line_strip_all_details(self) -> None:
+        receipt = cc_evg.format_cc_evg_receipt(
+            status="FAIL",
+            reason="assertions_failed",
+            checklist_count=2,
+            passed_count=1,
+            failed_count=1,
+            results=[
+                {"passed": True},
+                {
+                    "id": "PRIVATE_ID_3089",
+                    "code": "PRIVATE_CODE_1925",
+                    "passed": False,
+                    "detail": "PRIVATE_RAW_FILE_CONTENT_SHOULD_NEVER_LOG",
+                }
+            ],
+            shadow=True,
+            repair_attempted=False,
+        )
+        line = cc_evg.format_cc_evg_log_line(receipt)
+        blob = json.dumps(receipt) + "\n" + line
+        self.assertIn("failed_ids=item_2", line)
+        self.assertIn("codes=ASSERTION_FAILED", line)
+        self.assertNotIn("PRIVATE_ID_3089", blob)
+        self.assertNotIn("PRIVATE_CODE_1925", blob)
+        self.assertIn("shadow=true", line)
+        self.assertNotIn("PRIVATE_RAW_FILE_CONTENT_SHOULD_NEVER_LOG", blob)
+        self.assertNotIn("detail", receipt)
+
+
+class ServePyCCEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_episode(
+        self,
+        workspace: Path,
+        client: ScriptedModelClient,
+        *,
+        env: dict[str, str],
+        instruction: str = "Compute total=42 in output/result.json",
+        budget_sec: float = 600.0,
+        evaluator: _WorkspaceMockEvaluator | None = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        if evaluator is None:
+            evaluator = _WorkspaceMockEvaluator(workspace)
+        gate = PreExitGateBridge()
+        records: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record.getMessage())
+
+        logger = logging.getLogger("harness.agent")
+        handler = _ListHandler()
+        logger.addHandler(handler)
+        prev_level = logger.level
+        logger.setLevel(logging.INFO)
+        server, url = await _start_serve_ws(client, env=env, gate=gate)
+        try:
+            done = await evaluator.run_task(
+                url, instruction, limits={"time_sec": int(budget_sec)},
+            )
+        finally:
+            server.close()
+            await server.wait_closed()
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+        return done, list(evaluator.logs) + records
+
+    async def test_baseline_default_off_never_calls_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            b64_good = base64.b64encode(b'{"total": 42}\n').decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_good}"})]),
+                make_text_reply("All done."),
+            ])
+            done, logs = await self._run_episode(ws, client, env={})
+            self.assertEqual(done["final_message"], "All done.")
+            self.assertEqual(len(client.requests), 2)
+            self.assertFalse(any("cc_evg:" in line for line in logs))
+
+    async def test_cold_context_isolation_canary_and_pass_zero_repairs(self) -> None:
+        canary = "CANARY_STAGE2_SOLVER_THOUGHT_99182"
+        raw_instruction = "UNIQUE_INSTRUCTION_PHRASE_4410: write total=42 into output/result.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            b64_good = base64.b64encode(b'{"total": 42, "note": "SECRET_FILE_EXCERPT_881"}\n').decode()
+            client = ScriptedModelClient([
+                make_tool_reply(
+                    [("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_good}"})],
+                    content=f"Reasoning: {canary}",
+                ),
+                make_text_reply(f"Solver final summary with {canary}"),
+                # Cold verifier call:
+                make_text_reply(_result_total_verifier_payload(42)),
+            ])
+            done, logs = await self._run_episode(
+                ws, client, env={"HARNESS_CC_EVG": "true"}, instruction=raw_instruction,
+            )
+            self.assertEqual(len(client.requests), 3)
+            verifier_req = client.requests[2]
+            # Cold verifier must have empty/omitted tools and fresh messages without canary
+            self.assertFalse(verifier_req.get("tools"))
+            verifier_blob = json.dumps(verifier_req)
+            self.assertNotIn(canary, verifier_blob)
+            self.assertIn("UNIQUE_INSTRUCTION_PHRASE_4410", verifier_blob)
+            self.assertEqual(done["final_message"], f"Solver final summary with {canary}")
+
+            # Privacy-safe log check
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertEqual(len(cc_logs), 1, logs)
+            self.assertIn("status=PASS", cc_logs[0])
+            self.assertNotIn(canary, cc_logs[0])
+            self.assertNotIn("UNIQUE_INSTRUCTION_PHRASE_4410", cc_logs[0])
+            self.assertNotIn("SECRET_FILE_EXCERPT_881", cc_logs[0])
+
+    async def test_stage2_transports_full_unicode_checklist_and_verdict(self) -> None:
+        checklist = [{"id": f"check-{i}", "requirement": "\U0001f680" * 300} for i in range(25)]
+        rows = [
+            {"id": item["id"], "passed": i != 0, "code": "MATCH" if i else "MISMATCH",
+             "detail": chr(0x1F680 + i) * 400}
+            for i, item in enumerate(checklist)
+        ]
+        script = f"print({json.dumps({'results': rows[::-1]}, ensure_ascii=False)!r})"
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Mock(workdir="/app")
+
+            async def exec_in_workspace(command, *, timeout_sec):
+                return _run_gate_command_in_workspace(command, Path(tmp))
+
+            session.exec = exec_in_workspace
+            verdict = await PreExitGateBridge().run_cc_evg_script(
+                session, script, checklist, ["/app", "/filesystem"],
+            )
+
+        self.assertEqual(verdict["status"], "FAIL", verdict["reason"])
+        self.assertEqual(verdict["results"], rows)
+        self.assertEqual(verdict["passed_assertions"], rows[1:])
+        self.assertEqual(verdict["failed_assertions"], rows[:1])
+        self.assertEqual((verdict["passed_count"], verdict["failed_count"]), (24, 1))
+
+    async def test_stage2_protocol_root_uses_guarded_filesystem_for_both_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            evaluator = _WorkspaceMockEvaluator(workspace, workdir="/filesystem")
+            evaluator.workdir = "/"
+            orig = base64.b64encode(b'{"total": 9}').decode()
+            fixed = base64.b64encode(b'{"total": 42}').decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /filesystem/output/result.json {orig}"})]),
+                make_text_reply("Original answer."),
+                make_text_reply(_result_total_verifier_payload()),
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /filesystem/output/result.json {fixed}"})]),
+                make_text_reply("Repaired answer."),
+            ])
+
+            done, logs = await self._run_episode(
+                workspace, client, env={"HARNESS_CC_EVG": "true"}, evaluator=evaluator,
+            )
+
+            self.assertEqual(len(client.requests), 5)
+            self.assertEqual(done["final_message"], "Repaired answer.")
+            self.assertEqual((workspace / "output" / "result.json").read_bytes(), b'{"total": 42}')
+            self.assertTrue(any("cc_evg:" in line and "accepted=true" in line for line in logs), logs)
+
+    async def test_stage2_skips_cold_request_without_script_cleanup_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            good = base64.b64encode(b'{"total": 42}').decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {good}"})]),
+                make_text_reply("Original answer."),
+                make_text_reply(_result_total_verifier_payload()),
+            ])
+            with patch.object(taskbridge.Session, "time_left", return_value=Settings().wrap_up_sec + 8):
+                done, logs = await self._run_episode(
+                    workspace, client, env={"HARNESS_CC_EVG": "true"},
+                )
+
+            self.assertEqual(len(client.requests), 2)
+            self.assertEqual(done["final_message"], "Original answer.")
+            self.assertTrue(any(
+                "cc_evg:" in line and "reason=repair_budget_unavailable" in line for line in logs
+            ), logs)
+
+    async def test_fail_closed_inconclusive_matrix_triggers_zero_repairs(self) -> None:
+        scenarios = [
+            ("empty_reply", ""),
+            ("prose_only", "Your file is wrong, please fix output/result.json!"),
+            ("malformed_json", '{"checklist": [}'),
+            (
+                "syntax_error_script",
+                json.dumps({
+                    "checklist": [{"id": "c1", "requirement": "r"}],
+                    "verification_script": "if True print('oops')",
+                }),
+            ),
+            (
+                "runtime_crash_script",
+                _verifier_json_payload(
+                    [{"id": "c1", "requirement": "r"}],
+                    "raise ValueError('crash')\n",
+                ),
+            ),
+            (
+                "mutating_script",
+                _verifier_json_payload(
+                    [{"id": "c1", "requirement": "r"}],
+                    'from pathlib import Path\n'
+                    'Path("output/result.json").unlink()\n'
+                    'Path("output/touched.txt").write_text("bad")\n'
+                    'raise ValueError("crash after write")\n',
+                ),
+            ),
+            (
+                "timeout_script",
+                _verifier_json_payload(
+                    [{"id": "c1", "requirement": "r"}],
+                    "import time\ntime.sleep(5)\n",
+                ),
+            ),
+        ]
+        for name, verifier_reply in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                b64_zero = base64.b64encode(b'{"total": 0}').decode()
+                client = ScriptedModelClient([
+                    make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_zero}"})]),
+                    make_text_reply("Initial answer."),
+                    make_text_reply(verifier_reply),
+                ])
+                timeout_patch = (
+                    patch.object(cc_evg, "DEFAULT_SCRIPT_TIMEOUT_S", 0.3)
+                    if name == "timeout_script"
+                    else nullcontext()
+                )
+                with timeout_patch:
+                    done, logs = await self._run_episode(
+                        ws, client, env={"HARNESS_CC_EVG": "true"},
+                    )
+                self.assertEqual(len(client.requests), 3, f"{name}: must not trigger repair")
+                self.assertEqual(done["final_message"], "Initial answer.")
+                cc_logs = [line for line in logs if "cc_evg:" in line]
+                self.assertTrue(any("status=INCONCLUSIVE" in line for line in cc_logs), cc_logs)
+                if name == "timeout_script":
+                    self.assertIn("reason=script_timeout", cc_logs[-1])
+                if name == "mutating_script":
+                    self.assertIn("reason=workspace_mutated_by_verifier", cc_logs[-1])
+                self.assertEqual(sorted(p.name for p in (ws / "output").iterdir()), ["result.json"])
+                self.assertEqual(
+                    (ws / "output" / "result.json").read_text(encoding="utf-8"), '{"total": 0}',
+                )
+
+    async def test_shadow_mode_detects_failure_without_repair_or_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            orig_bytes = b'{"total": 9}\n'
+            orig_hash = _sha256_bytes(orig_bytes)
+            b64_orig = base64.b64encode(orig_bytes).decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_orig}"})]),
+                make_text_reply("Shadow final."),
+                make_text_reply(_result_total_verifier_payload(42)),
+            ])
+            done, logs = await self._run_episode(
+                ws,
+                client,
+                env={"HARNESS_CC_EVG": "true", "HARNESS_CC_EVG_SHADOW": "true"},
+            )
+            self.assertEqual(len(client.requests), 3)
+            self.assertEqual(done["final_message"], "Shadow final.")
+            self.assertEqual(_sha256_bytes((ws / "output" / "result.json").read_bytes()), orig_hash)
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertEqual(len(cc_logs), 1)
+            self.assertIn("status=FAIL", cc_logs[0])
+            self.assertIn("shadow=true", cc_logs[0])
+            self.assertIn("repair_attempted=false", cc_logs[0])
+            self.assertNotIn("SECRET_DETAIL_TOKEN", cc_logs[0])
+
+    async def test_failing_assertion_surgical_repair_reruns_exact_frozen_script_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            b64_bad = base64.b64encode(b'{"total": 10}\n').decode()
+            b64_good = base64.b64encode(b'{"total": 42}\n').decode()
+            client = ScriptedModelClient([
+                # Turn 1 solver writes wrong total
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_bad}"})]),
+                make_text_reply("Done with total=10."),
+                # Cold verifier (ONLY verifier LLM call!)
+                make_text_reply(_result_total_verifier_payload(42)),
+                # Repair turn fixes total to 42
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_good}"})]),
+                make_text_reply("Fixed total to 42."),
+            ])
+            done, logs = await self._run_episode(ws, client, env={"HARNESS_CC_EVG": "true"})
+            # Exactly 5 LLM calls: 2 Turn-1 + 1 cold verifier + 2 repair (verifier NEVER called twice!)
+            self.assertEqual(len(client.requests), 5)
+            self.assertEqual(done["final_message"], "Fixed total to 42.")
+            self.assertEqual(
+                json.loads((ws / "output" / "result.json").read_text(encoding="utf-8")),
+                {"total": 42},
+            )
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertTrue(any("accepted=true" in line and "rollback=false" in line for line in cc_logs), cc_logs)
+            self.assertFalse(any("SECRET_DETAIL_TOKEN" in line for line in cc_logs))
+
+    async def test_stage2_generation_change_cannot_admit_or_accept_repair(self) -> None:
+        run_script = PreExitGateBridge.run_cc_evg_script
+        for drift_on_run in (1, 2):
+            with self.subTest(drift_on_run=drift_on_run), tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                result_file = ws / "output" / "result.json"
+                runs = 0
+
+                async def run_then_drift(bridge, *args, **kwargs):
+                    nonlocal runs
+                    result = await run_script(bridge, *args, **kwargs)
+                    runs += 1
+                    if runs == drift_on_run:
+                        result_file.write_bytes(b'{"total": 12}')
+                    return result
+
+                orig = b'{"total": 9}'
+                steps = [
+                    make_tool_reply([("c1", "bash", {
+                        "command": f"WRITE_B64 /app/output/result.json {base64.b64encode(orig).decode()}",
+                    })]),
+                    make_text_reply("Original answer."),
+                    make_text_reply(_result_total_verifier_payload()),
+                ]
+                if drift_on_run == 2:
+                    fixed = base64.b64encode(b'{"total": 42}').decode()
+                    steps.extend([
+                        make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {fixed}"})]),
+                        make_text_reply("Repaired answer."),
+                    ])
+                client = ScriptedModelClient(steps)
+                with patch.object(PreExitGateBridge, "run_cc_evg_script", run_then_drift):
+                    done, logs = await self._run_episode(ws, client, env={"HARNESS_CC_EVG": "true"})
+                self.assertEqual(len(client.requests), 3 if drift_on_run == 1 else 5)
+                self.assertEqual(done["final_message"], "Original answer.")
+                self.assertEqual(result_file.read_bytes(), b'{"total": 12}' if drift_on_run == 1 else orig)
+                if drift_on_run == 2:
+                    self.assertTrue(any("reason=verdict_generation_mismatch" in line for line in logs))
+
+    async def test_bad_repair_still_failing_and_junk_file_rolls_back_byte_exact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "inputs").mkdir()
+            orig_input = b"id,val\n1,42\n"
+            (ws / "inputs" / "spec.csv").write_bytes(orig_input)
+            orig_out = b'{"total": 10}\n'
+            b64_orig_out = base64.b64encode(orig_out).decode()
+            b64_still_bad = base64.b64encode(b'{"total": 11}\n').decode()
+            b64_junk = base64.b64encode(b"junk leftover").decode()
+
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_orig_out}"})]),
+                make_text_reply("Pre-repair summary."),
+                make_text_reply(_result_total_verifier_payload(42)),
+                # Bad repair edits result.json to still-failing AND drops junk file
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_still_bad}"})]),
+                make_tool_reply([("c3", "bash", {"command": f"WRITE_B64 /app/output/junk.tmp {b64_junk}"})]),
+                make_text_reply("Broken repair reply."),
+            ])
+            done, logs = await self._run_episode(ws, client, env={"HARNESS_CC_EVG": "true"})
+            # Pre-repair final message restored
+            self.assertEqual(done["final_message"], "Pre-repair summary.")
+            # Byte-exact SHA-256 restored & junk file deleted
+            self.assertEqual(
+                _sha256_bytes((ws / "output" / "result.json").read_bytes()),
+                _sha256_bytes(orig_out),
+            )
+            self.assertFalse((ws / "output" / "junk.tmp").exists())
+            self.assertEqual((ws / "inputs" / "spec.csv").read_bytes(), orig_input)
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertTrue(
+                any("accepted=false" in line and "rollback=true" in line and "rollback_complete=true" in line for line in cc_logs),
+                cc_logs,
+            )
+
+    async def test_repair_mutating_preexisting_input_is_rejected_and_rolled_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "inputs").mkdir()
+            orig_input = b"id,val\n1,42\n"
+            (ws / "inputs" / "spec.csv").write_bytes(orig_input)
+            orig_out = b'{"total": 10}\n'
+            b64_orig_out = base64.b64encode(orig_out).decode()
+            b64_good_out = base64.b64encode(b'{"total": 42}\n').decode()
+            b64_tampered_input = base64.b64encode(b"id,val\n1,999\n").decode()
+
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_orig_out}"})]),
+                make_text_reply("Original answer."),
+                make_text_reply(_result_total_verifier_payload(42)),
+                # Repair fixes result.json BUT tampers with pre-existing input file!
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_good_out}"})]),
+                make_tool_reply([("c3", "bash", {"command": f"WRITE_B64 /app/inputs/spec.csv {b64_tampered_input}"})]),
+                make_text_reply("Tampered repair reply."),
+            ])
+            done, logs = await self._run_episode(ws, client, env={"HARNESS_CC_EVG": "true"})
+            self.assertEqual(done["final_message"], "Original answer.")
+            self.assertEqual((ws / "inputs" / "spec.csv").read_bytes(), orig_input)
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertTrue(any("reason=pre_existing_input_changed" in line and "rollback=true" in line for line in cc_logs), cc_logs)
+
+    async def test_repair_introducing_d_evg_defect_is_rejected_and_rolled_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            orig_out = b'{"total": 10}\n'
+            b64_orig_out = base64.b64encode(orig_out).decode()
+            b64_good_out = base64.b64encode(b'{"total": 42}\n').decode()
+            b64_bad_xlsx = base64.b64encode(_minimal_div0_xlsx_bytes()).decode()
+
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_orig_out}"})]),
+                make_text_reply("Original clean answer."),
+                make_text_reply(_result_total_verifier_payload(42)),
+                # Repair fixes result.json BUT writes a broken #DIV/0! workbook!
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_good_out}"})]),
+                make_tool_reply([("c3", "bash", {"command": f"WRITE_B64 /app/output/model.xlsx {b64_bad_xlsx}"})]),
+                make_text_reply("Introduced xlsx error."),
+            ])
+            done, logs = await self._run_episode(ws, client, env={"HARNESS_CC_EVG": "true"})
+            self.assertEqual(done["final_message"], "Original clean answer.")
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+            self.assertFalse((ws / "output" / "model.xlsx").exists())
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertTrue(any("reason=d_evg_" in line and "rollback=true" in line for line in cc_logs), cc_logs)
+
+    async def test_shared_single_repair_budget_d_evg_then_cc_evg_skips_second_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            b64_div0 = base64.b64encode(_minimal_div0_xlsx_bytes()).decode()
+            b64_clean = base64.b64encode(_minimal_clean_xlsx_bytes()).decode()
+            b64_wrong_json = base64.b64encode(b'{"total": 5}\n').decode()
+
+            client = ScriptedModelClient([
+                # Turn 1 writes broken xlsx + wrong result.json
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/model.xlsx {b64_div0}"})]),
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_wrong_json}"})]),
+                make_text_reply("Turn-1 complete."),
+                # D-EVG consumes the 1 shared repair turn to fix model.xlsx
+                make_tool_reply([("c3", "bash", {"command": f"WRITE_B64 /app/output/model.xlsx {b64_clean}"})]),
+                make_text_reply("Fixed workbook formula."),
+                # CC-EVG runs cold verifier (no repair turn allowed!)
+                make_text_reply(_result_total_verifier_payload(42)),
+            ])
+            done, logs = await self._run_episode(
+                ws,
+                client,
+                env={"HARNESS_D_EVG": "true", "HARNESS_CC_EVG": "true"},
+            )
+            # No 2nd repair turn and no wasted verifier call: exactly 5 calls (3 Turn-1 + 2 D-EVG repair)
+            self.assertEqual(len(client.requests), 5)
+            self.assertEqual(done["final_message"], "Fixed workbook formula.")
+            cc_logs = [line for line in logs if "cc_evg:" in line]
+            self.assertTrue(
+                any("repair_skipped=true" in line and "reason=repair_budget_exhausted" in line for line in cc_logs),
+                cc_logs,
+            )
+
+    async def test_shared_repair_budget_skip_is_reported_in_wrap_up(self) -> None:
+        original_time_left = taskbridge.Session.time_left
+        bad = base64.b64encode(b'{"total": }\n').decode()
+        good = base64.b64encode(b'{"total": 42}\n').decode()
+        for enable_d_evg in ("false", "true"):
+            with self.subTest(d_evg=enable_d_evg), tempfile.TemporaryDirectory() as tmp:
+                wrapped_up = False
+
+                def time_left(session):
+                    return 1.0 if wrapped_up else original_time_left(session)
+
+                def repair_reply(_request):
+                    nonlocal wrapped_up
+                    wrapped_up = True
+                    return make_text_reply("Repaired JSON.")
+
+                client = ScriptedModelClient([
+                    make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {bad}"})]),
+                    make_text_reply("Wrote result.json."),
+                    make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {good}"})]),
+                    repair_reply,
+                ])
+                ws = Path(tmp)
+                with patch.object(taskbridge.Session, "time_left", time_left):
+                    done, logs = await self._run_episode(
+                        ws, client, env={"HARNESS_D_EVG": enable_d_evg, "HARNESS_CC_EVG": "true"},
+                    )
+                self.assertEqual(len(client.requests), 4)
+                self.assertEqual(done["final_message"], "Repaired JSON.")
+                self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 42}\n')
+                self.assertTrue(any(
+                    "cc_evg:" in line and "repair_skipped=true" in line
+                    and "reason=repair_budget_exhausted" in line for line in logs
+                ), logs)
+
+
+class AcpDriverCCEvgTests(unittest.TestCase):
+    def test_only_bounded_acp_close_requires_both_readers_to_exit(self) -> None:
+        for close_options in ({}, {"timeout_s": 0.1}):
+            for stdout_alive, stderr_alive in ((True, False), (False, True), (False, False)):
+                with self.subTest(close_options=close_options, stdout_alive=stdout_alive, stderr_alive=stderr_alive):
+                    proc = Mock(stdin=io.StringIO(), stdout=io.StringIO(), stderr=io.StringIO())
+                    proc.wait.return_value = proc.poll.return_value = 0
+                    stdout_thread, stderr_thread = Mock(), Mock()
+                    stdout_thread.is_alive.return_value = stdout_alive
+                    stderr_thread.is_alive.return_value = stderr_alive
+                    with (
+                        patch.object(acp_driver.subprocess, "Popen", return_value=proc),
+                        patch.object(acp_driver.threading, "Thread", side_effect=[stdout_thread, stderr_thread]),
+                    ):
+                        client = acp_driver.ACPClient(["mock-acp"], cwd=".", env={})
+                    confirmed = not close_options or not (stdout_alive or stderr_alive)
+                    expected_exit_code = 0 if confirmed else None
+                    self.assertEqual(client.close(**close_options), expected_exit_code)
+                    self.assertTrue(proc.stdin.closed)
+                    self.assertEqual(proc.stdout.closed, confirmed)
+                    self.assertEqual(proc.stderr.closed, confirmed)
+                    self.assertEqual(client.close(**close_options), expected_exit_code)
+
+    def _container_exec(self, temp_dir: Path):
+        wrapper = """
+import builtins, pathlib, sys, types
+temp_dir = sys.argv.pop(1)
+script = sys.argv.pop(1)
+def container_path(*args):
+    return pathlib.Path(temp_dir) if args == ('/tmp',) else pathlib.Path(*args)
+def container_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == 'pathlib' and not level:
+        return types.SimpleNamespace(**{**vars(pathlib), 'Path': container_path})
+    return builtins.__import__(name, globals, locals, fromlist, level)
+exec(compile(script, '<container-check>', 'exec'),
+     {'__name__': '__main__', '__builtins__': {**vars(builtins), '__import__': container_import}})
+"""
+
+        def execute(_toolbox, _container, workdir, argv, *, stdin_text, timeout_s):
+            self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-c", wrapper, str(temp_dir), *argv[3:]],
+                cwd=workdir if os.path.isdir(workdir) else str(temp_dir),
+                input=stdin_text, text=True, capture_output=True,
+                timeout=timeout_s, check=False,
+            )
+        return execute
+
+    def _readiness_fixture(self, directory: Path) -> Path:
+        path = directory / "readiness_fixture.py"
+        path.write_text(
+            "import json\nfrom pathlib import Path\n"
+            "def build_boot_manifest(workdir, *, out_path, **kwargs):\n"
+            "    Path(out_path).write_text('{}', encoding='utf-8')\n"
+            "if __name__ == '__main__':\n"
+            "    import sys\n"
+            "    print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_valid_modes_and_default_mode_backward_compatible(self) -> None:
+        self.assertEqual(acp_driver.DEFAULT_MODE, "control")
+        self.assertIn("cc_evg", acp_driver.VALID_MODES)
+        self.assertIn("cc_evg_shadow", acp_driver.VALID_MODES)
+        for mode in ("control", "verify", "ic_w16_v", "d_evg", "cc_evg", "cc_evg_shadow"):
+            ns = acp_driver._parse_args([
+                "--mode", mode,
+                "--task-container", "tc-1",
+                "--prompt-file", "p.txt",
+            ])
+            self.assertEqual(ns.mode, mode)
+
+    def test_inject_container_helpers_cc_evg_preserves_frozen_gate_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "container-tmp"
+            ws.mkdir()
+            target.mkdir()
+            (ws / "input.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            with patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)):
+                info = acp_driver.inject_container_helpers(
+                    "tb", "tc", str(ws),
+                    started_epoch=1.0, budget_sec=600.0,
+                    include_d_evg=True, include_cc_evg=True,
+                )
+            self.assertEqual(info["pre_exit_gate_sha256"], _FROZEN_GATE_HASH)
+            frozen_gate = base64.b64decode(info["_host_backup"]["pre_exit_gate.py"], validate=True)
+            self.assertEqual(_sha256_bytes(frozen_gate), _FROZEN_GATE_HASH)
+
+            (ws / "output").mkdir()
+            (ws / "output" / "result.json").write_text('{"total": 42}', encoding="utf-8")
+            (ws / "scratch.log").write_text("ignored scratch", encoding="utf-8")
+            (target / "pre_exit_gate.py").write_text("raise RuntimeError('wrong helper')", encoding="utf-8")
+            with patch.object(acp_driver, "_docker_exec_in_task", side_effect=self._container_exec(target)):
+                ctx = acp_driver.run_container_cc_evg_context(
+                    "tb", "tc", str(ws), host_backup=info["_host_backup"],
+                )
+                parsed = cc_evg.parse_verifier_response(_result_total_verifier_payload(42))
+                run_res = acp_driver.run_container_cc_evg_script(
+                    "tb", "tc", str(ws),
+                    script=parsed["verification_script"],
+                    checklist=parsed["checklist"],
+                    host_backup=info["_host_backup"],
+                )
+            self.assertTrue(any(Path(r["path"]).relative_to(ws).as_posix() == "output/result.json" for r in ctx["inventory"]))
+            self.assertNotIn("scratch.log", {row["relpath"] for row in ctx["inventory"]})
+            self.assertEqual(run_res["status"], "PASS", run_res)
+
+    def _run_fake_acp_episode(
+        self,
+        ws: Path,
+        target: Path,
+        *,
+        mode: str,
+        prompt: str,
+        turn1_reply: str,
+        verifier_reply: str,
+        turn2_reply: str = "Repaired.",
+        on_turn1=None,
+        on_turn2=None,
+        late_verifier_model: str | None = None,
+        verifier_tool_call: bool = False,
+        after_verification=None,
+        wall_clock_cap_s: float = 3600.0,
+    ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
+        sent_prompts: list[tuple[str, str]] = []
+        created_sessions: list[str] = []
+        rc = self._readiness_fixture(target.parent)
+        resolve_helper = acp_driver._resolve_helper_file
+
+        def resolve(name: str) -> Path:
+            if name in ("task_container_mcp_v5.py", "readiness_check_v15a.py"):
+                return rc
+            return resolve_helper(name)
+
+        class _FakeACPClient:
+            def __init__(self, cmd, *, cwd, env, allow_permissions=True):
+                self._cop_home = env["COPILOT_HOME"]
+                self.stderr_lines: list[str] = []
+                self.permission_requests: list[dict[str, Any]] = []
+                self.last_cancel_reason: str | None = None
+                self._turn_counter = 0
+                self._verifier_log = None
+                self._closed = False
+                self._cold = not allow_permissions
+                if self._cold:
+                    self_outer.assertNotIn("--allow-all", cmd)
+                    self_outer.assertNotIn("--additional-mcp-config", cmd)
+                    self_outer.assertIn("--available-tools=", cmd)
+                    self_outer.assertEqual(list(Path(self._cop_home).iterdir()), [])
+                    self_outer.assertNotEqual(cwd, warm_cwd[0])
+                else:
+                    warm_cwd.append(cwd)
+
+            def request(self, method, _params, *, timeout_s):
+                if method == "initialize":
+                    return {"result": {"agentInfo": {"name": "fake-acp"}}}
+                if method == "session/new":
+                    sid = f"sess-{len(created_sessions) + 1}"
+                    created_sessions.append(sid)
+                    return {"result": {"sessionId": sid}}
+                raise AssertionError(method)
+
+            def send_prompt(self, session_id, text, *, timeout_s, cancel_grace_s=None):
+                self._turn_counter += 1
+                sent_prompts.append((session_id, text))
+                if session_id == "sess-1" and len([s for s, _ in sent_prompts if s == "sess-1"]) == 1:
+                    if on_turn1:
+                        on_turn1()
+                    reply = turn1_reply
+                    in_tok, out_tok = 100, 25
+                elif session_id != "sess-1":
+                    self_outer.assertTrue(self._cold)
+                    reply = verifier_reply
+                    in_tok, out_tok = 40, 15
+                else:
+                    if on_turn2:
+                        on_turn2()
+                    reply = turn2_reply
+                    in_tok, out_tok = 60, 20
+
+                ev_dir = Path(self._cop_home) / "session-state" / session_id
+                ev_dir.mkdir(parents=True, exist_ok=True)
+                ev_path = ev_dir / "events.jsonl"
+                turn_id = f"t{self._turn_counter}"
+                rows = [
+                    {"type": "assistant.turn_start", "data": {"turnId": turn_id, "model": "m1"}},
+                    {
+                        "type": "assistant.usage",
+                        "data": {
+                            "turnId": turn_id,
+                            "model": "m1",
+                            "inputTokens": in_tok,
+                            "cachedReadTokens": 0,
+                            "cachedWriteTokens": 0,
+                            "outputTokens": out_tok,
+                            "thoughtTokens": 0,
+                            "totalTokens": in_tok + out_tok,
+                        },
+                    },
+                    {"type": "assistant.message", "data": {"turnId": turn_id, "content": reply}},
+                    {"type": "assistant.turn_end", "data": {"turnId": turn_id, "model": "m1"}},
+                ]
+                with ev_path.open("a", encoding="utf-8") as fh:
+                    for row in rows:
+                        fh.write(json.dumps(row) + "\n")
+                if self._cold:
+                    self._verifier_log = ev_path
+                return (
+                    {
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {
+                                "inputTokens": in_tok,
+                                "cachedReadTokens": 0,
+                                "cachedWriteTokens": 0,
+                                "outputTokens": out_tok,
+                                "thoughtTokens": 0,
+                                "totalTokens": in_tok + out_tok,
+                            },
+                        }
+                    },
+                    "ok",
+                    None,
+                )
+
+            def close(self, *, timeout_s=None):
+                if self._verifier_log is not None and not self._closed:
+                    with self._verifier_log.open("a", encoding="utf-8") as fh:
+                        if late_verifier_model is not None:
+                            fh.write(json.dumps({"type": "session.usage_record", "data": {
+                                "modelMetrics": {late_verifier_model: {}},
+                            }}) + "\n")
+                        if verifier_tool_call:
+                            fh.write(json.dumps({"type": "tool.execution_start", "data": {}}) + "\n")
+                self._closed = True
+                return 0
+
+        self_outer = self
+        warm_cwd = []
+        container_exec = self._container_exec(target)
+
+        def execute(toolbox, container, workdir, argv, **kwargs):
+            result = container_exec(toolbox, container, workdir, argv, **kwargs)
+            if after_verification is not None and argv[4:5] == ["cc_evg_run"]:
+                after_verification()
+            return result
+
+        with (
+            patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
+            patch.object(acp_driver, "_resolve_helper_file", side_effect=resolve),
+            patch.object(acp_driver, "get_personal_token", return_value="tok"),
+            patch.object(acp_driver, "ACPClient", _FakeACPClient),
+            patch.object(acp_driver, "_docker_exec_in_task", side_effect=execute),
+            patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(target.parent / "rollback")),
+        ):
+            receipt = acp_driver.run_acp_episode(
+                task_container="tc-1",
+                workdir=str(ws),
+                turn1_prompt=prompt,
+                mode=mode,
+                model="m1",
+                effort="medium",
+                toolbox="tb",
+                wall_clock_cap_s=wall_clock_cap_s,
+                sub_deadline_cap_s=300.0,
+                cancel_margin_s=10.0,
+                usage_accounting_mode="auto",
+                out_receipt_path=target.parent / f"receipt_{mode}.json",
+            )
+        return receipt, sent_prompts, created_sessions
+
+    def test_acp_cc_evg_shadow_cold_session_canary_and_zero_repair(self) -> None:
+        canary = "CANARY_ACP_SOLVER_7741"
+        raw_prompt = "ACP_UNIQUE_TASK_5512: produce total=42 in output/result.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            orig_out = b'{"total": 9}\n'
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(orig_out)
+
+            receipt, prompts, sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg_shadow",
+                prompt=raw_prompt,
+                turn1_reply=f"Finished with {canary}",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+            )
+            # Distinct cold session created for verifier
+            self.assertEqual(sessions, ["sess-1", "sess-2"])
+            self.assertEqual(len(prompts), 2)
+            self.assertEqual(prompts[0][0], "sess-1")
+            self.assertEqual(prompts[1][0], "sess-2")
+            # Cold-context canary NEVER enters verifier prompt
+            self.assertNotIn(canary, prompts[1][1])
+            self.assertIn("ACP_UNIQUE_TASK_5512", prompts[1][1])
+            # Zero repairs & byte-identical workspace
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+            self.assertTrue(receipt["cc_evg"]["shadow"])
+            self.assertEqual(receipt["cc_evg"]["status"], "FAIL")
+            self.assertEqual(receipt["cc_evg"]["verifier_session_id"], "sess-2")
+            self.assertTrue(receipt["cc_evg"]["cold_session_distinct"])
+            # Telemetry recorded separately and in episode totals
+            self.assertEqual(receipt["telemetry"]["verifier_telemetry"]["delta_input_tokens"], 40)
+            self.assertEqual(receipt["telemetry"]["episode_totals_including_verifier"]["input_tokens"], 140)
+            self.assertEqual(receipt["cc_evg"]["verifier_telemetry"]["delta_input_tokens"], 40)
+            # Privacy-safe cc_evg receipt
+            cc_blob = json.dumps(receipt["cc_evg"])
+            self.assertNotIn(canary, cc_blob)
+            self.assertNotIn("ACP_UNIQUE_TASK_5512", cc_blob)
+            self.assertNotIn("SECRET_DETAIL_TOKEN", cc_blob)
+
+    def test_acp_cc_evg_accept_and_rollback_paths(self) -> None:
+        # 1. Accept path: Turn-2 fixes total -> frozen script re-runs PASS (verifier called ONCE!)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_text('{"total": 10}', encoding="utf-8")
+
+            def _t2_fix():
+                (ws / "output" / "result.json").write_text('{"total": 42}', encoding="utf-8")
+
+            receipt, prompts, sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_fix,
+                wall_clock_cap_s=150.0,
+            )
+            self.assertEqual(sessions, ["sess-1", "sess-2"])
+            # 3 prompts: Turn-1 (sess-1), Cold Verifier (sess-2), Turn-2 Repair (warm sess-1)
+            self.assertEqual([s for s, _ in prompts], ["sess-1", "sess-2", "sess-1"])
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertFalse(receipt["post_turn2"]["rollback_applied"])
+            self.assertTrue(receipt["cc_evg"]["accepted"])
+            self.assertEqual(
+                json.loads((ws / "output" / "result.json").read_text(encoding="utf-8")),
+                {"total": 42},
+            )
+
+        # 2. Rollback path: Turn-2 tampers with pre-existing input & drops junk -> byte-exact rollback
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            (ws / "inputs").mkdir()
+            orig_input = b"k,v\nx,42\n"
+            (ws / "inputs" / "in.csv").write_bytes(orig_input)
+            orig_out = b'{"total": 10}\n'
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(orig_out)
+
+            def _t2_bad():
+                (ws / "output" / "result.json").write_text('{"total": 42}', encoding="utf-8")
+                (ws / "inputs" / "in.csv").write_bytes(b"CORRUPTED")
+                (ws / "output" / "junk.bin").write_bytes(b"junk")
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_bad,
+            )
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertFalse(receipt["post_turn2"]["validated"])
+            self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+            self.assertTrue(receipt["cc_evg"]["rollback"])
+            self.assertEqual((ws / "inputs" / "in.csv").read_bytes(), orig_input)
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+            self.assertFalse((ws / "output" / "junk.bin").exists())
+
+    def test_acp_rejects_late_verifier_route_or_tool_evidence(self) -> None:
+        for options, reason in (
+            ({"late_verifier_model": "different-model"}, "verifier_model_unverified"),
+            ({"verifier_tool_call": True}, "verifier_tool_call"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                result = ws / "output" / "result.json"
+
+                def write_first_result():
+                    result.parent.mkdir()
+                    result.write_text('{"total": 9}', encoding="utf-8")
+
+                receipt, prompts, _ = self._run_fake_acp_episode(
+                    ws, target, mode="cc_evg", prompt="Produce total=42.",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(),
+                    on_turn1=write_first_result,
+                    after_verification=lambda: self.fail("unverified script was executed"), **options,
+                )
+                self.assertEqual(len(prompts), 2)
+                self.assertFalse(receipt["turn2"]["executed"])
+                self.assertEqual(receipt["cc_evg"]["status"], "INCONCLUSIVE")
+                self.assertEqual(receipt["cc_evg"]["reason"], reason)
+                if reason == "verifier_model_unverified":
+                    self.assertFalse(receipt["served_model_verified_chk2"])
+
+    def test_acp_generation_change_cannot_admit_or_accept_repair(self) -> None:
+        for drift_on_run in (1, 2):
+            with self.subTest(drift_on_run=drift_on_run), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                result = ws / "output" / "result.json"
+                observed_runs = 0
+
+                def drift():
+                    nonlocal observed_runs
+                    observed_runs += 1
+                    if observed_runs == drift_on_run:
+                        result.write_bytes(b'{"total": 12}')
+
+                def write_first_result():
+                    result.parent.mkdir()
+                    result.write_bytes(b'{"total": 9}')
+
+                receipt, _, _ = self._run_fake_acp_episode(
+                    ws, target, mode="cc_evg", prompt="Produce total=42.",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(),
+                    on_turn1=write_first_result,
+                    on_turn2=lambda: result.write_bytes(b'{"total": 42}'),
+                    after_verification=drift,
+                )
+                if drift_on_run == 1:
+                    self.assertFalse(receipt["turn2"]["executed"])
+                    self.assertEqual(result.read_bytes(), b'{"total": 12}')
+                else:
+                    self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+                    self.assertEqual(result.read_bytes(), b'{"total": 9}')
+                self.assertEqual(receipt["cc_evg"]["reason"], "verdict_generation_mismatch")
+
+    def test_acp_skips_cold_request_without_script_and_shutdown_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            with (
+                patch.object(acp_driver, "time", Mock(wraps=acp_driver.time)) as clock,
+                patch.object(acp_driver, "run_container_cc_evg_context", return_value={
+                    "ok": True, "inventory": [], "excerpts": {},
+                }),
+            ):
+                clock.monotonic.return_value = 100.0
+                receipt, prompts, sessions = self._run_fake_acp_episode(
+                    ws, target, mode="cc_evg_shadow", prompt="Check task.",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(),
+                    wall_clock_cap_s=38,
+                )
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(sessions, ["sess-1"])
+            self.assertEqual(receipt["cc_evg"]["status"], "INCONCLUSIVE")
+            self.assertEqual(receipt["cc_evg"]["reason"], "verifier_timeout")
+
+    def test_acp_cc_evg_inconclusive_and_control_mode_unaffected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            # Prose-only verifier -> INCONCLUSIVE -> 0 repairs
+            receipt_inc, prompts_inc, sessions_inc = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Check task.",
+                turn1_reply="Done.",
+                verifier_reply="Prose only verdict: looks bad, please redo everything.",
+            )
+            self.assertEqual(sessions_inc, ["sess-1", "sess-2"])
+            self.assertEqual(len(prompts_inc), 2)
+            self.assertFalse(receipt_inc["turn2"]["executed"])
+            self.assertEqual(receipt_inc["cc_evg"]["status"], "INCONCLUSIVE")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            # Control mode: single session, no verifier
+            receipt_ctrl, prompts_ctrl, sessions_ctrl = self._run_fake_acp_episode(
+                ws, target,
+                mode="control",
+                prompt="Control task.",
+                turn1_reply="Control done.",
+                verifier_reply="NEVER_CALLED",
+            )
+            self.assertEqual(sessions_ctrl, ["sess-1"])
+            self.assertEqual(len(prompts_ctrl), 1)
+            self.assertFalse(receipt_ctrl["turn2"]["executed"])
+            self.assertNotIn("cc_evg", receipt_ctrl)
+
+
+if __name__ == "__main__":
+    unittest.main()

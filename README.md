@@ -108,10 +108,10 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   submission harness.
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)
   in the submission manifest.
-- CC-EVG (cold-context verification).
-- Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
-  prompt-cache policy overrides, arbitrary turn caps and model-family overrides
-  beyond Gemini/Claude: deliberately excluded from this package. See
+- Prompt summarization, disable or shadow switches for the frozen pre-exit
+  gate, reasoning-disable aliases, prompt-cache policy overrides, arbitrary
+  turn caps and model-family overrides beyond Gemini/Claude: deliberately
+  excluded from this package. See
   [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission.
