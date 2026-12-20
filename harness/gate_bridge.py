@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import posixpath
@@ -14,15 +15,18 @@ from typing import Any
 import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness import pre_exit_gate
+from harness import d_evg, pre_exit_gate
+from harness.snapshot import (
+    RELAY_MAX_ARG_BYTES, _PATH_SCRIPT, _inventory_children, _is_directory_record, _with_directory_access,
+)
 import protocol
 import taskbridge
 
 PRE_EXIT_GATE_PATH = Path(__file__).resolve().parent / "pre_exit_gate.py"
+D_EVG_PATH = Path(__file__).resolve().parent / "d_evg.py"
 PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
 )
-RELAY_MAX_ARG_BYTES = 100_000
 METADATA_PAGE_BYTES = 64_000
 MAX_METADATA_PAGES = 256
 CHUNK_RAW_BYTES = 72_000
@@ -33,37 +37,112 @@ MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 WORKER_MEMORY_BYTES = 512 * 1024 * 1024
 WORKER_CLEANUP_TIMEOUT_S = 1.0
 
-_PROBE = """
+
+class _WorkspaceReadError(RuntimeError):
+    """Raised when one workspace file cannot be transferred for inspection."""
+
+
+_PROBE = _PATH_SCRIPT + "\n" + "\n".join(
+    inspect.getsource(fn) for fn in (_inventory_children, _with_directory_access)
+) + """
 import json, os, stat, sys
 req = json.loads(sys.argv[1])
 offset = req["offset"]
 limit = req["limit"]
 prune = set(req["prune"])
+strict = req.get("strict", False)
+full = req.get("full", False)
+rollback = req.get("rollback", False)
 def fail(exc):
     raise exc
 def stat_entry(fp):
     try:
+        if strict:
+            path = Path(fp)
+            _check_parents(path)
+            if full:
+                st, kind = _entry_metadata(path)
+                return [st.st_size, st.st_mtime_ns, str(path), kind, _file_version(st)]
+            st = path.lstat()
+            return [st.st_size, st.st_mtime_ns, str(path), _stat_kind(st) == "file"]
         st = os.stat(fp)
+    except (FileNotFoundError, ValueError):
+        if full:
+            raise
+        return None
     except OSError:
+        if strict:
+            raise
         return None
     return [
         st.st_size, st.st_mtime_ns, os.path.realpath(fp),
         stat.S_ISREG(st.st_mode),
     ]
 def stream():
+    active_roots = 0
     for root in req["roots"]:
         try:
-            root_st = os.stat(root)
+            if strict:
+                _check_parents(Path(root))
+            root_st = os.lstat(root) if strict else os.stat(root)
         except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            if not rollback:
+                raise
+            yield ("e", root)
+            continue
+        if strict and _stat_kind(root_st) != "directory":
+            if not rollback:
+                raise ValueError("invalid workspace root")
+            yield ("w", root)
             continue
         if not stat.S_ISDIR(root_st.st_mode):
             continue
+        active_roots += 1
+        if full:
+            yield ("w", root)
+            pending = [Path(root)]
+            while pending:
+                directory = pending.pop()
+                try:
+                    children = (_with_directory_access(directory, _inventory_children, directory)
+                                if rollback else _inventory_children(directory))
+                except OSError:
+                    if not rollback:
+                        raise
+                    yield ("e", str(directory))
+                    continue
+                subdirs = []
+                for child in children:
+                    try:
+                        is_directory = _entry_kind(child) == "directory"
+                    except OSError:
+                        if not rollback:
+                            raise
+                        yield ("e", str(child))
+                        continue
+                    if is_directory:
+                        subdirs.append(child)
+                    yield ("w", str(child))
+                pending.extend(reversed(subdirs))
+            continue
         for dp, dns, fns in os.walk(root, onerror=fail):
-            dns[:] = sorted(d for d in dns if d not in prune and not d.startswith("."))
+            if strict:
+                _check_parents(Path(dp))
+                if _entry_kind(Path(dp)) != "directory":
+                    raise ValueError("invalid workspace directory")
+            dns[:] = sorted(d for d in dns if d not in prune and not d.startswith(".")
+                            and (not strict or _entry_kind(Path(dp) / d) == "directory"))
             for fn in sorted(fns):
                 if not fn.startswith("."):
                     yield ("w", os.path.join(dp, fn))
+    if strict and not active_roots and not rollback:
+        raise ValueError("workspace roots are unavailable")
     for fp in req["cited"]:
+        if strict and (".git" in Path(fp).parts
+                       or not any(Path(root) in Path(fp).parents for root in req["roots"])):
+            continue
         yield ("c", fp)
 entries = []
 size = 64
@@ -73,7 +152,12 @@ for kind, fp in stream():
     if idx < offset:
         idx += 1
         continue
-    item = [kind, fp, stat_entry(fp)]
+    try:
+        item = [kind, fp, None if kind == "e" else stat_entry(fp)]
+    except (OSError, ValueError):
+        if not rollback:
+            raise
+        item = ["e", fp, None]
     item_bytes = len(json.dumps(item).encode("utf-8")) + 2
     if size + item_bytes > limit:
         if not entries:
@@ -86,10 +170,10 @@ for kind, fp in stream():
 print(json.dumps({"entries": entries, "done": done, "next_offset": idx}))
 """
 
-_READ_CHUNK = """
+_READ_CHUNK = _PATH_SCRIPT + """
 import base64, json, os, sys, zlib
 req = json.loads(sys.argv[1])
-with open(req["path"], "rb") as fh:
+with (_open_regular(Path(req["path"])) if req.get("strict") else open(req["path"], "rb")) as fh:
     st = os.fstat(fh.fileno())
     if st.st_size != req["size"] or st.st_mtime_ns != req["mtime_ns"]:
         raise RuntimeError("file changed during read")
@@ -112,7 +196,7 @@ print(json.dumps({
 """
 
 _WORKER = """
-import base64, io, json, mmap, posixpath, sys, zipfile, zlib
+import base64, io, json, mmap, posixpath, sys, types, zipfile, zlib
 from types import SimpleNamespace
 
 class _GateResourceLimitError(BaseException):
@@ -225,31 +309,40 @@ def main():
     files = req["files"]
     walked = req["walked"]
     contents = {fp: base64.b64decode(b64) for fp, b64 in req["contents_b64"].items()}
-    max_decompressed = req["max_decompressed_bytes"]
 
-    gate = {"__name__": "pre_exit_gate_memory"}
+    peg_mod = types.ModuleType("pre_exit_gate")
+    gate = vars(peg_mod)
     exec(compile(req["gate_source"], "pre_exit_gate.py", "exec"), gate)
+    if req["action"] == "inspect_d_evg":
+        sys.modules["pre_exit_gate"] = peg_mod
+        devg_ns = {"__name__": "d_evg_memory"}
+        exec(compile(req["d_evg_source"], "d_evg.py", "exec"), devg_ns)
+        limited = set(req["limited_files"])
+        unverified = set(req["unverified_files"])
 
-    paths = SimpleNamespace(**vars(posixpath))
-    paths.realpath = lambda fp: files[fp][2] if fp in files else posixpath.normpath(fp)
-    paths.isfile = lambda fp: fp in files and bool(files[fp][3])
+        def read(path):
+            if path in limited:
+                raise devg_ns["_BoundedReadError"]("workspace read exceeds limits")
+            if path in unverified:
+                raise OSError("workspace file read failed")
+            return contents[path]
+    else:
+        max_decompressed = req["max_decompressed_bytes"]
+        paths = SimpleNamespace(**vars(posixpath))
+        paths.realpath = lambda fp: files[fp][2] if fp in files else posixpath.normpath(fp)
+        paths.isfile = lambda fp: fp in files and bool(files[fp][3])
 
-    def _stat(fp):
-        if fp not in files:
-            raise FileNotFoundError(fp)
-        return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
+        def _stat(fp):
+            if fp not in files:
+                raise FileNotFoundError(fp)
+            return SimpleNamespace(st_size=files[fp][0], st_mtime_ns=files[fp][1])
 
-    gate["os"] = SimpleNamespace(path=paths, stat=_stat)
-    gate["_walk"] = lambda _roots: iter(walked)
-    gate["Path"] = lambda fp: SimpleNamespace(read_bytes=lambda: contents[fp])
-    gate["zipfile"] = SimpleNamespace(
-        **{
-            **vars(zipfile),
-            "ZipFile": lambda fp, mode="r": _BoundedZipFile(
-                contents[fp], mode, max_decompressed
-            ),
-        }
-    )
+        gate["os"] = SimpleNamespace(path=paths, stat=_stat)
+        gate["_walk"] = lambda _roots: iter(walked)
+        gate["Path"] = lambda fp: SimpleNamespace(read_bytes=lambda: contents[fp])
+        gate["zipfile"] = SimpleNamespace(
+            **{**vars(zipfile), "ZipFile": lambda fp, mode="r": _BoundedZipFile(contents[fp], mode, max_decompressed)}
+        )
 
     _mem_hit = [False]
     mon = getattr(sys, "monitoring", None)
@@ -288,6 +381,11 @@ def main():
     try:
         if req["action"] == "snapshot":
             result = gate["snapshot_workspace"](req["roots"])
+        elif req["action"] == "inspect_d_evg":
+            result = devg_ns["inspect_workspace_view"](
+                req["roots"], walked, files, read,
+                req["input_snapshot"], req["final_reply"]
+            )
         else:
             result = gate["inspect_workspace"](
                 req["roots"], req["input_snapshot"], req["final_reply"]
@@ -342,11 +440,19 @@ def verify_pre_exit_gate_hash() -> bytes:
     return data
 
 
-def _roots_for(workdir: str | None) -> tuple[str, ...]:
+def _roots_for(workdir: str | None, *, strict: bool = False) -> tuple[str, ...]:
     roots = list(pre_exit_gate.DEFAULT_ROOTS)
-    if workdir and workdir.startswith("/") and workdir not in ("/", *roots):
+    if workdir and workdir.startswith("/") and workdir not in ("/", *roots) and (
+        not strict or posixpath.normpath(workdir) != "/"
+    ):
         roots.append(workdir)
     return tuple(roots)
+
+
+def _canonical_workspace_roots(roots: list[str]) -> list[str]:
+    if any(".." in root.split("/") for root in roots):
+        raise ValueError("workspace root contains traversal")
+    return list(dict.fromkeys(posixpath.normpath(root) for root in roots))
 
 
 def _extract_json(output: str) -> dict[str, Any]:
@@ -363,15 +469,21 @@ def _extract_json(output: str) -> dict[str, Any]:
     return parsed
 
 
-def _is_valid_stat_info(info: Any) -> bool:
+def _is_valid_stat_info(info: Any, full: bool) -> bool:
     return (
         isinstance(info, list)
-        and len(info) == 4
+        and len(info) == (5 if full else 4)
         and type(info[0]) is int
         and info[0] >= 0
         and type(info[1]) is int
         and isinstance(info[2], str)
-        and isinstance(info[3], bool)
+        and ((isinstance(info[3], str) and
+              (info[3] in ("file", "link", "junction", "special")
+               or _is_directory_record(info[3])
+               or info[3].startswith(("link:0:", "link:1:")))
+              and isinstance(info[4], list) and len(info[4]) == 6
+              and all(type(value) is int for value in info[4]))
+             if full else isinstance(info[3], bool))
     )
 
 
@@ -391,6 +503,7 @@ class PreExitGateBridge:
 
     def __init__(self):
         self._gate_source = verify_pre_exit_gate_hash().decode("utf-8")
+        self._d_evg_source = D_EVG_PATH.read_text(encoding="utf-8")
 
     @staticmethod
     def _remaining(deadline: float, timeout_sec: float) -> float:
@@ -407,6 +520,7 @@ class PreExitGateBridge:
         deadline: float,
         timeout_sec: float,
     ) -> dict[str, Any]:
+        self._remaining(deadline, timeout_sec)
         cmd = _build_python_cmd(script, request)
         remaining = self._remaining(deadline, timeout_sec)
         exec_timeout = max(1, int(remaining))
@@ -429,6 +543,10 @@ class PreExitGateBridge:
         cited: list[str],
         deadline: float,
         timeout_sec: float,
+        *,
+        strict: bool = False,
+        full: bool = False,
+        rollback_failures: list[str] | None = None,
     ) -> tuple[list[str], dict[str, list[Any]]]:
         walked: list[str] = []
         files: dict[str, list[Any]] = {}
@@ -446,6 +564,9 @@ class PreExitGateBridge:
                     "prune": prune,
                     "offset": offset,
                     "limit": page_limit,
+                    "strict": strict,
+                    "full": full,
+                    "rollback": rollback_failures is not None,
                 },
                 deadline,
                 timeout_sec,
@@ -457,7 +578,7 @@ class PreExitGateBridge:
                 not isinstance(entries, list)
                 or type(done) is not bool
                 or type(next_offset) is not int
-                or next_offset < offset
+                or next_offset != offset + len(entries)
                 or (not done and next_offset <= offset)
             ):
                 raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
@@ -466,12 +587,15 @@ class PreExitGateBridge:
                 if (
                     not isinstance(item, list)
                     or len(item) != 3
-                    or item[0] not in ("w", "c")
                     or not isinstance(item[1], str)
-                    or (item[2] is not None and not _is_valid_stat_info(item[2]))
                 ):
                     raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
                 kind, fp, info = item
+                if kind == "e" and rollback_failures is not None and info is None:
+                    rollback_failures.append(fp)
+                    continue
+                if kind not in ("w", "c") or (info is not None and not _is_valid_stat_info(info, full)):
+                    raise RuntimeError("pre_exit_gate workspace metadata is incomplete")
                 if kind == "w":
                     walked.append(fp)
                 if info is not None:
@@ -490,14 +614,21 @@ class PreExitGateBridge:
         info: list[Any],
         deadline: float,
         timeout_sec: float,
+        *,
+        strict: bool = False,
     ) -> bytes:
         size, mtime_ns = info[0], info[1]
-        if size <= protocol.MAX_READ_BYTES:
+        if size <= protocol.MAX_READ_BYTES and not strict:
             remaining = self._remaining(deadline, timeout_sec)
-            async with asyncio.timeout(remaining):
-                raw = await session.read_file(fp)
+            try:
+                async with asyncio.timeout(remaining):
+                    raw = await session.read_file(fp)
+            except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
+                raise
+            except (OSError, taskbridge.TaskError) as exc:
+                raise _WorkspaceReadError("workspace file read failed") from exc
             if len(raw) != size:
-                raise RuntimeError("pre_exit_gate file changed during read")
+                raise _WorkspaceReadError("workspace file changed during read")
             return raw
 
         buf = bytearray()
@@ -505,20 +636,26 @@ class PreExitGateBridge:
         while offset < size:
             source_length = min(CHUNK_SOURCE_BYTES, size - offset)
             max_encoded_bytes = min(CHUNK_RAW_BYTES, source_length)
-            page = await self._run_container_json(
-                session,
-                _READ_CHUNK,
-                {
-                    "path": fp,
-                    "offset": offset,
-                    "source_length": source_length,
-                    "max_encoded_bytes": max_encoded_bytes,
-                    "size": size,
-                    "mtime_ns": mtime_ns,
-                },
-                deadline,
-                timeout_sec,
-            )
+            try:
+                page = await self._run_container_json(
+                    session,
+                    _READ_CHUNK,
+                    {
+                        "path": fp,
+                        "offset": offset,
+                        "source_length": source_length,
+                        "max_encoded_bytes": max_encoded_bytes,
+                        "size": size,
+                        "mtime_ns": mtime_ns,
+                        "strict": strict,
+                    },
+                    deadline,
+                    timeout_sec,
+                )
+            except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
+                raise
+            except (RuntimeError, OSError, taskbridge.TaskError) as exc:
+                raise _WorkspaceReadError("workspace file read failed") from exc
             data_b64 = page.get("data_b64")
             encoding = page.get("encoding")
             raw_len = page.get("raw_len")
@@ -569,16 +706,20 @@ class PreExitGateBridge:
             raise taskbridge.Cancelled()
         self._remaining(deadline, timeout_sec)
         stdin_bytes = json.dumps(worker_request).encode("utf-8")
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            _WORKER,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise taskbridge.Cancelled()
+        async with asyncio.timeout_at(deadline):
+            self._remaining(deadline, timeout_sec)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                _WORKER,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
         comm_task = asyncio.create_task(proc.communicate(stdin_bytes))
         cancel_task = (
             asyncio.create_task(cancel_event.wait())
@@ -586,6 +727,9 @@ class PreExitGateBridge:
             else None
         )
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise taskbridge.Cancelled()
+            self._remaining(deadline, timeout_sec)
             wait_set = {comm_task} | ({cancel_task} if cancel_task is not None else set())
             while not comm_task.done():
                 rem = self._remaining(deadline, timeout_sec)
@@ -604,6 +748,7 @@ class PreExitGateBridge:
                     raise taskbridge.Cancelled()
                 if cancel_task is not None:
                     wait_set.discard(cancel_task)
+            self._remaining(deadline, timeout_sec)
             stdout, stderr = comm_task.result()
         except BaseException:
             if proc.returncode is None:
@@ -649,87 +794,225 @@ class PreExitGateBridge:
             )
             detail = tagged or raw_detail or f"exit {proc.returncode}"
             raise RuntimeError(f"pre_exit_gate worker failed: {detail[:300]}")
-        return _extract_json(stdout.decode("utf-8", "replace"))
+        result = _extract_json(stdout.decode("utf-8", "replace"))
+        self._remaining(deadline, timeout_sec)
+        return result
 
     async def exec_readonly(
         self,
         session: Any,
         payload: dict[str, Any],
         timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
-        cited = sorted({
-            match.group(1).rstrip(".")
-            for match in pre_exit_gate.CITED_RE.finditer(payload.get("final_reply", ""))
-            if not pre_exit_gate._is_scratch(match.group(1).rstrip("."))
-            and "/.../" not in match.group(1)
-        })
-        deadline = asyncio.get_running_loop().time() + timeout_sec
+        gate_deadline = asyncio.get_running_loop().time() + timeout_sec
+        deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
+        self._remaining(deadline, timeout_sec)
+        is_d_evg = payload["action"] == "inspect_d_evg"
+        strict = is_d_evg or payload.get("strict", False)
+        roots = list(payload["roots"])
+        if strict:
+            roots = _canonical_workspace_roots(roots)
+        if is_d_evg:
+            citations = d_evg._citations(payload.get("final_reply", ""), roots)
+        else:
+            citations = {
+                (match.group(1).rstrip("."), "")
+                for match in pre_exit_gate.CITED_RE.finditer(payload.get("final_reply", ""))
+                if not pre_exit_gate._is_scratch(match.group(1).rstrip("."))
+                and "/.../" not in match.group(1)
+            }
+        cited = sorted({path for path, _ in citations})
+        snapshot = payload["action"] == "snapshot"
         walked, files = await self._collect_metadata(
             session,
-            list(payload["roots"]),
+            roots,
             cited,
             deadline,
             timeout_sec,
+            strict=strict,
+            full=snapshot and strict,
         )
+        initial_files = None
+        if snapshot and strict:
+            files = {path: [*info[:3], True] for path, info in files.items() if info[3] == "file"}
+            initial_files = {path: info[:3] for path, info in files.items()}
+            walked = [path for path in files if d_evg.workspace_path_visible(path, roots)]
+            files = {path: files[path] for path in walked}
 
         contents_b64: dict[str, str] = {}
+        limited_files = []
+        unverified_files = []
         total_read_bytes = 0
         previous = payload.get("input_snapshot", {}).get("files", {})
-        snapshot = payload["action"] == "snapshot"
-        for fp in dict.fromkeys([*walked, *cited]):
+        archive_citations = {path for path, member in citations if member}
+        total_limit = d_evg.MAX_WORKSPACE_READ_BYTES if strict else MAX_TOTAL_GATE_BYTES
+        candidates = (d_evg.ordered_workspace_paths(walked, cited) if is_d_evg
+                      else dict.fromkeys([*walked, *cited]))
+        for fp in candidates:
+            self._remaining(deadline, timeout_sec)
             info = files.get(fp)
             if info is None or not info[3] or info[0] == 0:
                 continue
             ext = posixpath.splitext(fp)[1].lower()
             if snapshot:
-                if (
-                    ext not in (".json", ".csv", ".tsv")
-                    or info[0] > pre_exit_gate.MAX_TMPL_BYTES
-                ):
+                if ext not in d_evg.STRUCTURED_EXTS or info[0] > pre_exit_gate.MAX_TMPL_BYTES:
                     continue
+                file_limit = pre_exit_gate.MAX_TMPL_BYTES if strict else MAX_FILE_READ_BYTES
             elif (
                 pre_exit_gate._is_scratch(fp)
-                or ext not in (".json", ".csv", ".tsv", ".zip")
-                or (info[2] in previous and previous[info[2]][:2] == info[:2])
+                or (info[2] in previous and (previous[info[2]][:2] == info[:2]
+                    or (is_d_evg and not d_evg.workspace_path_visible(info[2], roots)))
+                    and not (is_d_evg and fp in archive_citations))
             ):
                 continue
-            if (
-                info[0] > MAX_FILE_READ_BYTES
-                or total_read_bytes + info[0] > MAX_TOTAL_GATE_BYTES
-            ):
+            elif is_d_evg:
+                file_limit = d_evg.workspace_file_read_limit(fp)
+                if not file_limit:
+                    continue
+            else:
+                if ext not in (".json", ".csv", ".tsv", ".zip"):
+                    continue
+                file_limit = MAX_FILE_READ_BYTES
+            if info[0] > file_limit or total_read_bytes + info[0] > total_limit:
+                if is_d_evg:
+                    limited_files.append(fp)
+                    continue
                 raise RuntimeError("pre_exit_gate file exceeds server memory budget")
-            raw = await self._read_file_bounded(session, fp, info, deadline, timeout_sec)
+            try:
+                raw = await self._read_file_bounded(
+                    session, fp, info, deadline, timeout_sec, strict=strict,
+                )
+            except (taskbridge.Cancelled, asyncio.CancelledError, TimeoutError):
+                raise
+            except (_WorkspaceReadError, OSError):
+                if is_d_evg:
+                    unverified_files.append(fp)
+                    continue
+                raise
+            self._remaining(deadline, timeout_sec)
             total_read_bytes += len(raw)
             contents_b64[fp] = base64.b64encode(raw).decode("ascii")
 
+        self._remaining(deadline, timeout_sec)
         worker_request = {
             "gate_source": self._gate_source,
             "action": payload["action"],
-            "roots": list(payload["roots"]),
-            "walked": walked,
-            "files": files,
+            "roots": roots,
+            "walked": sorted(walked) if snapshot and strict else walked,
+            "files": {fp: info for fp, info in files.items() if not strict or info[3]},
             "contents_b64": contents_b64,
             "input_snapshot": payload.get("input_snapshot") or {},
             "final_reply": payload.get("final_reply") or "",
-            "max_decompressed_bytes": MAX_DECOMPRESSED_BYTES,
             "worker_memory_bytes": WORKER_MEMORY_BYTES,
         }
-        return await self._run_worker(session, worker_request, deadline, timeout_sec)
+        if is_d_evg:
+            worker_request["d_evg_source"] = self._d_evg_source
+            worker_request["limited_files"] = limited_files
+            worker_request["unverified_files"] = unverified_files
+        else:
+            worker_request["max_decompressed_bytes"] = MAX_DECOMPRESSED_BYTES
+        result = await self._run_worker(session, worker_request, deadline, timeout_sec)
+        if initial_files is not None:
+            result["files"].update(initial_files)
+        return result
 
-    async def snapshot(self, session: Any) -> dict[str, Any] | None:
-        """Captures the initial read-only workspace snapshot before Turn 1."""
-        roots = _roots_for(getattr(session, "workdir", None))
+    async def list_workspace_files(
+        self,
+        session: Any,
+        timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        *,
+        deadline: float | None = None,
+        roots: list[str] | None = None,
+        rollback_failures: list[str] | None = None,
+    ) -> dict[str, str]:
+        """Returns the workspace inventory, recording skipped subtrees during rollback."""
+        if roots is None:
+            roots = list(_roots_for(getattr(session, "workdir", None), strict=True))
+        entries = await self._workspace_inventory(
+            session, roots=_canonical_workspace_roots(roots), timeout_sec=timeout_sec,
+            deadline=deadline, rollback_failures=rollback_failures,
+        )
+        return {path: kind for path, (kind, _) in entries.items()}
+
+    async def _workspace_inventory(
+        self,
+        session: Any,
+        *,
+        roots: list[str],
+        timeout_sec: float = pre_exit_gate.GATE_TIMEOUT_S,
+        deadline: float | None = None,
+        rollback_failures: list[str] | None = None,
+    ) -> dict[str, tuple[str, tuple[int, ...]]]:
+        gate_deadline = asyncio.get_running_loop().time() + timeout_sec
+        deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
+        walked, files = await self._collect_metadata(
+            session, roots, [], deadline, timeout_sec, strict=True, full=True,
+            rollback_failures=rollback_failures,
+        )
+        if set(walked) != files.keys():
+            raise RuntimeError("workspace inventory is incomplete")
+        self._remaining(deadline, timeout_sec)
+        return {path: (info[3], tuple(info[4])) for path, info in files.items()}
+
+    async def inspect_d_evg(
+        self,
+        session: Any,
+        input_snapshot: dict[str, Any] | None,
+        final_reply: str,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        """Runs shared D-EVG (frozen pre_exit_gate + .xlsx checks) in bounded worker."""
+        if input_snapshot is None:
+            return {
+                "findings": [],
+                "total_findings": 0,
+                "checked_files": [],
+                "file_sizes": {},
+                "defective_files": [],
+                "gate_error": None,
+                "skipped": "snapshot_unavailable",
+            }
+        roots = _roots_for(getattr(session, "workdir", None), strict=True)
         try:
             return await self.exec_readonly(
                 session,
-                {"action": "snapshot", "roots": list(roots)},
+                {
+                    "action": "inspect_d_evg",
+                    "roots": list(roots),
+                    "input_snapshot": input_snapshot,
+                    "final_reply": final_reply,
+                },
+                deadline=deadline,
+            )
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception:  # pylint: disable=broad-exception-caught
+            return {
+                "findings": [],
+                "total_findings": 0,
+                "checked_files": [],
+                "file_sizes": {},
+                "defective_files": [],
+                "gate_error": "inspection_failed",
+            }
+
+    async def snapshot(self, session: Any, *, strict: bool = False) -> dict[str, Any] | None:
+        """Captures the initial read-only workspace snapshot before Turn 1."""
+        workdir = getattr(session, "workdir", None)
+        roots = _roots_for(workdir, strict=True) if strict else _roots_for(workdir)
+        try:
+            return await self.exec_readonly(
+                session,
+                {"action": "snapshot", "roots": list(roots), "strict": strict},
             )
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            await session.log(
-                f"pre_exit_gate snapshot failed open ({type(exc).__name__})"
-            )
+            code = "snapshot_unavailable" if strict else type(exc).__name__
+            await session.log(f"pre_exit_gate snapshot failed open ({code})")
             return None
 
     async def inspect(

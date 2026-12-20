@@ -1,21 +1,20 @@
 # ACP Single-Session Driver & Telemetry Tools (`tools/acp/`)
 
-Isolated, pure-Python standard-library infrastructure for running single-session
-`copilot --acp` experiments without touching `harness/`, `serve.py`, or
-`submission.yaml`.
+Pure-Python standard-library tooling for single-session `copilot --acp`
+experiments, separate from the Stage-2 entry point and submission manifest.
 
 ## Modules
 
 - `tools/acp/workspace_manifest.py` — Read-only workspace manifest builder
-  (50 ms monotonic enrichment cutoff, no host PDF/DOCX parsing), deterministic
-  Turn-2 trigger predicate (`>= 180 s` remaining, max 1 gate turn), and
-  byte-identical deliverable snapshot/rollback guards.
+  (no host PDF/DOCX parsing), legacy Turn-2 trigger predicate, and
+  byte-identical workspace snapshot/rollback guards.
 - `tools/acp/telemetry.py` — Incremental token usage and Stage-2 reference cost
   reconciliation.
 - `tools/acp/acp_single_session_driver.py` — Single-session JSON-RPC 2.0 ACP
   driver wired to `telemetry.py` and `workspace_manifest.py`.
 
-The complete, unlinked workspace inventory counts against the 50 ms cutoff.
+In legacy modes, the complete, unlinked workspace inventory counts against
+the 50 ms monotonic enrichment cutoff.
 Filesystem calls are not interrupted; if an extractor finishes late its result
 is discarded, the receipt flags the overrun, and unenriched paths remain `unknown`.
 An incomplete inventory at boot, admission, or post-verification blocks Turn-2
@@ -23,38 +22,62 @@ admission or acceptance regardless of the enrichment budget.
 
 ## Live prerequisites
 
-Even in control mode, the driver needs Copilot CLI, `gh`, Docker with the
-configured toolbox and Linux task container, and the trusted Step-0 parity
-helper bundle from the repo owner:
-`task_container_mcp_v5.py` and `readiness_check_v15a.py`. These two scripts are
-not shipped in this checkout; point `PLE_ACP_HELPER_DIR` at that bundle. The
-driver checks for both before requesting credentials and uses the frozen
-`harness/pre_exit_gate.py` from this repository. Before live use, follow the
+The driver needs Copilot CLI, `gh`, Docker with the configured toolbox and
+Linux task container, and the trusted `task_container_mcp_v5.py` from the
+repo owner. Legacy modes also need `readiness_check_v15a.py`. These scripts
+are not shipped in this checkout; point `PLE_ACP_HELPER_DIR` at the Step-0 parity
+helper bundle. The driver checks for the required scripts before requesting
+credentials and verifies the hash of the frozen `harness/pre_exit_gate.py`
+from this repository. Before live use, follow the
 [data, runtime, model-access and budget gates](../../docs/readiness.md).
 The offline tests require no credentials, helpers, task data or spend.
 
 ## Default-OFF Turn-2 Posture
 
-`--mode` defaults to **`control`** (single-turn baseline). The driver does not
-snapshot the workspace or run Turn 2 unless the caller opts in with
-`--mode verify` (or the legacy alias `--mode ic_w16_v`).
+`--mode` defaults to **`control`** (single-turn baseline). A pre-repair
+rollback snapshot and Turn 2 require one of the opt-ins below. They allow at
+most one follow-up, require verified routing for Turn 1 and at least 180 s
+remaining at dispatch, and bound the follow-up by the sub-deadline cap and
+cancellation margin.
 
-In both modes, the driver keeps host-side copies of the three injected helpers,
-the boot manifest, and the initial inventory. Before the interlude, snapshot,
-post-Turn-2 and rollback checks, it leaves intact `/tmp` copies alone and
-atomically replaces missing or changed files without writing through symlinks.
-Checks use `python3 -I` and freshly staged backup files rather than importing
-from the public `/tmp` paths. Backup bytes are not included in receipts.
+- `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
+  `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
+- `--mode d_evg` — runs the [shared D-EVG verification and rollback
+  rules](../../docs/competition-notes.md#deterministic-extended-verification-d-evg)
+  instead of the legacy readiness and manifest checks. If the Turn 1 reply
+  changes before dispatch, the driver skips Turn 2 (`turn1_reply_changed`).
+  After dispatch, a late Turn 1 message that changes its citations or
+  unverifiable turn attribution rejects the repair. Before reinspection, the
+  driver requires a nonblank assistant reply in the last closed Turn 2
+  frame, in addition to confirmed ACP shutdown and verified routing. An
+  `end_turn` without that reply is rejected as `turn2_reply_missing`.
+
+In legacy modes, the driver keeps host-side copies of the injected helpers,
+the boot manifest, and the initial inventory. Legacy checks leave intact
+public `/tmp` copies alone and atomically replace missing or changed copies.
+All checks use `python3 -I` and freshly staged backup files. D-EVG stages
+only the helpers required for each action and never installs them or its
+initial inventory at public `/tmp` paths. If the initial D-EVG inventory
+cannot be captured, for example because of a timeout or a symlinked workspace
+root, Turn 1 still runs; the interlude reports `snapshot_unavailable`.
+
+The D-EVG receipt block contains counts, booleans and reason codes, not paths
+or cell contents. Check `post_turn2.reason` for rejections before reinspection,
+when no D-EVG verdict is available. `post_turn2.rollback_attempted` records
+whether the driver started rollback after confirmed shutdown;
+`post_turn2.rollback_applied` is true only for verified completion.
 
 ### Snapshot and rollback
 
 An admitted Turn 2 uses a create-only Turn-1 snapshot at
 `/var/tmp/.fm_w16_snapshot` in the task container. The snapshot is outside the
-workspace and has its write bits removed. After a rejected Turn 2, once ACP has
-stopped, rollback restores file contents without copying the snapshot's
-read-only modes. Rollback covers only the manifest's visible workspace scope:
-hidden entries and pruned directories such as `.git` and `.venv` are never
-touched, and blocked deliverables do not prevent unrelated restores.
+workspace and has its write bits removed. Legacy rollback covers only the
+manifest's visible workspace, restoring file bytes without copying the
+snapshot's read-only modes. It retains per-file hash checks without a final
+rehash. D-EVG uses the full-workspace snapshot and requires the captured
+episode snapshot identity for rollback. In this mode, ACP runs snapshot,
+rollback and cleanup helpers from `/`, so they do not have to start inside
+the mutable workspace root.
 
 The driver attempts ownership-checked cleanup on episode exit, even if the
 snapshot command did not return a receipt. In returned receipts,

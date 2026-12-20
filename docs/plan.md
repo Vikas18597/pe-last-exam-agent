@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-19 (Wave 20 PR-2 runtime contract).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 verification guidance).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -10,7 +10,7 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (19 Dec 2026)
+## Status (20 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
@@ -30,7 +30,8 @@ Issues; each work item below becomes one Issue when it starts.
   into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
   `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
   19-C logging), **PR-2** ([opt-in harness features](competition-notes.md#opt-in-harness-features),
-  under review), **PR-3** (`D-EVG` byte-exact workspace snapshot/rollback),
+  merged), **PR-3** (opt-in [D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
+  for Stage-2 and [local ACP](../tools/acp/README.md#default-off-turn-2-posture)),
   and **PR-4** (`CC-EVG` cold-context executable verifier behind flags).
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
@@ -432,3 +433,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-19: documented the [PR-2 opt-ins](competition-notes.md#opt-in-harness-features)
   and corrected the build sequence to reflect the decision to defer automatic
   file spill.
+- 2026-12-19: Wave 20 PR-3 added [shared D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
+  with offline unit and WebSocket coverage in
+  [`tests/test_d_evg_and_rollback.py`](../tests/test_d_evg_and_rollback.py).
+  Frozen artifacts and `submission.yaml` remain untouched; no readiness gate
+  changed or scored evaluation run executed.
+- 2026-12-20: Wave 20 PR-3 review tightened [verification and rollback](competition-notes.md#deterministic-extended-verification-d-evg)
+  and [ACP repair admission](../tools/acp/README.md#default-off-turn-2-posture).

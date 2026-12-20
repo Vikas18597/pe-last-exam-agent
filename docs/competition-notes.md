@@ -258,8 +258,8 @@ From the [Guide][guide], the [Agents][agents] page and the
   [opt-in harness features](#opt-in-harness-features).
   Terminal model errors, incomplete output and blank final replies end with
   an explicit error.
-  The frozen gate evaluates read-only workspace metadata and file bytes in a
-  bounded server-side async worker subprocess, without sending
+  By default, the frozen gate evaluates read-only workspace metadata and
+  file bytes in a bounded server-side async worker subprocess without sending
   snapshots or final replies in container commands. Probes stay below the
   pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/5cf736f8/kit/relay.py);
   metadata is paginated and incomplete scans are rejected. Files above the
@@ -313,7 +313,7 @@ For tooling outside the submission, see the
 ### Opt-in harness features
 
 In addition to `MODEL_NAME` and `REASONING_EFFORT`,
-[`Settings.from_env`](../harness/config.py) reads the three independent
+[`Settings.from_env`](../harness/config.py) reads the four independent
 switches below. Only the exact lowercase value `true` enables a switch.
 The [submission manifest](../submission.yaml) sets none of them, so the
 default model requests preserve the frozen S0 wire format. Output-token,
@@ -359,6 +359,76 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   requires both an initial time reading above the wrap-up threshold and a
   current reading above that threshold but at most 20% of the initial budget,
   while not already wrapping up. It logs `time_pacing: noticed remaining_sec=...`.
+- **`HARNESS_D_EVG`:** Selects [D-EVG](#deterministic-extended-verification-d-evg)
+  instead of the baseline pre-exit flow. The [Stage-2 agent](../harness/agent.py)
+  skips inspection if the initial workspace inventory is unavailable. It
+  shares the pre-wrap-up deadline across inspection (including [worker
+  startup](../harness/gate_bridge.py)), inventory and pre-repair capture, and
+  requires a completed, nonblank repair summary. Rollback is incomplete if
+  the evaluator cannot start a [`Session.exec`](../third_party/ple/taskbridge.py)
+  command because the repair removed or replaced the workdir: the transport
+  has no working-directory override. If evaluator cancellation prevents
+  further file RPCs, the agent returns the pre-repair summary and distinguishes
+  rollback not attempted, interrupted, or completed but unverified. It logs
+  reason codes and counts, not artifact content.
+
+### Deterministic extended verification (D-EVG)
+
+The [shared verifier](../harness/d_evg.py) builds on the frozen
+[`pre_exit_gate.py`](../harness/pre_exit_gate.py) using only the Python standard
+library. It checks `.xlsx` files, including `.xlsx` members in `.zip` files,
+for package integrity, empty workbooks, malformed cell or string structure,
+duplicate coordinates, misplaced data nodes, formula errors and placeholders.
+It checks JSON, CSV and TSV output both as files and as ZIP members, rejects
+malformed table quoting, and tracks table placeholders by row, column and
+header.
+
+ZIP members are checked individually for ambiguous names, unsupported
+compression, CRC failures and malformed streams or lengths. A bad member
+does not hide defects in readable siblings. Workbook part readability is
+checked even when workbook XML is invalid or declares an unsupported encoding;
+a bad sheet mapping or shared-string table does not prevent checks on
+independently readable sheet content where the mapping permits it. Files or
+members exceeding read limits are unverified, not repair targets. Exhausting
+the defect identity budget marks inspection incomplete without discarding the
+total count. The bounded display prioritizes concrete defects and truncates
+long JSON paths without truncating their comparison identity.
+
+Citations refer to exact paths under canonical workspace roots, including
+explicit `archive.zip::member` references. Quote paths containing spaces or
+colons on a single line. Explicitly cited hidden ZIP members count as archive
+content and get the same bounded checks as visible members. An unreadable
+archive or member is distinguished from a confirmed missing member. A
+citation does not promote an unchanged or pre-existing hidden input to a
+deliverable.
+
+Only concrete defects can trigger a repair. Before allowing at most one turn,
+the runtime takes a bounded snapshot of workspace file bytes and modes,
+directory shapes and modes, and symlink targets, including hidden entries
+except `.git`. Snapshot capture checks file versions and rechecks the inventory.
+Repair is skipped if capture fails, if the visible inventory, inspected bytes
+or absent citations no longer match, or if too little time remains.
+
+Reinspection uses citations from both summaries. The exact defect occurrence
+counts must strictly decrease without adding any new defect; restored read
+coverage alone is not progress. The repair must preserve existing deliverables,
+archive members, readable workbook parts and tracked sheets without emptying
+previously populated worksheets. It must leave the inspection complete and
+must not leave a still-present formula without a cached result where one was
+previously observed, including a cached error. An explicit cached empty
+string counts as a result. Both runtimes also check that pre-repair inputs
+(including cited inputs and empty directories) are unchanged and that the
+workspace inventory stays stable through reinspection and input verification.
+
+On rejection, [rollback](../harness/snapshot.py) leaves matching files alone,
+removes newly created entries in scope, and restores bytes, modes, symlink
+targets and directory shapes without following workspace symlinks. It uses
+temporary owner access when possible and continues restoring accessible
+siblings if a subtree is blocked. Completion requires the final inventory to
+match the snapshot, with file digests and modes verified between unchanged
+inventory reads. Stage-2 also restores the absence of roots that did not
+exist before repair. See the [local driver guide](../tools/acp/README.md#default-off-turn-2-posture)
+for ACP-specific admission, snapshot ownership and receipt behavior.
 
 ## 7. Tasks and scoring
 

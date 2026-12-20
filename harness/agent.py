@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from harness import VENDOR_DIR  # noqa: F401
+from harness import d_evg
 from harness.config import Settings
 from harness.context_elision import (
     ElisionState,
@@ -21,9 +22,13 @@ from harness.context_elision import (
     message_char_length,
     proactive_stage_for,
 )
-from harness.gate_bridge import PreExitGateBridge, verify_pre_exit_gate_hash
+from harness.gate_bridge import (
+    PreExitGateBridge,
+    verify_pre_exit_gate_hash,
+)
 from harness.model_client import ModelClient, ModelError, ModelReply, Usage
 from harness.model_rules import build_request, cache_mode_for
+from harness.snapshot import rollback_via_session, session_inputs_unchanged, snapshot_via_session
 from harness.tools import ToolRunner
 import taskbridge
 
@@ -150,49 +155,59 @@ class Agent:
             {"role": "user", "content": self.session.instruction},
         ]
         try:
-            input_snapshot = await self.gate_bridge.snapshot(self.session)
+            input_snapshot = (
+                await self.gate_bridge.snapshot(self.session, strict=True)
+                if self.settings.enable_d_evg
+                else await self.gate_bridge.snapshot(self.session)
+            )
 
             final = await self._work(messages)
 
             if not self.session.cancelled.is_set() and not self._in_wrap_up():
-                gate_ok, findings, repair_prompt, meta = (
-                    await self.gate_bridge.inspect(
-                        self.session,
-                        input_snapshot,
-                        final,
-                        gate_turns_used=0,
-                    )
-                )
-                codes = sorted(
-                    {
-                        str(f).split(":", 1)[0].strip()
-                        for f in findings
-                        if str(f).strip()
-                    }
-                )
-                checked_count = len(meta.get("checked_files") or [])
-                if meta.get("gate_error"):
-                    error_type = str(meta["gate_error"]).split(":", 1)[0]
-                    await self.session.log(
-                        f"pre_exit_gate: gate_error={error_type}"
-                    )
-                elif meta.get("skipped"):
-                    await self.session.log(
-                        f"pre_exit_gate: skipped={meta['skipped']}"
-                    )
+                if self.settings.enable_d_evg:
+                    final = await self._run_d_evg(messages, input_snapshot, final)
                 else:
-                    await self.session.log(
-                        f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
-                        f"findings={len(findings)} "
-                        f"codes={','.join(codes) or 'none'}"
+                    gate_ok, findings, repair_prompt, meta = (
+                        await self.gate_bridge.inspect(
+                            self.session,
+                            input_snapshot,
+                            final,
+                            gate_turns_used=0,
+                        )
                     )
-                if not gate_ok and repair_prompt:
-                    messages.append({"role": "user", "content": repair_prompt})
-                    final = await self._work(messages)
+                    codes = sorted(
+                        {
+                            str(f).split(":", 1)[0].strip()
+                            for f in findings
+                            if str(f).strip()
+                        }
+                    )
+                    checked_count = len(meta.get("checked_files") or [])
+                    if meta.get("gate_error"):
+                        error_type = str(meta["gate_error"]).split(":", 1)[0]
+                        await self.session.log(
+                            f"pre_exit_gate: gate_error={error_type}"
+                        )
+                    elif meta.get("skipped"):
+                        await self.session.log(
+                            f"pre_exit_gate: skipped={meta['skipped']}"
+                        )
+                    else:
+                        await self.session.log(
+                            f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
+                            f"findings={len(findings)} "
+                            f"codes={','.join(codes) or 'none'}"
+                        )
+                    if not gate_ok and repair_prompt:
+                        messages.append({"role": "user", "content": repair_prompt})
+                        final = await self._work(messages)
 
             return final or self.last_text
         except ModelError as exc:
             self.session.final_message = ""
+            if self.settings.enable_d_evg:
+                await self.session.log("harness failed: model_error")
+                raise ModelError(exc.status, "model_error") from None
             await self.session.log(f"harness failed: {exc}")
             raise
         except taskbridge.Cancelled:
@@ -207,7 +222,139 @@ class Agent:
                 f"cache_hit_rate={self.usage.cache_hit_rate:.3f}"
             )
 
-    async def _work(self, messages: list[dict[str, Any]]) -> str:
+    async def _run_d_evg(
+        self,
+        messages: list[dict[str, Any]],
+        input_snapshot: dict[str, Any] | None,
+        final: str,
+    ) -> str:
+        """Runs shared D-EVG with pre-repair snapshot, 1 bounded repair turn, and rollback."""
+        now = asyncio.get_running_loop().time()
+        left = self.session.time_left()
+        deadline = None if left is None else now + left - self.settings.wrap_up_sec
+        before = await self.gate_bridge.inspect_d_evg(
+            self.session, input_snapshot, final, deadline=deadline,
+        )
+        if before.get("gate_error"):
+            await self.session.log("d_evg: gate_error=inspection_failed rollback=false")
+            return final
+        if before.get("skipped"):
+            await self.session.log(
+                "d_evg: skipped=snapshot_unavailable rollback=false"
+            )
+            return final
+
+        findings = before["findings"]
+        repair_findings = before["repair_findings"]
+        checked_files = list(before.get("checked_files") or [])
+        codes = sorted(
+            {str(f).split(":", 1)[0].strip() for f in findings if str(f).strip()}
+        )
+        await self.session.log(
+            f"d_evg: ok={not findings} checked={len(checked_files)} "
+            f"findings={len(findings)} codes={','.join(codes) or 'none'}"
+        )
+        if (
+            not repair_findings
+            or self.session.cancelled.is_set()
+            or self._in_wrap_up()
+        ):
+            return final
+
+        roots = before["workspace_roots"]
+        try:
+            snap = await snapshot_via_session(
+                self.session, allowed_roots=roots, deadline=deadline,
+            )
+            if snap.get("ok") and not d_evg.captured_generation_matches(before, snap["files"]):
+                snap = {"ok": False}
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception:
+            snap = {"ok": False}
+        if not snap.get("ok"):
+            await self.session.log(
+                "d_evg: reason=snapshot_unavailable "
+                "repair_skipped=true rollback=false"
+            )
+            return final
+        if (self.session.cancelled.is_set() or self._in_wrap_up()
+                or (deadline is not None and asyncio.get_running_loop().time() >= deadline)):
+            await self.session.log("d_evg: reason=repair_budget_unavailable repair_skipped=true")
+            return final
+
+        pre_repair_last_text = self.last_text
+        pre_repair_session_final = self.session.final_message
+
+        repair_prompt = d_evg.build_d_evg_repair_prompt(repair_findings)
+        messages.append({"role": "user", "content": repair_prompt})
+
+        cancel_status = "unattempted_cancelled"
+
+        def mark_rollback_mutation():
+            nonlocal cancel_status
+            if self.session.cancelled.is_set():
+                raise taskbridge.Cancelled()
+            cancel_status = "interrupted_cancelled"
+
+        def mark_rollback_restored():
+            nonlocal cancel_status
+            cancel_status = "completed_unverified_cancelled"
+
+        try:
+            after_count = 0
+            repaired_final = final
+            try:
+                repaired_final = await self._work(messages, require_final=True)
+                generation = await self.gate_bridge._workspace_inventory(self.session, roots=roots)
+                after = await self.gate_bridge.inspect_d_evg(
+                    self.session, input_snapshot,
+                    "\n".join((final, repaired_final)),
+                )
+                after_count = after["total_findings"]
+                verdict = d_evg.compare_repair_outcome(before, after)
+                reason, accepted = verdict["reason"], verdict["accepted"]
+                if accepted and not await session_inputs_unchanged(self.session, snap, checked_files):
+                    reason, accepted = "pre_existing_input_changed", False
+                if accepted and generation != await self.gate_bridge._workspace_inventory(
+                    self.session, roots=roots,
+                ):
+                    reason, accepted = "verdict_generation_mismatch", False
+            except (taskbridge.Cancelled, asyncio.CancelledError):
+                raise
+            except Exception:
+                reason, accepted = "repair_error", False
+            if self.session.cancelled.is_set():
+                raise taskbridge.Cancelled()
+
+            outcome = (
+                f"d_evg: accepted={str(accepted).lower()} reason={reason} "
+                f"before={before['total_findings']} after={after_count}"
+            )
+            if not accepted:
+                rb = await rollback_via_session(
+                    self.session, snap, allowed_roots=roots,
+                    on_mutation=mark_rollback_mutation,
+                    on_restored=mark_rollback_restored,
+                )
+                self.last_text = pre_repair_last_text
+                self.session.final_message = pre_repair_session_final
+                await self.session.log(
+                    f"{outcome} rollback=true rollback_complete={rb['rollback_complete']} "
+                    f"restored={len(rb['restored_files'])} "
+                    f"deleted_new={len(rb['deleted_new_files'])} failures={len(rb['failures'])}"
+                )
+                return final
+
+            await self.session.log(f"{outcome} rollback=false")
+            return repaired_final
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            self.last_text = pre_repair_last_text
+            self.session.final_message = pre_repair_session_final
+            await self.session.log(f"d_evg: accepted=false rollback={cancel_status}")
+            raise
+
+    async def _work(self, messages: list[dict[str, Any]], *, require_final: bool = False) -> str:
         wrap_up_prompted = False
         forced_wrap_up = False
         while True:
@@ -224,6 +371,8 @@ class Agent:
                 if not wrap_up:
                     forced_wrap_up = True
                     continue
+                if require_final:
+                    raise
                 return self.last_text
             self.turns += 1
             self.usage.add(reply.usage)
@@ -243,7 +392,7 @@ class Agent:
             )
 
             expected_finish = "tool_calls" if reply.tool_calls else "stop"
-            if reply.finish_reason != expected_finish:
+            if reply.finish_reason != expected_finish or (require_final and wrap_up and reply.tool_calls):
                 raise ModelError(
                     None,
                     "incomplete model output "
@@ -359,7 +508,9 @@ class Agent:
                             "model context overflow; unrecoverable after stage 3 elision",
                         ) from exc
                     await self.session.log(
-                        f"non-retryable model error (status=400): {str(exc)[:200]}"
+                        "non-retryable model error (status=400)"
+                        if self.settings.enable_d_evg
+                        else f"non-retryable model error (status=400): {str(exc)[:200]}"
                     )
                     raise
 
