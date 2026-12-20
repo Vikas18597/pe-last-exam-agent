@@ -2912,9 +2912,20 @@ exec(source)
         ]
         t1_with_none = [*t1_events, None]
         malformed_usage = {"type": "assistant.usage", "data": []}
+        unknown_turn1_reply = {"type": "assistant.message", "turnId": "unknown", "data": {"content": t1_reply}}
+        conflicting_reply = {
+            "type": "assistant.message", "turnId": "0", "data": {"turnId": "1", "content": t1_reply},
+        }
+        self.assertIsNone(acp_driver._assistant_summary([*t1_events, unknown_turn1_reply]))
+        self.assertIsNone(acp_driver._assistant_summary([*t1_events, conflicting_reply]))
+        self.assertEqual(acp_driver._assistant_summary([*t1_events, late_t1_same[0]]), late_t1_same[0]["data"]["content"])
         fail_closed_cases = (
             ("turn1_unclosed", t1_unclosed, t2_reset_events),
             ("turn1_none", t1_with_none, t2_reset_events),
+            ("turn1_unknown_late_id", [*t1_events, unknown_turn1_reply], t2_reset_events),
+            ("turn1_conflicting_late_ids", [*t1_events, conflicting_reply], t2_reset_events),
+            ("late_turn1_conflicting_ids", t1_events, [conflicting_reply, *t2_reset_events]),
+            ("turn2_conflicting_reply_ids", t1_events, [*t2_reset_events[:-2], conflicting_reply, t2_reset_events[-1]]),
             ("route_none", t1_events, None),
             ("route_empty", t1_events, []),
             ("route_has_none_event", t1_events, [None, *t2_reset_events]),
@@ -3225,9 +3236,9 @@ exec(source)
             self.assertEqual(receipt["turn2"]["summary"]["served_models"], ["m1"])
             self.assertTrue(receipt["turn2"]["summary"]["event_frames_complete"])
             self.assertFalse(receipt["served_model_verified_chk2"])
-            self.assertEqual(receipt["unassigned_usage_evidence"], {
-                "count": 1, "models": ["unassigned-model"], "malformed": False,
-            })
+            for turn, expected_tokens in (("turn1", 125), ("turn2", 80)):
+                calls = receipt[turn]["summary"]["per_call_usage"]
+                self.assertEqual(sum(call["total_tokens"] for call in calls), expected_tokens)
             self.assertTrue(receipt["t2_candidate_export"]["ok"])
             t2_file = fake_work / "w20" / "exports" / "t2_accepted.tar.gz"
             with tarfile.open(t2_file, "r:gz") as tf:
@@ -3280,6 +3291,7 @@ exec(source)
                 self.assertGreater(timeout_s, 0)
                 self.assertLessEqual(timeout_s, 90)
                 self.assertLessEqual(json.loads(stdin_text)["deadline"], acp_driver.time.time() + 80)
+                clock.monotonic.return_value += timeout_s
                 return subprocess.CompletedProcess(
                     ["docker", "exec"], 1,
                     stdout=json.dumps({"ok": False, "error": "t1_export_os_error"}) + "\n",
@@ -3290,7 +3302,7 @@ exec(source)
             clock.monotonic.return_value = 0.0
 
             def _t2_with_export_window():
-                _t2_bad()
+                (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
                 clock.monotonic.return_value = 3450.0
 
             with patch.object(acp_driver, "time", clock):
@@ -3308,15 +3320,15 @@ exec(source)
                 )
             self.assertFalse(receipt["t2_candidate_export"]["ok"])
             self.assertEqual(receipt["t2_candidate_export"]["error"], "t1_export_os_error")
-            self.assertTrue(receipt["post_turn2"]["rollback_applied"])
-            self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 10}\n')
+            self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 42}\n')
 
             export = Mock()
             clock.monotonic.return_value = 0.0
 
             def _t2_near_deadline():
                 _t2_bad()
-                clock.monotonic.return_value = 3550.0
+                clock.monotonic.return_value = 3520.0
 
             with patch.object(acp_driver, "time", clock):
                 near_deadline, _, _ = self._run_fake_acp_episode(

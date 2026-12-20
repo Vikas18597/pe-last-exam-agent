@@ -442,6 +442,12 @@ library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off
    The Stage-2 log omits the hash. Neither includes verifier-generated labels,
    task prompts, solver text, or file excerpts.
 
+The [local ACP driver](../tools/acp/acp_single_session_driver.py) uses the
+second prompt boundary to distinguish reset turn IDs from late Turn-1 usage.
+Conflicting IDs fail attribution. The optional `--export-t2-candidate-archive`
+captures the local candidate after confirmed ACP shutdown and before rollback,
+only when the budget leaves time for the remaining verification and cleanup.
+
 ### Deterministic extended verification (D-EVG)
 
 The [shared verifier](../harness/d_evg.py) builds on the frozen
