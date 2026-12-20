@@ -1565,6 +1565,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 self._turn_counter = 0
                 self._verifier_log = None
                 self._closed = False
+                self.shutdown_clean = False
                 self._cold = not allow_permissions
                 if self._cold:
                     self_outer.assertNotIn("--allow-all", cmd)
@@ -1672,6 +1673,7 @@ exec(compile(script, '<container-check>', 'exec'),
                         if verifier_tool_call:
                             fh.write(json.dumps({"type": "tool.execution_start", "data": {}}) + "\n")
                 self._closed = True
+                self.shutdown_clean = True
                 return 0
 
         self_outer = self
@@ -2684,35 +2686,31 @@ exec(source)
 class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
     """Focused PR-6 tests: raw instruction, verifier effort, compact prompt, fail-closed CHK-2, Neon pricing."""
 
-    def test_pr6_compact_prompt_and_preserved_parser_ceilings(self) -> None:
-        self.assertEqual(cc_evg.MAX_CHECKLIST_ITEMS, 25)
-        self.assertEqual(cc_evg.MAX_SCRIPT_CHARS, 32_768)
-        prompt = cc_evg._COLD_SYSTEM_PROMPT
-        self.assertIn("6 to 12", prompt)
-        self.assertIn("12,000", prompt)
-        self.assertIn("150 lines", prompt)
-        self.assertIn("numerical", prompt.lower())
-        self.assertIn("runtime", prompt.lower())
-        self.assertIn("rely solely on the bounded text excerpts", prompt)
-
-        # Defensive parser ceilings remain untouched (no script truncation).
-        items = [{"id": f"chk_{i}", "requirement": f"Check {i}"} for i in range(20)]
-        script = "import json\n" + ("# " + "x" * 98 + "\n") * 200 + 'print(json.dumps({"results": []}))\n'
-        self.assertGreater(len(script), 12_000)
-        self.assertLessEqual(len(script), cc_evg.MAX_SCRIPT_CHARS)
-        parsed = cc_evg.parse_verifier_response(json.dumps({
-            "checklist": items,
-            "verification_script": script,
-        }))
-        self.assertEqual(parsed["status"], "READY")
-        self.assertEqual(len(parsed["checklist"]), 20)
-        self.assertEqual(parsed["verification_script"], script)
+    def test_pr6_parser_defensive_limits_without_truncation(self) -> None:
+        for count, size, reason in (
+            (25, 32_768, None),
+            (26, 32_768, "invalid_checklist"),
+            (25, 32_769, "script_too_large"),
+        ):
+            with self.subTest(count=count, size=size):
+                items = [{"id": f"chk_{i}", "requirement": f"Check {i}"} for i in range(count)]
+                script = "pass\n#" + "x" * (size - 6)
+                parsed = cc_evg.parse_verifier_response(json.dumps({
+                    "checklist": items,
+                    "verification_script": script,
+                }))
+                if reason is None:
+                    self.assertEqual(parsed["status"], "READY")
+                    self.assertEqual(parsed["checklist"], items)
+                    self.assertEqual(parsed["verification_script"], script)
+                else:
+                    self.assertEqual(parsed["status"], "INCONCLUSIVE")
+                    self.assertEqual(parsed["reason"], reason)
 
     async def test_pr6_stage2_verifier_effort_config_and_request_bounds(self) -> None:
         default_s = Settings.from_env({"MODEL_NAME": "gemini-4-neon"})
         self.assertEqual(default_s.effort, "high")
         self.assertEqual(default_s.cc_evg_verifier_effort, "low")
-        self.assertEqual(default_s.cc_evg_verifier_max_output_tokens, 16_000)
 
         med_s = Settings.from_env({
             "MODEL_NAME": "gemini-4-neon",
@@ -2775,11 +2773,15 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
         task_instruction: str | None = "RAW_TASK_INSTR_88: produce total=42",
         verifier_status: str = "ok",
         verifier_reply: str = "",
-        verifier_events: list[dict[str, Any] | str] | None = None,
+        verifier_events: list[dict[str, Any] | str | bytes] | None = None,
         write_verifier_log: bool = True,
         verifier_close_rc: int | None = 0,
+        verifier_forced_close: bool = False,
+        verifier_cancel_ack: bool = True,
+        sub_deadline_cap_s: float = 300.0,
         turn1_usage: tuple[int, int, int] = (1_000_000, 500_000, 100_000),
         verifier_usage: tuple[int, int, int] | None = (200_000, 50_000, 20_000),
+        verifier_thought_tokens: int | None = 0,
     ) -> tuple[dict[str, Any], bool, list[list[str]], list[tuple[str, str]]]:
         seen_cmds: list[list[str]] = []
         sent_prompts: list[tuple[str, str]] = []
@@ -2798,6 +2800,7 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 seen_cmds.append(list(cmd))
                 self._cop_home = env["COPILOT_HOME"]
                 self._cold = not allow_permissions
+                self.shutdown_clean = False
                 self.stderr_lines: list[str] = []
                 self.permission_requests: list[dict[str, Any]] = []
                 self.last_cancel_reason: str | None = None
@@ -2827,6 +2830,7 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                             "turnId": "0", "model": model,
                             "inputTokens": in_tok, "outputTokens": out_tok,
                             "cachedReadTokens": cache_r, "cachedWriteTokens": 0,
+                            "thoughtTokens": 0,
                         }},
                         {"type": "assistant.turn_end", "data": {"turnId": "0", "model": model}},
                     ]
@@ -2835,22 +2839,23 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                         {"result": {"stopReason": "end_turn", "usage": {
                             "inputTokens": in_tok, "outputTokens": out_tok,
                             "cachedReadTokens": cache_r, "cachedWriteTokens": 0,
+                            "thoughtTokens": 0,
                             "totalTokens": in_tok + out_tok,
                         }}},
                         "ok",
                         None,
                     )
 
+                self_outer.assertLessEqual(timeout_s, 300.0)
                 if write_verifier_log:
                     if verifier_events is not None:
                         lines = [
-                            item if isinstance(item, str) else json.dumps(item)
+                            item if isinstance(item, bytes) else (
+                                item if isinstance(item, str) else json.dumps(item)
+                            ).encode("utf-8")
                             for item in verifier_events
                         ]
-                        ev_log.write_text(
-                            ("\n".join(lines) + "\n") if lines else "",
-                            encoding="utf-8",
-                        )
+                        ev_log.write_bytes(b"".join(line + b"\n" for line in lines))
                     else:
                         v_in, v_cr, v_out = verifier_usage or (0, 0, 0)
                         rows = [
@@ -2860,18 +2865,21 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                                 "turnId": "0", "model": model,
                                 "inputTokens": v_in, "outputTokens": v_out,
                                 "cachedReadTokens": v_cr, "cachedWriteTokens": 0,
+                                "thoughtTokens": verifier_thought_tokens,
                             }},
                             {"type": "assistant.turn_end", "data": {"turnId": "0", "model": model}},
                         ]
                         ev_log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
                 if verifier_status != "ok":
-                    return {"result": {"stopReason": verifier_status}}, verifier_status, 0.2
+                    resp = {"result": {"stopReason": verifier_status}} if verifier_cancel_ack else None
+                    return resp, verifier_status, 0.2
                 v_in, v_cr, v_out = verifier_usage or (0, 0, 0)
                 return (
                     {"result": {"stopReason": "end_turn", "usage": {
                         "inputTokens": v_in, "outputTokens": v_out,
                         "cachedReadTokens": v_cr, "cachedWriteTokens": 0,
+                        "thoughtTokens": verifier_thought_tokens,
                         "totalTokens": v_in + v_out,
                     }}},
                     "ok",
@@ -2879,8 +2887,11 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             def close(self, *, timeout_s=None):
-                return verifier_close_rc if self._cold else 0
+                rc = verifier_close_rc if self._cold else 0
+                self.shutdown_clean = rc == 0 and not (self._cold and verifier_forced_close)
+                return rc
 
+        self_outer = self
         container_exec = AcpDriverCCEvgTests()._container_exec(target)
         with (
             patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
@@ -2901,7 +2912,7 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 task_instruction=task_instruction,
                 toolbox=acp_driver.DEFAULT_TOOLBOX,
                 wall_clock_cap_s=3600.0,
-                sub_deadline_cap_s=300.0,
+                sub_deadline_cap_s=sub_deadline_cap_s,
                 cancel_margin_s=10.0,
                 usage_accounting_mode="auto",
                 gh_config_dir=None,
@@ -2920,6 +2931,7 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 effort="high",
                 verifier_effort="medium",
                 verifier_reply=_result_total_verifier_payload(42),
+                sub_deadline_cap_s=600.0,
             )
             self.assertTrue(legacy_ok)
             self.assertTrue(receipt["served_model_verified_chk2"])
@@ -2931,6 +2943,11 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("SYSTEM_BASELINE_SENTINEL_99", prompts[0][1])
             self.assertNotIn("SYSTEM_BASELINE_SENTINEL_99", prompts[1][1])
             self.assertIn("RAW_TASK_INSTR_88", prompts[1][1])
+            self.assertIn("6 to 12", prompts[1][1])
+            self.assertIn("12,000", prompts[1][1])
+            self.assertIn("150 lines", prompts[1][1])
+            self.assertIn("numerical", prompts[1][1])
+            self.assertIn("Read the actual workspace files at runtime", prompts[1][1])
             self.assertEqual(receipt["cc_evg"]["verifier_reasoning_effort"], "medium")
             self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "verified")
 
@@ -3013,10 +3030,32 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
         # 3. Malformed route evidence MUST FAIL CHK-2.
         malformed_cases = (
             ("corrupt_json", ["{bad-json"]),
+            ("invalid_utf8", [b'{"type":"session.start","data":{"label":"\xff"}}']),
+            ("duplicate_model", [
+                '{"type":"session.start","data":{"model":"wrong-model","model":"gemini-4-neon"}}',
+            ]),
             ("empty_model", [{"type": "assistant.turn_start", "data": {"turnId": "0", "model": ""}}]),
             ("bad_metrics", [{"type": "session.usage_record", "data": {"modelMetrics": "not-a-dict"}}]),
             ("bad_data", [{"type": "assistant.turn_start", "data": "not-a-dict"}]),
+            ("absent_data", [{"type": "session.tool_baseline"}]),
+            ("null_data", [{"type": "session.usage_record", "data": None}]),
+            ("missing_usage_and_metrics", [{"type": "session.usage_record", "data": {}}]),
+            ("assistant_model_missing", [{"type": "assistant.usage", "data": {"turnId": "0"}}]),
+            ("nested_model_missing", [{"type": "session.usage_record", "data": {"usage": {"turnId": "0"}}}]),
+            ("assistant_id_conflict", [{"type": "assistant.usage", "data": {
+                "turnId": "1", "model": "gemini-4-neon",
+            }}]),
+            ("end_id_conflict", [{"type": "assistant.turn_end", "data": {"turnId": "1"}}]),
+            ("usage_record_id_conflict", [{"type": "session.usage_record", "data": {
+                "turnId": "0", "usage": {"turnId": "1", "model": "gemini-4-neon"},
+            }}]),
         )
+        current_frame = [
+            {"type": "assistant.turn_start", "data": {"turnId": "0", "model": "gemini-4-neon"}},
+            {"type": "assistant.usage", "data": {
+                "turnId": "0", "model": "gemini-4-neon", "inputTokens": 5, "outputTokens": 1,
+            }},
+        ]
         for label, events in malformed_cases:
             with self.subTest(malformed=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -3024,7 +3063,7 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 ws.mkdir()
                 target.mkdir()
                 receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
-                    ws, target, verifier_status="cancelled", verifier_events=events,
+                    ws, target, verifier_status="cancelled", verifier_events=current_frame + events,
                 )
                 self.assertFalse(legacy_ok)
                 self.assertFalse(receipt["served_model_verified_chk2"])
@@ -3032,26 +3071,40 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
         # 4. Missing/unreadable log, empty log, and unconfirmed shutdown MUST FAIL CHK-2.
         infra_cases = (
-            ("missing_log", False, [], 0, "log_unreadable"),
-            ("empty_log", True, [], 0, "log_unreadable"),
-            ("failed_close", True, [{"type": "session.start", "data": {"selectedModel": "gemini-4-neon"}}], None, "shutdown_unconfirmed"),
+            ("missing_log", "log_unreadable", {"write_verifier_log": False}),
+            ("empty_log", "log_unreadable", {"verifier_events": []}),
+            ("failed_close", "shutdown_unconfirmed", {"verifier_close_rc": None}),
+            ("nonzero_exit", "shutdown_unconfirmed", {"verifier_close_rc": 1}),
+            ("forced_close", "shutdown_unconfirmed", {"verifier_forced_close": True}),
+            ("no_ack", "cancellation_unconfirmed", {"verifier_cancel_ack": False}),
         )
-        for label, write_log, events, close_rc, expected_route in infra_cases:
+        for label, expected_route, overrides in infra_cases:
             with self.subTest(infra=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "ctmp"
                 ws.mkdir()
                 target.mkdir()
+                verifier_options = {"verifier_events": [
+                    {"type": "session.start", "data": {"selectedModel": "gemini-4-neon"}},
+                ], **overrides}
                 receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
-                    ws, target,
-                    verifier_status="cancelled",
-                    write_verifier_log=write_log,
-                    verifier_events=events,
-                    verifier_close_rc=close_rc,
+                    ws, target, verifier_status="cancelled", **verifier_options,
                 )
                 self.assertFalse(legacy_ok)
                 self.assertFalse(receipt["served_model_verified_chk2"])
                 self.assertEqual(receipt["cc_evg"]["verifier_route_status"], expected_route)
+
+    def test_pr6_forced_process_exit_is_not_a_clean_shutdown(self) -> None:
+        with patch.object(acp_driver.subprocess, "Popen") as popen:
+            proc = popen.return_value
+            proc.stdin = io.StringIO()
+            proc.stdout = io.StringIO()
+            proc.stderr = io.StringIO()
+            proc.wait.side_effect = [subprocess.TimeoutExpired("copilot", 4), 0]
+            client = acp_driver.ACPClient(["copilot"], cwd=str(Path.cwd()), env={})
+            self.assertEqual(client.close(timeout_s=5), 0)
+            proc.terminate.assert_called_once()
+            self.assertFalse(client.shutdown_clean)
 
     def test_pr6_neon_stage2_pricing_both_paths_and_incomplete_verifier_totals(self) -> None:
         # 1. Both build_episode_telemetry return paths forward model= to resolve_stage2_pricing.
@@ -3120,6 +3173,34 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(totals["complete"])
             self.assertFalse(totals["verifier_usage_missing"])
             self.assertAlmostEqual(totals["stage2_usd"], 3.8325, places=6)
+
+        for model, thought_tokens, cost in (
+            ("gemini-4-neon", None, 0.00000030),
+            ("uncataloged-local-model", 0, None),
+        ):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
+                    ws, target, model=model, verifier_reply=_result_total_verifier_payload(42),
+                    turn1_usage=(1, 1, 0), verifier_usage=(1, 1, 0),
+                    verifier_thought_tokens=thought_tokens,
+                )
+                self.assertTrue(legacy_ok)
+                tel = receipt["telemetry"]
+                totals = tel["episode_totals_including_verifier"]
+                self.assertFalse(totals["complete"])
+                self.assertFalse(totals["verifier_usage_missing"])
+                self.assertEqual(totals["thought_tokens"], thought_tokens)
+                if cost is None:
+                    self.assertIsNone(tel["pricing_model"])
+                    self.assertIsNone(tel["session_total_stage2_usd"])
+                    self.assertIsNone(tel["verifier_telemetry"]["delta_stage2_usd"])
+                    self.assertIsNone(totals["stage2_usd"])
+                else:
+                    self.assertAlmostEqual(totals["stage2_usd"], cost, places=12)
 
         # 3. Cancelled verifier with missing raw_usage marks combined totals explicitly incomplete.
         with tempfile.TemporaryDirectory() as tmp:

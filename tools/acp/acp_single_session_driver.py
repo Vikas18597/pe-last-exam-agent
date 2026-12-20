@@ -66,6 +66,7 @@ DEFAULT_TOOLBOX = "ple-practice"
 DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_EFFORT = "high"
 DEFAULT_VERIFIER_EFFORT = "low"
+VERIFIER_SESSION_CAP_S = 300.0
 VALID_VERIFIER_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_WALL_CLOCK_CAP_S = 5400.0
 DEFAULT_SUB_DEADLINE_CAP_S = 300.0
@@ -1243,6 +1244,7 @@ class ACPClient:
         self.last_cancel_reason: str | None = None
         self._stdin_closed = False
         self._shutdown_exit_code: int | None = None
+        self.shutdown_clean = False
         self._transport_error: str | None = None
 
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
@@ -1431,14 +1433,17 @@ class ACPClient:
                 return self.proc.poll() if deadline is None else self._shutdown_exit_code
             self._stdin_closed = True
             self._fail_transport("ACP client closed")
+            stdin_closed = True
             try:
                 if self.proc.stdin and not self.proc.stdin.closed:
                     self.proc.stdin.close()
             except OSError:
-                pass
+                stdin_closed = False
         rc: int | None = None
+        graceful = False
         try:
             rc = self.proc.wait(timeout=remaining(8) if deadline is None else max(0, remaining(8) - 1))
+            graceful = stdin_closed and rc == 0
         except subprocess.TimeoutExpired:
             try:
                 self.proc.terminate()
@@ -1462,7 +1467,8 @@ class ACPClient:
             return None
         self._stdout_thread.join(timeout=remaining(2.0))
         self._stderr_thread.join(timeout=remaining(2.0))
-        if deadline is not None and (self._stdout_thread.is_alive() or self._stderr_thread.is_alive()):
+        drained = not (self._stdout_thread.is_alive() or self._stderr_thread.is_alive())
+        if deadline is not None and not drained:
             return None
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
@@ -1471,41 +1477,59 @@ class ACPClient:
             except OSError:
                 pass
         self._shutdown_exit_code = rc
+        self.shutdown_clean = graceful and drained
         return rc
 
 
-def _read_session_events_checked(
-    copilot_home: str, session_id: str
-) -> tuple[list[dict[str, Any] | None], bool]:
+def _unique_event_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate event key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_event_constant(token: str) -> Any:
+    raise ValueError(f"Invalid event JSON constant: {token}")
+
+
+def _read_session_events(
+    copilot_home: str, session_id: str, *, strict: bool = False,
+) -> list[dict[str, Any] | None]:
     ev_path = Path(copilot_home) / "session-state" / session_id / "events.jsonl"
-    try:
-        if not ev_path.is_file():
-            return [], False
-        events: list[dict[str, Any] | None] = []
-        with ev_path.open(encoding="utf-8", errors="replace", newline="\n") as event_file:
-            for raw in event_file:
-                raw = raw.strip()
-                if not raw:
+    if not strict and not ev_path.is_file():
+        return []
+    events: list[dict[str, Any] | None] = []
+    with ev_path.open("rb") as event_file:
+        for raw in event_file:
+            try:
+                line = raw.decode("utf-8", errors="strict" if strict else "replace").strip()
+                if not line:
                     continue
-                try:
-                    obj = json.loads(raw)
-                except ValueError:
-                    obj = None
-                events.append(obj if isinstance(obj, dict) else None)
-    except OSError:
-        return [], False
-    return events, True
-
-
-def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any] | None]:
-    events, _ = _read_session_events_checked(copilot_home, session_id)
+                obj = (
+                    json.loads(
+                        line, object_pairs_hook=_unique_event_object,
+                        parse_constant=_reject_event_constant,
+                    )
+                    if strict else json.loads(line)
+                )
+            except ValueError:
+                obj = None
+            except RecursionError:
+                if not strict:
+                    raise
+                obj = None
+            events.append(obj if isinstance(obj, dict) else None)
     return events
 
 
 def _stop_reason(resp: dict[str, Any] | None) -> str | None:
-    result = (resp or {}).get("result")
+    if resp is None or "error" in resp:
+        return None
+    result = resp.get("result")
     reason = result.get("stopReason") if isinstance(result, dict) else None
-    return reason if reason in STOP_REASON_STATUS else None
+    return reason if isinstance(reason, str) and reason in STOP_REASON_STATUS else None
 
 
 def _split_followup_events(
@@ -1675,53 +1699,71 @@ def _scan_raw_event_models(
     """
     observed: set[str] = set()
     malformed = False
+    frame_seen = active = False
+    turn_id = None
+    route_events = (
+        "assistant.turn_start", "assistant.usage", "assistant.turn_end",
+        "session.usage_record", "session.start", "session.tool_baseline",
+    )
     for ev in events:
         if not isinstance(ev, dict):
             malformed = True
             continue
-        for top_key in ("model", "modelId"):
-            if top_key in ev:
-                val = ev[top_key]
-                if not _is_valid_model_name(val):
-                    malformed = True
-                else:
-                    observed.add(val)
-        raw_data = ev.get("data")
-        if "data" in ev and raw_data is not None and not isinstance(raw_data, dict):
+        kind = ev.get("type")
+        if not isinstance(kind, str) or not kind:
             malformed = True
-            continue
+        raw_data = ev.get("data")
+        if not isinstance(raw_data, dict) and (raw_data is not None or kind in route_events):
+            malformed = True
         data = raw_data if isinstance(raw_data, dict) else {}
-        for key in ("model", "modelId", "selectedModel", "newModel"):
-            if key in data:
-                val = data[key]
-                if not _is_valid_model_name(val):
+        usage = data.get("usage")
+        nested = usage if isinstance(usage, dict) else {}
+        required_model = data if kind == "assistant.usage" else (
+            nested if kind == "session.usage_record" and isinstance(usage, dict) else None
+        )
+        for record in (ev, data, nested):
+            names, invalid = _inspect_event_models(record, strict=True)
+            observed.update(names)
+            malformed |= invalid or (record is required_model and not names)
+            for key in ("selectedModel", "newModel", "previousModel"):
+                if key not in record or (key == "previousModel" and record[key] is None):
+                    continue
+                name = record[key]
+                if _is_valid_model_name(name):
+                    observed.add(name)
+                else:
+                    malformed = True
+            if "modelMetrics" in record:
+                metrics = record["modelMetrics"]
+                if not isinstance(metrics, dict):
                     malformed = True
                 else:
-                    observed.add(val)
-        if "previousModel" in data and data["previousModel"] is not None:
-            prev_val = data["previousModel"]
-            if not _is_valid_model_name(prev_val):
-                malformed = True
+                    for name, values in metrics.items():
+                        if _is_valid_model_name(name):
+                            observed.add(name)
+                        else:
+                            malformed = True
+                        malformed |= not isinstance(values, dict)
+        if "usage" in data and not isinstance(usage, dict):
+            malformed = True
+        if kind == "session.usage_record" and "usage" not in data:
+            malformed |= "modelMetrics" not in data
+        if kind == "assistant.usage":
+            malformed |= not frame_seen
+        if kind in ("assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record"):
+            ids = [record["turnId"] for record in (ev, data, nested) if record.get("turnId") is not None]
+            malformed |= any(not isinstance(value, str) or not value.strip() for value in ids)
+            malformed |= any(value != ids[0] for value in ids[1:])
+            if kind == "assistant.turn_start":
+                malformed |= active
+                frame_seen = active = True
+                turn_id = data.get("turnId")
+                malformed |= any(value != turn_id for value in ids)
             else:
-                observed.add(prev_val)
-        if "modelMetrics" in data:
-            metrics = data["modelMetrics"]
-            if not isinstance(metrics, dict):
-                malformed = True
-            else:
-                for m_key in metrics:
-                    if not _is_valid_model_name(m_key):
-                        malformed = True
-                    else:
-                        observed.add(m_key)
-        if "usage" in data:
-            u_obj = data["usage"]
-            if not isinstance(u_obj, dict):
-                malformed = True
-            else:
-                u_models, u_malformed = _inspect_event_models(u_obj, strict=True)
-                observed |= u_models
-                malformed |= u_malformed
+                malformed |= frame_seen and any(value != turn_id for value in ids)
+                if kind == "assistant.turn_end":
+                    malformed |= not active
+                    active = False
     return observed, malformed
 
 
@@ -1994,6 +2036,7 @@ def build_episode_telemetry(
             derived["total_tokens"] = None
     receipt = telemetry._reconcile_usage(
         checkpoints, checkpoint_usage, executed_flags, accounting_mode, model=model,
+        allow_unpriced_model=True,
     )
     receipt["usage_source"] = "acp_response_usage" if receipt["reconciliation_verified"] else "incomplete"
     if accounting_mode == "cumulative" or not all(s.get("event_frames_complete") for s in executed_summaries):
@@ -2046,6 +2089,7 @@ def build_episode_telemetry(
         event_usage.append(None)
     receipt = telemetry._reconcile_usage(
         reported_events, event_usage, executed_flags, "per_turn", model=model,
+        allow_unpriced_model=True,
     )
     receipt["requested_usage_accounting_mode"] = accounting_mode
     receipt["usage_source"] = "events_slice" if receipt["reconciliation_verified"] else "incomplete"
@@ -2097,6 +2141,7 @@ def _run_cold_verifier(
     cmd: list[str], cwd: str, env: dict[str, str], init: dict[str, Any],
     prompt: str, *, solver_session: str, model: str, deadline: float, prompt_cap: float,
 ) -> tuple[str, dict[str, Any], str, str]:
+    deadline = min(deadline, time.monotonic() + VERIFIER_SESSION_CAP_S)
     close_reserve = 5.0
     dispatch_deadline = deadline - close_reserve
     _time_budget(dispatch_deadline, 30)
@@ -2123,14 +2168,15 @@ def _run_cold_verifier(
     except (ConnectionError, OSError):
         status = "error"
     finally:
-        closed = client.close(timeout_s=min(close_reserve, deadline - time.monotonic())) is not None
+        client.close(timeout_s=min(close_reserve, deadline - time.monotonic()))
+        closed = client.shutdown_clean
     if not session_id:
         return "", {}, "cold_session_unavailable", ""
-    events, log_readable = (
-        _read_session_events_checked(env["COPILOT_HOME"], session_id)
-        if closed
-        else ([], False)
-    )
+    try:
+        events = _read_session_events(env["COPILOT_HOME"], session_id, strict=True)
+        log_readable = True
+    except OSError:
+        events, log_readable = [], False
     summary = _summarize_events_slice(
         events, resp, turn_status=status, requested_model=model, shutdown_confirmed=closed,
     )
@@ -2139,11 +2185,14 @@ def _run_cold_verifier(
     summary["verifier_status"] = status
     summary["shutdown_confirmed"] = closed
     summary["event_log_readable"] = log_readable
-    summary["raw_observed_models"] = sorted(raw_models)
     summary["raw_route_malformed"] = raw_malformed
     summary["foreign_models"] = foreign_models
+    stop_reason = _stop_reason(resp)
     if not closed:
         summary["verifier_route_status"] = "shutdown_unconfirmed"
+        summary["verifier_chk2_ok"] = False
+    elif status == "cancelled" and stop_reason not in ("cancelled", "end_turn"):
+        summary["verifier_route_status"] = "cancellation_unconfirmed"
         summary["verifier_chk2_ok"] = False
     elif not log_readable or not events:
         summary["verifier_route_status"] = "log_unreadable"
@@ -2157,7 +2206,7 @@ def _run_cold_verifier(
     elif summary["served_models"] == [model]:
         summary["verifier_route_status"] = "verified"
         summary["verifier_chk2_ok"] = True
-    elif status == "cancelled":
+    elif status == "cancelled" and stop_reason == "cancelled":
         summary["verifier_route_status"] = "route_unobserved"
         summary["verifier_chk2_ok"] = True
     else:
@@ -2861,17 +2910,12 @@ def _run_acp_episode(
             )
             turn2_summary["served_models"] = route_summary["served_models"]
             turn2_summary["route_verified"] = route_summary["route_verified"]
-        try:
-            telemetry.resolve_stage2_pricing(model)
-            telemetry_pricing_model: str | None = model
-        except ValueError:
-            telemetry_pricing_model = None
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
             turn2_executed=turn2_executed,
             accounting_mode=usage_accounting_mode,
-            model=telemetry_pricing_model,
+            model=model,
         )
         turn1_tel = episode_telemetry["turns"][0]
         turn2_tel = episode_telemetry["turns"][1]
@@ -2887,7 +2931,7 @@ def _run_acp_episode(
                 None,
                 turn2_executed=False,
                 accounting_mode=usage_accounting_mode,
-                model=telemetry_pricing_model,
+                model=model,
             )
             verifier_turn_tel = verifier_ep_tel["turns"][0]
             _apply_turn_delta_to_summary(cc_evg_verifier_summary, verifier_turn_tel)
@@ -2912,17 +2956,14 @@ def _run_acp_episode(
             s_usd = episode_telemetry.get("session_total_stage2_usd")
             v_usd = verifier_turn_tel.get("delta_stage2_usd")
             episode_totals_with_verifier["stage2_usd"] = (
-                round(s_usd + v_usd, 6)
+                s_usd + v_usd
                 if (not verifier_usage_missing)
                 and isinstance(s_usd, (int, float))
                 and isinstance(v_usd, (int, float))
                 else None
             )
-            episode_totals_with_verifier["complete"] = (
-                not verifier_usage_missing
-                and episode_totals_with_verifier["stage2_usd"] is not None
-                and episode_totals_with_verifier["input_tokens"] is not None
-                and episode_totals_with_verifier["output_tokens"] is not None
+            episode_totals_with_verifier["complete"] = all(
+                value is not None for value in episode_totals_with_verifier.values()
             )
             episode_totals_with_verifier["verifier_usage_missing"] = verifier_usage_missing
             episode_telemetry["episode_totals_including_verifier"] = episode_totals_with_verifier
@@ -3096,9 +3137,6 @@ def _run_acp_episode(
             )
             cc_receipt["verifier_reasoning_effort"] = resolved_verifier_effort
             cc_receipt["verifier_route_status"] = verifier_route_status
-            cc_receipt["verifier_raw_observed_models"] = (
-                cc_evg_verifier_summary.get("raw_observed_models") or []
-            )
             cc_receipt["verifier_telemetry"] = verifier_turn_tel
             receipt["cc_evg"] = cc_receipt
 

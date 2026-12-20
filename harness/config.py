@@ -49,7 +49,6 @@ class Settings:
     enable_cc_evg: bool = False
     cc_evg_shadow: bool = False
     cc_evg_verifier_effort: str = DEFAULT_CC_EVG_VERIFIER_EFFORT
-    cc_evg_verifier_max_output_tokens: int = DEFAULT_CC_EVG_VERIFIER_MAX_OUTPUT_TOKENS
     context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
 
     @classmethod
