@@ -2995,6 +2995,9 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 verifier_events=[
                     {"type": "session.start", "data": {"selectedModel": "gemini-4-neon"}},
                     {"type": "session.tool_baseline", "data": {"model": "gemini-4-neon"}},
+                    {"type": "session.usage_record", "data": {
+                        "modelMetrics": {"gemini-4-neon": {}},
+                    }},
                     {"type": "assistant.turn_start", "data": {"turnId": "0", "model": "gemini-4-neon"}},
                 ],
             )
@@ -3025,7 +3028,7 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(legacy_ok)
                 self.assertFalse(receipt["served_model_verified_chk2"])
                 self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "foreign_model")
-                self.assertIn("wrong-model", receipt["served_models"])
+                self.assertEqual(receipt["served_models"], ["gemini-4-neon"])
 
         # 3. Malformed route evidence MUST FAIL CHK-2.
         malformed_cases = (
@@ -3056,14 +3059,29 @@ class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 "turnId": "0", "model": "gemini-4-neon", "inputTokens": 5, "outputTokens": 1,
             }},
         ]
-        for label, events in malformed_cases:
+        preframe_conflicts = (
+            ("preframe_event_turn_id", {"turnId": "1", "data": {
+                "usage": {"model": "gemini-4-neon"},
+            }}),
+            ("preframe_data_turn_id", {"data": {
+                "turnId": "1", "usage": {"model": "gemini-4-neon"},
+            }}),
+            ("preframe_nested_turn_id", {"data": {
+                "usage": {"turnId": "1", "model": "gemini-4-neon"},
+            }}),
+        )
+        for label, events in (
+            *((label, current_frame + events) for label, events in malformed_cases),
+            *((label, [{"type": "session.usage_record", **fields}, *current_frame])
+              for label, fields in preframe_conflicts),
+        ):
             with self.subTest(malformed=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "ctmp"
                 ws.mkdir()
                 target.mkdir()
                 receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
-                    ws, target, verifier_status="cancelled", verifier_events=current_frame + events,
+                    ws, target, verifier_status="cancelled", verifier_events=events,
                 )
                 self.assertFalse(legacy_ok)
                 self.assertFalse(receipt["served_model_verified_chk2"])

@@ -1699,8 +1699,6 @@ def _scan_raw_event_models(
     """
     observed: set[str] = set()
     malformed = False
-    frame_seen = active = False
-    turn_id = None
     route_events = (
         "assistant.turn_start", "assistant.usage", "assistant.turn_end",
         "session.usage_record", "session.start", "session.tool_baseline",
@@ -1748,22 +1746,6 @@ def _scan_raw_event_models(
             malformed = True
         if kind == "session.usage_record" and "usage" not in data:
             malformed |= "modelMetrics" not in data
-        if kind == "assistant.usage":
-            malformed |= not frame_seen
-        if kind in ("assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record"):
-            ids = [record["turnId"] for record in (ev, data, nested) if record.get("turnId") is not None]
-            malformed |= any(not isinstance(value, str) or not value.strip() for value in ids)
-            malformed |= any(value != ids[0] for value in ids[1:])
-            if kind == "assistant.turn_start":
-                malformed |= active
-                frame_seen = active = True
-                turn_id = data.get("turnId")
-                malformed |= any(value != turn_id for value in ids)
-            else:
-                malformed |= frame_seen and any(value != turn_id for value in ids)
-                if kind == "assistant.turn_end":
-                    malformed |= not active
-                    active = False
     return observed, malformed
 
 
@@ -1815,6 +1797,7 @@ def _summarize_events_slice(
     turn_status: str | None = None,
     requested_model: str | None = None,
     shutdown_confirmed: bool = True,
+    strict_route: bool = False,
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     is_cancelled = turn_status == "cancelled"
@@ -1843,7 +1826,19 @@ def _summarize_events_slice(
         etype = str(ev.get("type") or "")
         raw_data = ev.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
+        u_obj = data.get("usage")
 
+        if strict_route and etype in (
+            "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
+        ):
+            expected_turn_id = data.get("turnId") if etype == "assistant.turn_start" else turn_id
+            nested = u_obj if isinstance(u_obj, dict) else {}
+            for record in (ev, data, nested):
+                value = record.get("turnId")
+                if value is not None and (
+                    not isinstance(value, str) or not value.strip() or value != expected_turn_id
+                ):
+                    malformed_evidence_observed = True
         if is_cancelled and etype in (
             "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
         ) and not isinstance(raw_data, dict):
@@ -1853,6 +1848,7 @@ def _summarize_events_slice(
             models |= ev_models
             malformed_evidence_observed |= ev_malformed
         if etype == "assistant.turn_start":
+            malformed_evidence_observed |= strict_route and active
             complete = complete and not active
             route_complete = route_complete and not active
             active = True
@@ -1861,6 +1857,9 @@ def _summarize_events_slice(
             last_frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
+            malformed_evidence_observed |= strict_route and not active and (
+                etype == "assistant.turn_end" or not closed
+            )
             event_turn_id = data.get("turnId")
             conflicting_id = event_turn_id not in (None, turn_id)
             if (
@@ -1906,7 +1905,6 @@ def _summarize_events_slice(
                     malformed_evidence_observed = True
             elif is_cancelled and "modelMetrics" in data:
                 malformed_evidence_observed = True
-            u_obj = data.get("usage")
             if isinstance(u_obj, dict):
                 u_models, u_malformed = _inspect_event_models(u_obj, strict=is_cancelled)
                 models |= u_models
@@ -1966,6 +1964,7 @@ def _summarize_events_slice(
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
     return {
+        **({"malformed_route": malformed_evidence_observed} if strict_route else {}),
         "served_models": served_models,
         "route_verified": served_models == [requested_model],
         "usage_event_count": len(per_call_usage),
@@ -2179,14 +2178,10 @@ def _run_cold_verifier(
         events, log_readable = [], False
     summary = _summarize_events_slice(
         events, resp, turn_status=status, requested_model=model, shutdown_confirmed=closed,
+        strict_route=True,
     )
     raw_models, raw_malformed = _scan_raw_event_models(events)
-    foreign_models = sorted(m for m in raw_models if m != model)
-    summary["verifier_status"] = status
-    summary["shutdown_confirmed"] = closed
-    summary["event_log_readable"] = log_readable
-    summary["raw_route_malformed"] = raw_malformed
-    summary["foreign_models"] = foreign_models
+    malformed_route = summary.pop("malformed_route") or raw_malformed
     stop_reason = _stop_reason(resp)
     if not closed:
         summary["verifier_route_status"] = "shutdown_unconfirmed"
@@ -2197,10 +2192,10 @@ def _run_cold_verifier(
     elif not log_readable or not events:
         summary["verifier_route_status"] = "log_unreadable"
         summary["verifier_chk2_ok"] = False
-    elif raw_malformed:
+    elif malformed_route:
         summary["verifier_route_status"] = "malformed"
         summary["verifier_chk2_ok"] = False
-    elif foreign_models:
+    elif raw_models - {model}:
         summary["verifier_route_status"] = "foreign_model"
         summary["verifier_chk2_ok"] = False
     elif summary["served_models"] == [model]:
@@ -2969,7 +2964,6 @@ def _run_acp_episode(
             episode_telemetry["episode_totals_including_verifier"] = episode_totals_with_verifier
 
         v_models = cc_evg_verifier_summary.get("served_models") or []
-        v_foreign_models = cc_evg_verifier_summary.get("foreign_models") or []
         verifier_route_status = str(
             cc_evg_verifier_summary.get("verifier_route_status")
             or ("unverified" if cc_evg_verifier_session_id else "not_run")
@@ -2978,7 +2972,6 @@ def _run_acp_episode(
             set(turn1_summary.get("served_models") or [])
             | set(turn2_summary.get("served_models") or [])
             | set(v_models)
-            | set(v_foreign_models)
         )
         t1_models = turn1_summary.get("served_models") or []
         t2_models = turn2_summary.get("served_models") or []
