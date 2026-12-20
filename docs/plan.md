@@ -26,8 +26,8 @@ Issues; each work item below becomes one Issue when it starts.
   or scores. Wave 19-C closed both tracks: the offline forensics are complete
   and the `xhigh` screen stopped after the Seed-1 circuit breaker (`KILL`).
   The [run log](../runs.md) owns the local results and forensics.
-  Pre-Dec-22 engineering follows a 4-PR architectural sequence leading
-  into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
+  The original four-PR architecture sequence leads into Dec 22 Azure
+  single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
   `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
   19-C logging), **PR-2** ([opt-in harness features](competition-notes.md#opt-in-harness-features),
   merged), **PR-3** (opt-in [D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
@@ -37,9 +37,9 @@ Issues; each work item below becomes one Issue when it starts.
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
-- **ACP practice tooling:** see the [local driver guide](../tools/acp/README.md)
-  for usage accounting, workspace verification, the optional Turn-1 archive,
-  and live prerequisites.
+- **ACP practice tooling:** **PR-5** is a local-only follow-up. See the [local
+  driver guide](../tools/acp/README.md) for usage accounting, workspace
+  verification, export, and live prerequisites.
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -452,6 +452,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-4 review and documentation clarified the final
   [workspace guard and repair contract](competition-notes.md#cold-context-executable-verifier-cc-evg)
   and [ACP admission](../tools/acp/README.md#default-off-turn-2-posture).
-- 2026-12-20: Wave 20 PR-5 review kept ACP export diagnostics outside the
-  episode budget, refreshed model routing before interlude, and bounded both
-  source inventories by the export deadline.
+- 2026-12-20: Wave 20 PR-5 added [ACP Turn-1 export](../tools/acp/README.md#immutable-turn-1-workspace-export---export-t1-archive)
+  and [CC-EVG repair admission parity](../tools/acp/README.md#default-off-turn-2-posture).
+  No readiness gate or submission behavior changed.

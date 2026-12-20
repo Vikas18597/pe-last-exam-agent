@@ -486,7 +486,7 @@ def export_turn1_workspace_archive(
     *,
     workspace_id: list[int] | None,
 ) -> dict[str, Any]:
-    """Atomically export the untouched Turn-1 task workspace to toolbox /work/*.tar.gz."""
+    """Publish a compressed Turn-1 workspace archive without overwriting a destination."""
     validated_path = validate_t1_export_path(archive_path)
     base_receipt: dict[str, Any] = {
         "requested": True,
