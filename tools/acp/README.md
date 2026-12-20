@@ -38,8 +38,10 @@ The offline tests require no credentials, helpers, task data or spend.
 `--mode` defaults to **`control`** (single-turn baseline). A pre-repair
 rollback snapshot and Turn 2 require one of the opt-ins below. They allow at
 most one follow-up, require verified routing for Turn 1, and bound the follow-up
-by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
-`d_evg` also require at least 180 s remaining at dispatch.
+by the sub-deadline cap (300 s by default) and cancellation margin. `verify`,
+`ic_w16_v`, `d_evg`, and `cc_evg` require at least 180 s of episode time left
+at initial repair admission, after snapshot capture, and just before Turn 2
+dispatch. This floor gates repair, not the cold verifier.
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
@@ -63,7 +65,9 @@ by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
   whether it was distinct. `cc_evg_shadow` never sends Turn 2. `cc_evg` can
   send a repair in the original warm solver session if the shared checks
   admit it, Turn 1's reply and route still match, and there is time for
-  validation and cleanup. Unconfirmed solver shutdown prevents post-repair
+  validation and cleanup. The repair trigger checks shadow mode first, then
+  reports `insufficient_time_left:<time>s` if the remaining time is below
+  the floor or is NaN. Unconfirmed solver shutdown prevents post-repair
   validation and rollback; it does not change legacy shutdown behavior.
 
 In legacy modes, the driver keeps host-side copies of the injected helpers,
@@ -103,6 +107,52 @@ the same custom `--snapshot-dir` outside the workspace to `--action snapshot`
 and `--action rollback`. A refresh of a valid custom snapshot replaces only
 recorded outputs and metadata; it preserves caller files, including those
 under `files/`.
+
+### Immutable Turn-1 Workspace Export (`--export-t1-archive`)
+
+Pass `--export-t1-archive <toolbox-path>` (or `export_t1_archive=` to
+`run_acp_episode`) to atomically publish a gzip-compressed tar of the Turn-1
+workspace inside the `ple-practice` toolbox. Use an absolute POSIX path
+strictly under `/work/`, for example `/work/w20/t1_exports/run-01.tar.gz`.
+Path components may contain only ASCII letters, digits, `.`, `_`, and `-`,
+and must not be `.` or `..`. `/work` and its destination directories must be on
+the toolbox root filesystem, not symlinks or mounts. The publisher creates
+owner-only directories and archives and never overwrites an existing
+destination.
+
+The task container needs `python3` and GNU `tar`. The workspace must be a
+canonical, non-root path with no nested mounts or overlap with the
+[rollback snapshot](#snapshot-and-rollback). The task container streams tar
+from the workspace identified before Turn 1; inventory changes, tar warnings,
+and incomplete streams prevent publication. The export deadline covers tar
+and both inventory walks. The archive can include task inputs as well as
+deliverables: keep it in the toolbox and follow the
+[data-permission gate](../../docs/readiness.md#data-permission).
+
+In every mode, the requested export runs before any interlude if Turn 1
+finishes cleanly and only the requested model is verified at prompt return.
+After a successful export, the driver refreshes routing evidence before
+admitting the interlude.
+Late routing evidence can change [final CHK-2](#served-model-verification-chk-2)
+but cannot backfill a skipped export or remove a published archive.
+
+The episode receipt and CLI stdout JSON both include `t1_export` (`requested`,
+`ok`, `toolbox_path`, `sha256`, `bytes`, `error`). The hash and byte count
+describe the compressed archive; snapshot cleanup leaves it intact. If an
+export attempt fails, the driver skips the interlude and Turn 2
+(`interlude.trigger_reason: "t1_export_failed"`). If Turn 1 never qualifies,
+the driver records the Turn-1 status or route failure in `t1_export.error`
+without attempting publication. The CLI exits nonzero if a requested export
+is not confirmed.
+
+If the host-side `docker exec` for the export times out, the error is
+`t1_export_publication_unconfirmed`: the archive may or may not have been
+published, so inspect the toolbox destination before reusing the path.
+
+The export is a local diagnostic outside `wall_clock_cap_s`. Its workspace
+preflight runs before the episode budget starts, and publication time extends
+the episode deadline. Neither reduces the Turn-1, interlude, Turn-2, or CC-EVG
+shutdown budgets. `total_elapsed_s` includes both.
 
 ## Usage Accounting (`cumulative` vs `per_turn` vs `auto`)
 
