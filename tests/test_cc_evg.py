@@ -1535,6 +1535,8 @@ exec(compile(script, '<container-check>', 'exec'),
         export_t2_candidate_archive: str | None = None,
         reset_turn_ids: bool = False,
         late_turn1_model: str | None = None,
+        late_turn1_metrics_model: str | None = None,
+        malformed_reply_at: str | None = None,
         confirm_solver_shutdown: bool = True,
         toolbox_exec=None,
         turn1_route_records: tuple[str | None, str | None] | None = None,
@@ -1692,8 +1694,16 @@ exec(compile(script, '<container-check>', 'exec'),
                         fh.write(json.dumps({"type": "assistant.usage", "data": {
                             "turnId": "0", "model": late_turn1_model,
                         }}) + "\n")
+                    if not self._cold and self._turn_counter == 2 and late_turn1_metrics_model is not None:
+                        fh.write(json.dumps({"type": "session.usage_record", "data": {
+                            "modelMetrics": {late_turn1_metrics_model: {}},
+                        }}) + "\n")
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
+                    if (self._cold and malformed_reply_at == "verifier") or (
+                        not self._cold and self._turn_counter == 1 and malformed_reply_at == "turn1"
+                    ):
+                        fh.write('{"type":"assistant.message","data":[1]}\n')
                 if turn1_log == ev_path and turn1_route_records is not None and self._turn_counter == 1:
                     append_model_record(turn1_log, turn1_route_records[0])
                 if self._cold:
@@ -1756,6 +1766,10 @@ exec(compile(script, '<container-check>', 'exec'),
                 after_verification()
             if on_snapshot is not None and argv[4:5] == ["snapshot"]:
                 on_snapshot()
+            if malformed_reply_at == "snapshot" and argv[4:5] == ["snapshot"]:
+                assert turn1_log is not None
+                with turn1_log.open("a", encoding="utf-8") as fh:
+                    fh.write('{"type":"assistant.message","data":[1]}\n')
             return result
 
         def export(*args, **kwargs):
@@ -1957,6 +1971,9 @@ exec(compile(script, '<container-check>', 'exec'),
                 ws, target = root / "work", root / "ctmp"
                 ws.mkdir()
                 target.mkdir()
+                fake_work = root / "toolbox_work"
+                fake_work.mkdir()
+                archive = fake_work / "w20" / "exports" / "t2_drift.tar.gz"
                 result = ws / "output" / "result.json"
                 observed_runs = 0
 
@@ -1976,14 +1993,45 @@ exec(compile(script, '<container-check>', 'exec'),
                     on_turn1=write_first_result,
                     on_turn2=lambda: result.write_bytes(b'{"total": 42}'),
                     after_verification=drift,
+                    export_t2_candidate_archive="/work/w20/exports/t2_drift.tar.gz",
+                    toolbox_exec=self._fake_toolbox_exporter(fake_work),
                 )
                 if drift_on_run == 1:
                     self.assertFalse(receipt["turn2"]["executed"])
                     self.assertEqual(result.read_bytes(), b'{"total": 12}')
+                    self.assertFalse(archive.exists())
                 else:
                     self.assertTrue(receipt["post_turn2"]["rollback_applied"])
                     self.assertEqual(result.read_bytes(), b'{"total": 9}')
+                    self.assertTrue(receipt["t2_candidate_export"]["ok"])
+                    with tarfile.open(archive, "r:gz") as tf:
+                        member = tf.extractfile("output/result.json")
+                        assert member is not None
+                        self.assertEqual(member.read(), b'{"total": 42}')
                 self.assertEqual(receipt["cc_evg"]["reason"], "verdict_generation_mismatch")
+
+    def test_acp_malformed_reply_evidence_prevents_repair(self) -> None:
+        for mode, stage in (
+            ("cc_evg", "turn1"), ("d_evg", "turn1"),
+            ("cc_evg", "snapshot"), ("cc_evg", "verifier"),
+        ):
+            with self.subTest(mode=mode, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                (ws / "output").mkdir(parents=True)
+                target.mkdir()
+                (ws / "output" / "result.json").write_bytes(b'{"total": 9}')
+                receipt, _, _ = self._run_fake_acp_episode(
+                    ws, target, mode=mode, prompt="Produce total=42.",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(),
+                    malformed_reply_at=stage,
+                )
+                self.assertFalse(receipt["turn2"]["executed"])
+                self.assertEqual(receipt["interlude"]["trigger_reason"], "turn_attribution_unverified")
+                if stage == "verifier":
+                    self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "malformed")
+                if stage == "snapshot":
+                    self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
 
     def test_acp_skips_cold_request_without_script_and_shutdown_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3168,10 +3216,18 @@ exec(source)
                 on_turn2=_t2_fix,
                 export_t2_candidate_archive=t2_posix,
                 reset_turn_ids=True,
+                late_turn1_metrics_model="unassigned-model",
                 toolbox_exec=self._fake_toolbox_exporter(fake_work),
             )
             self.assertFalse(receipt["t1_export"]["requested"])
             self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertEqual(receipt["turn1"]["summary"]["served_models"], ["m1"])
+            self.assertEqual(receipt["turn2"]["summary"]["served_models"], ["m1"])
+            self.assertTrue(receipt["turn2"]["summary"]["event_frames_complete"])
+            self.assertFalse(receipt["served_model_verified_chk2"])
+            self.assertEqual(receipt["unassigned_usage_evidence"], {
+                "count": 1, "models": ["unassigned-model"], "malformed": False,
+            })
             self.assertTrue(receipt["t2_candidate_export"]["ok"])
             t2_file = fake_work / "w20" / "exports" / "t2_accepted.tar.gz"
             with tarfile.open(t2_file, "r:gz") as tf:

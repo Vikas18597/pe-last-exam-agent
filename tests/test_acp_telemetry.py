@@ -3148,29 +3148,64 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         ]
 
         # 1. Prompt boundary cleanly splits pre-boundary late Turn-1 usage from resetting Turn-2 "0"/"1" usage
-        late, followup = driver._attribute_late_turn1_usage(
-            turn1_events, [late_t1_a, late_t1_b, boundary, *t2_events]
+        untagged = {"type": "session.usage_record", "data": {"modelMetrics": {"other-model": {}}}}
+        late, followup, unassigned = driver._attribute_late_turn1_usage(
+            turn1_events, [late_t1_a, untagged, late_t1_b, boundary, *t2_events]
         )
         self.assertEqual(late, [late_t1_a, late_t1_b])
         self.assertEqual(followup, [boundary, *t2_events])
+        self.assertEqual(unassigned, [untagged])
 
         # 2. Without user.message boundary, reused turnId "0" fails closed (drops ambiguous events)
-        late_no_b, followup_no_b = driver._attribute_late_turn1_usage(turn1_events, t2_events)
+        late_no_b, followup_no_b, unassigned = driver._attribute_late_turn1_usage(turn1_events, t2_events)
         self.assertEqual(late_no_b, [])
         self.assertEqual(followup_no_b, [])
+        self.assertEqual(unassigned, [])
 
         # 3. Duplicate user.message or turn_start before user.message fails closed
         self.assertEqual(
             driver._attribute_late_turn1_usage(turn1_events, [boundary, boundary, *t2_events]),
-            ([], []),
+            ([], [], []),
         )
         self.assertEqual(
             driver._attribute_late_turn1_usage(
                 turn1_events,
                 [{"type": "assistant.turn_start", "data": {"turnId": "2"}}, boundary, *t2_events],
             ),
-            ([], []),
+            ([], [], []),
         )
+
+    def test_followup_route_and_tokens_reject_each_malformed_id(self) -> None:
+        model = "gemini-4-neon"
+        for kind, location in (
+            ("assistant.turn_start", "data"),
+            ("assistant.turn_end", "data"),
+            ("assistant.usage", "data"),
+            ("session.usage_record", "event"),
+            ("session.usage_record", "data"),
+            ("session.usage_record", "usage"),
+        ):
+            for status in ("ok", "cancelled"):
+                with self.subTest(kind=kind, location=location, status=status):
+                    start = {"type": "assistant.turn_start", "data": {"turnId": "0", "model": model}}
+                    usage = {"type": "assistant.usage", "data": {
+                        "turnId": "0", "model": model, **_usage(inputTokens=10, outputTokens=5),
+                    }}
+                    end = {"type": "assistant.turn_end", "data": {"turnId": "0"}}
+                    record = {"type": "session.usage_record", "data": {"usage": {
+                        "turnId": "0", "model": model, **_usage(inputTokens=20, outputTokens=7),
+                    }}}
+                    target = next(ev for ev in (start, usage, end, record) if ev["type"] == kind)
+                    container = {"event": target, "data": target["data"],
+                                 "usage": target["data"].get("usage")}[location]
+                    container["turnId"] = ""
+                    evidence = [start, usage, record, end] if kind == record["type"] else [start, usage, end]
+                    summary = driver._summarize_events_slice(
+                        evidence, {"result": {"stopReason": "end_turn"}},
+                        followup=True, turn_status=status, requested_model=model,
+                    )
+                    self.assertFalse(summary["route_verified"])
+                    self.assertFalse(summary["event_frames_complete"])
 
     def test_cli_cancelled_turn2_with_resetting_turn_ids_and_late_turn1_usage(self) -> None:
         model = "gemini-4-neon"
@@ -3206,20 +3241,29 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             if MODE in ("reset_late_same", "reset_late_foreign"):
                                 late_model = "other-model" if MODE == "reset_late_foreign" else MODEL
                                 fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": late_model, **LATE_USAGE}}) + "\\n")
+                            if MODE == "reset_unassigned":
+                                fh.write(json.dumps({"type": "session.usage_record", "data": {"modelMetrics": {"other-model": {}}}}) + "\\n")
                             if MODE != "reset_no_boundary":
                                 fh.write(json.dumps({"type": "user.message", "data": {"content": "Turn 2"}}) + "\\n")
                             fh.write(json.dumps({"type": "assistant.turn_start", "data": {"turnId": "0", "model": MODEL}}) + "\\n")
                             fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": MODEL, **REPAIR_USAGE}}) + "\\n")
                     if turn == 1:
-                        checkpoint = USAGE if MODE == "reset_no_boundary" else {
+                        checkpoint = {
                             **USAGE, "inputTokens": 1020, "outputTokens": 52, "totalTokens": 1072,
-                        }
+                        } if MODE in ("reset_late_same", "reset_late_foreign") else USAGE
                         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": checkpoint}}), flush=True)
                     else:
                         pending_id = mid
                 elif method == "session/cancel" and pending_id is not None:
                     with EVENTS.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": "0"}}) + "\\n")
+                        if MODE == "reset_malformed":
+                            for kind, data in (
+                                ("assistant.turn_start", {"turnId": [], "model": MODEL}),
+                                ("assistant.usage", {"turnId": [], "model": MODEL, **REPAIR_USAGE}),
+                                ("assistant.turn_end", {"turnId": []}),
+                            ):
+                                fh.write(json.dumps({"type": kind, "data": data}) + "\\n")
                     print(json.dumps({"jsonrpc": "2.0", "id": pending_id, "result": {"stopReason": "end_turn", "usage": REPAIR_USAGE}}), flush=True)
                     pending_id = None
         """)
@@ -3242,6 +3286,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             for scenario, expected_chk2, expected_t1_models, expected_t2_models in (
                 ("reset_late_same", True, [model], [model]),
                 ("reset_late_foreign", False, [model, "other-model"], [model]),
+                ("reset_unassigned", False, [model], [model]),
+                ("reset_malformed", False, [model], []),
                 ("reset_no_boundary", False, [model], []),
             ):
                 with self.subTest(scenario=scenario):
@@ -3275,7 +3321,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
 
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                     no_boundary = scenario == "reset_no_boundary"
-                    self.assertEqual(exit_code, int(scenario == "reset_late_foreign"))
+                    self.assertEqual(exit_code, int(scenario not in ("reset_late_same", "reset_no_boundary")))
                     self.assertEqual(receipt["turn1"]["status"], "ok")
                     self.assertEqual(receipt["turn2"]["status"], "cancelled")
                     self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
@@ -3283,10 +3329,17 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_t2_models)
                     self.assertEqual(receipt["turn2"]["summary"]["usage_event_count"], 0 if no_boundary else 1)
                     telemetry = receipt["telemetry"]
-                    self.assertEqual(telemetry["usage_source"], "acp_response_usage" if no_boundary else "events_slice")
-                    self.assertEqual(telemetry["turn_1_delta_total_tokens"], 1050 if no_boundary else 1072)
+                    complete = not no_boundary and scenario != "reset_malformed"
+                    self.assertEqual(receipt["turn2"]["summary"]["event_frames_complete"], complete)
+                    self.assertEqual(telemetry["usage_source"], "events_slice" if complete else "acp_response_usage")
+                    self.assertEqual(telemetry["turn_1_delta_total_tokens"],
+                                     1072 if scenario in ("reset_late_same", "reset_late_foreign") else 1050)
                     self.assertEqual(telemetry["turn_2_delta_total_tokens"], 230)
                     self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+                    if scenario == "reset_unassigned":
+                        self.assertEqual(receipt["unassigned_usage_evidence"], {
+                            "count": 1, "models": ["other-model"], "malformed": False,
+                        })
 
 
 if __name__ == "__main__":
