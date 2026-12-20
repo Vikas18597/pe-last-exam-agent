@@ -637,7 +637,6 @@ def run_container_cc_evg_script(
 
 def should_trigger_cc_evg(
     cc_evg_result: dict[str, Any],
-    time_left_s: float,
     *,
     shadow: bool = False,
     d_evg_baseline: dict[str, Any] | None = None,
@@ -647,8 +646,6 @@ def should_trigger_cc_evg(
         return False, "cc_evg_shadow"
     if cc_evg_result.get("status") != "FAIL":
         return False, str(cc_evg_result.get("reason") or "cc_evg_not_failed")
-    if time_left_s < wm.MIN_TIME_LEFT_FOR_TURN2_S:
-        return False, f"insufficient_time_left:{time_left_s:.1f}s"
     if d_evg_baseline is None:
         return False, "d_evg_baseline_unavailable"
     if d_evg_baseline.get("generation_matches") is False:
@@ -861,7 +858,8 @@ class ACPClient:
         self.permission_requests: list[dict[str, Any]] = []
         self.allow_permissions = allow_permissions
         self.last_cancel_reason: str | None = None
-        self._closed = False
+        self._stdin_closed = False
+        self._shutdown_exit_code: int | None = None
         self._transport_error: str | None = None
 
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
@@ -1046,9 +1044,9 @@ class ACPClient:
             return cap if deadline is None else min(cap, max(0, deadline - time.monotonic()))
 
         with self._write_lock:
-            if self._closed:
-                return self.proc.poll()
-            self._closed = True
+            if self._stdin_closed:
+                return self._shutdown_exit_code
+            self._stdin_closed = True
             self._fail_transport("ACP client closed")
             try:
                 if self.proc.stdin and not self.proc.stdin.closed:
@@ -1079,7 +1077,7 @@ class ACPClient:
             return None
         self._stdout_thread.join(timeout=remaining(2.0))
         self._stderr_thread.join(timeout=remaining(2.0))
-        if deadline is not None and (self._stdout_thread.is_alive() or self._stderr_thread.is_alive()):
+        if self._stdout_thread.is_alive() or self._stderr_thread.is_alive():
             return None
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
@@ -1087,6 +1085,7 @@ class ACPClient:
                     stream.close()
             except OSError:
                 pass
+        self._shutdown_exit_code = rc
         return rc
 
 
@@ -1981,7 +1980,6 @@ def _run_acp_episode(
                             return False, cc_evg_reason
                         return should_trigger_cc_evg(
                             cc_evg_before,
-                            time_left_s,
                             shadow=cc_evg_shadow,
                             d_evg_baseline=interlude_d_evg,
                         )
@@ -2054,8 +2052,8 @@ def _run_acp_episode(
                         turn_status=turn1_status,
                         requested_model=model,
                     )
-                    time_left = t_end - time.monotonic()
-                    trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
+                    if not cc_evg_mode:
+                        trigger_bool, trigger_reason = _check_turn2_trigger(t_end - time.monotonic())
                     if turn1_summary["served_models"] != [model]:
                         trigger_bool, trigger_reason = False, "turn1_model_unverified"
                     elif full_workspace_mode and _assistant_summary(turn1_events) != turn1_reply:
@@ -2068,7 +2066,8 @@ def _run_acp_episode(
                     )
                     t2_start = time.monotonic()
                     time_left = t_end - t2_start
-                    trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
+                    if not cc_evg_mode:
+                        trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
                     remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
                     if cc_evg_mode:
                         remaining = min(

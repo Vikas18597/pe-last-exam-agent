@@ -79,6 +79,7 @@ def _prepare_workspace_root(raw_root: str | Path) -> Path:
             if kind not in ("file", "link"):
                 raise ValueError("workspace root is not a regular directory")
             if fd is None:
+                _clear_readonly_file(name)
                 root.unlink()
             else:
                 os.unlink(name, dir_fd=fd)
@@ -239,6 +240,15 @@ def _ensure_directory(path: Path, anchor_fd=None):
                 raise ValueError("invalid restore directory")
 
 
+def _clear_readonly_file(name):
+    try:
+        st = os.stat(name, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if _stat_kind(st) == "file" and not st.st_mode & stat.S_IWRITE:
+        os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+
+
 def _remove_entry(path: Path, kind: str):
     with _parent_directory(path) as (name, fd):
         try:
@@ -248,6 +258,8 @@ def _remove_entry(path: Path, kind: str):
             if kind in ("directory", "junction"):
                 os.rmdir(name, dir_fd=fd)
             else:
+                if os.name == "nt" and kind == "file":
+                    _clear_readonly_file(name)
                 os.unlink(name, dir_fd=fd)
         except FileNotFoundError:
             pass
@@ -271,9 +283,11 @@ def _replace_leaf(pending, name, fd, expected_sha, expected_size, mode, identity
             os.fchmod(handle.fileno(), mode)
     if not os.path.samestat(st, os.stat(pending, dir_fd=fd, follow_symlinks=False)):
         raise ValueError("restore staging file changed")
-    if os.name == "nt" and stat.S_IMODE(st.st_mode) != mode:
-        os.chmod(pending, mode)
+    if os.name == "nt":
+        _clear_readonly_file(name)
     os.replace(pending, name, src_dir_fd=fd, dst_dir_fd=fd)
+    if os.name == "nt" and stat.S_IMODE(st.st_mode) != mode:
+        os.chmod(name, mode)
     with _open_leaf(name, fd) as handle:
         st = os.fstat(handle.fileno())
         if st.st_size != expected_size or stat.S_IMODE(st.st_mode) != mode:
@@ -337,7 +351,7 @@ def _is_within_root(root_real: str, candidate: str) -> bool:
         return False
 
 
-def _normalize_roots(roots: Sequence[str | Path]) -> list[Path]:
+def _normalize_roots(roots: Sequence[str | Path], *, keep_missing: bool = False) -> list[Path]:
     canonical: list[Path] = []
     seen: set[str] = set()
     for raw in roots:
@@ -351,9 +365,11 @@ def _normalize_roots(roots: Sequence[str | Path]) -> list[Path]:
             _check_parents(p)
             kind = _entry_kind(p)
         except FileNotFoundError:
-            continue
-        if kind != "directory":
-            raise ValueError(f"Root is not a regular directory: {raw}")
+            if not keep_missing:
+                continue
+        else:
+            if kind != "directory":
+                raise ValueError(f"Root is not a regular directory: {raw}")
         key = str(p)
         if key not in seen:
             seen.add(key)
@@ -429,7 +445,17 @@ def _walk_inventory(
 
 
 def restore_local_workspace(root: Path, entries, files) -> None:
-    root = _prepare_workspace_root(root)
+    if entries:
+        root = _prepare_workspace_root(root)
+    else:
+        try:
+            root = _workspace_root_path(root)
+            kind = _entry_record(root)
+        except FileNotFoundError:
+            return
+        if not _is_directory_record(kind):
+            _with_directory_access(root.parent, _remove_entry, root, kind)
+            return
     current = _walk_inventory(root, recover=True, include_git=True)
     for rel in sorted(current, key=lambda path: len(Path(path).parts), reverse=True):
         kind = current[rel][0]
@@ -558,6 +584,7 @@ async def snapshot_via_session(
 _SESSION_FILES = _PATH_SCRIPT + "\nimport base64, hashlib, json, sys, uuid\n" + "\n".join(
     inspect.getsource(fn)
     for fn in (_workspace_root_path, _prepare_workspace_root, _with_directory_access,
+               _clear_readonly_file,
                _ensure_directory, _remove_entry,
                _create_regular, _replace_leaf, _pending_name,
                _regular_matches, _restore_link)

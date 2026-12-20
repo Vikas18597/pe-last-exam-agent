@@ -52,7 +52,6 @@ DEFAULT_SCRIPT_TIMEOUT_S = 30.0
 SCRIPT_CLEANUP_S = 10.0
 MAX_SCRIPT_STDOUT_BYTES = 256 * 1024
 MAX_SCRIPT_STDERR_BYTES = 32 * 1024
-MAX_FAILED_ASSERTIONS = 25
 MAX_DETAIL_CHARS = 400
 MAX_REQUIREMENT_CHARS = 300
 
@@ -65,16 +64,11 @@ TEXT_EXCERPT_EXTS = frozenset({
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FENCED_JSON_RE = re.compile(
     r"^```json[ \t]*\r?\n(.*?)\r?\n```[ \t]*$",
-    re.DOTALL | re.IGNORECASE,
+    re.DOTALL,
 )
 
-_SENSITIVE_ENV_TOKENS = (
-    "TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CREDENTIAL", "COOKIE",
-    "SESSION", "COPILOT", "GITHUB", "OPENAI", "ANTHROPIC", "GOOGLE",
-    "GEMINI", "AZURE", "VERTEX", "HUGGING", "HF_", "AWS_", "HERDR_",
-)
 _SAFE_ENV_KEYS = (
-    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "HOME",
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE",
     "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS",
 )
 
@@ -426,31 +420,25 @@ def parse_verifier_response(raw_text: Any) -> dict[str, Any]:
     }
 
 
-def sanitized_script_env(
-    base_env: Mapping[str, str] | None = None,
-    *,
-    temp_dir: str | None = None,
-) -> dict[str, str]:
+def sanitized_script_env(*, temp_dir: str) -> dict[str, str]:
     """Returns a credential-stripped subprocess environment for read-only verification."""
-    source = os.environ if base_env is None else base_env
-    env: dict[str, str] = {}
-    for key in _SAFE_ENV_KEYS:
-        val = source.get(key)
-        if val is not None:
-            env[key] = val
-    # Defensive sweep against any sensitive substring even in whitelisted names.
-    for key in list(env):
-        upper = key.upper()
-        if any(tok in upper for tok in _SENSITIVE_ENV_TOKENS):
-            env.pop(key, None)
-    if temp_dir is not None:
-        env["HOME"] = temp_dir
-        env["TMPDIR"] = temp_dir
-        env["TMP"] = temp_dir
-        env["TEMP"] = temp_dir
+    env = {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ}
+    for key in ("HOME", "TMPDIR", "TMP", "TEMP"):
+        env[key] = temp_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     return env
+
+
+def _guard_inventory(root):
+    try:
+        snapshot._workspace_root_path(root)
+        _, kind = snapshot._entry_metadata(root)
+    except FileNotFoundError:
+        return {}
+    if not snapshot._is_directory_record(kind):
+        raise ValueError("workspace root is not a regular directory")
+    return snapshot._walk_inventory(root, include_git=True)
 
 
 def _scan_workspace(roots, *, capture=False, deadline=None):
@@ -458,8 +446,7 @@ def _scan_workspace(roots, *, capture=False, deadline=None):
     inventories, captured = {}, {}
     hashes = []
     for root in roots:
-        snapshot._workspace_root_path(root)
-        entries = snapshot._walk_inventory(root, include_git=True)
+        entries = _guard_inventory(root)
         inventories[root] = entries
         files = captured[root] = {}
         for rel, (kind, version) in entries.items():
@@ -477,8 +464,8 @@ def _scan_workspace(roots, *, capture=False, deadline=None):
                     files[rel] = (data, digest, version[-1])
             elif not snapshot._is_directory_record(kind) and not kind.startswith(("link:0:", "link:1:")):
                 raise ValueError("unsupported workspace entry")
-    if not inventories or any(
-        snapshot._walk_inventory(root, include_git=True) != entries
+    if not any(inventories.values()) or any(
+        _guard_inventory(root) != entries
         for root, entries in inventories.items()
     ):
         raise ValueError("workspace inventory changed during capture")
@@ -490,7 +477,7 @@ def _scan_workspace(roots, *, capture=False, deadline=None):
 
 
 def workspace_generation(roots: Sequence[str | Path]) -> str:
-    return _scan_workspace(snapshot._normalize_roots(roots))[0]
+    return _scan_workspace(snapshot._normalize_roots(roots, keep_missing=True))[0]
 
 
 def parse_script_results(
@@ -622,7 +609,7 @@ def parse_script_results(
         "reason": reason,
         "results": ordered,
         "passed_assertions": passed_list,
-        "failed_assertions": failed_list[:MAX_FAILED_ASSERTIONS],
+        "failed_assertions": failed_list,
         "passed_count": len(passed_list),
         "failed_count": len(failed_list),
     }
@@ -733,9 +720,9 @@ def _attach_windows_job(proc):
     return terminate
 
 
-def _execute_script(py, script_path, cwd, env, timeout_s):
+def _execute_script(script_path, cwd, env, timeout_s):
     windows = os.name == "nt"
-    args = [py, "-I", "-B", "-X", "utf8"]
+    args = [sys.executable, "-I", "-B", "-X", "utf8"]
     if windows:
         args += ["-c", "import runpy,sys; go=sys.stdin.buffer.read(1); "
                  "sys.argv.pop(0); go == b'1' and runpy.run_path(sys.argv[0],run_name='__main__')"]
@@ -794,7 +781,6 @@ def run_verification_script(
     workdir: str | Path | None = None,
     timeout_s: float | None = None,
     deadline: float | None = None,
-    python_executable: str | None = None,
 ) -> dict[str, Any]:
     """Executes the frozen verification script read-only in a clean bounded subprocess."""
     script_sha = None
@@ -814,9 +800,10 @@ def run_verification_script(
     except (SyntaxError, ValueError, TypeError, RecursionError):
         return result("invalid_script_syntax")
     try:
-        allowed = snapshot._normalize_roots(roots)
+        allowed = snapshot._normalize_roots(roots, keep_missing=True)
         generation, inventories, captured = _scan_workspace(allowed, capture=True, deadline=deadline)
-        cwd = Path(os.path.abspath(workdir)) if workdir is not None else allowed[0]
+        cwd = (Path(os.path.abspath(workdir)) if workdir is not None
+               else next(root for root, entries in inventories.items() if entries))
         snapshot._check_parents(cwd)
         if not any(cwd.is_relative_to(root) for root in allowed) or snapshot._entry_kind(cwd) != "directory":
             raise ValueError("verifier cwd is outside the workspace snapshot")
@@ -837,7 +824,7 @@ def run_verification_script(
                 timed_out = True
             else:
                 exit_code, timed_out, raw_stdout, truncated = _execute_script(
-                    python_executable or sys.executable, script_path, cwd,
+                    script_path, cwd,
                     sanitized_script_env(temp_dir=tmp_dir), timeout_s,
                 )
                 if exit_code == 0 and not timed_out and not truncated:
@@ -856,7 +843,7 @@ def run_verification_script(
                 for root in allowed:
                     snapshot.restore_local_workspace(root, inventories[root], captured[root])
                 for root, entries in inventories.items():
-                    if {p: k for p, (k, _) in snapshot._walk_inventory(root, include_git=True).items()} != {
+                    if {p: k for p, (k, _) in _guard_inventory(root).items()} != {
                         p: k for p, (k, _) in entries.items()
                     } or not all(
                         snapshot._regular_matches(root / p, sha, len(data), mode)
@@ -964,25 +951,10 @@ def build_cc_evg_repair_prompt(
     failed_assertions: Sequence[Mapping[str, Any]],
 ) -> str:
     """Builds a concise, bounded surgical repair prompt listing ONLY failed assertions."""
-    lines: list[str] = []
-    for item in failed_assertions:
-        if len(lines) >= MAX_FAILED_ASSERTIONS:
-            break
-        if not isinstance(item, Mapping):
-            continue
-        cid = _sanitize_id(item.get("id")) or "check"
-        raw_code = item.get("code")
-        code = raw_code if isinstance(raw_code, str) and _SLUG_RE.fullmatch(raw_code) else "ASSERTION_FAILED"
-        raw_detail = item.get("detail")
-        detail = (
-            _clean_single_line(raw_detail, MAX_DETAIL_CHARS)
-            if isinstance(raw_detail, str) and raw_detail.strip()
-            else "executable assertion returned passed=false"
-        )
-        lines.append(f"- [{cid}] ({code}): {detail}")
-    if not lines:
-        lines.append("- [check] (ASSERTION_FAILED): executable assertion failed")
-    bullets = "\n".join(lines)
+    bullets = "\n".join(
+        f"- [{item['id']}] ({item['code']}): {item['detail']}"
+        for item in failed_assertions
+    )
     return (
         "Automated cold-context executable verification (CC-EVG) ran read-only "
         "Python assertions against your workspace deliverables and detected "

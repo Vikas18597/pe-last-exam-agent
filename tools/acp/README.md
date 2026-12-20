@@ -36,9 +36,9 @@ The offline tests require no credentials, helpers, task data or spend.
 
 `--mode` defaults to **`control`** (single-turn baseline). A pre-repair
 rollback snapshot and Turn 2 require one of the opt-ins below. They allow at
-most one follow-up, require verified routing for Turn 1 and at least 180 s
-remaining at dispatch, and bound the follow-up by the sub-deadline cap and
-cancellation margin.
+most one follow-up, require verified routing for Turn 1, and bound the follow-up
+by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
+`d_evg` also require at least 180 s remaining at dispatch.
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
@@ -64,10 +64,11 @@ cancellation margin.
   `--mode cc_evg_shadow` records the privacy-safe `cc_evg` receipt
   and exits with zero repair. `--mode cc_evg` triggers at most one bounded
   Turn-2 repair on the original warm solver session when executable assertions
-  fail, then re-runs the exact frozen verification script plus D-EVG regression,
-  pre-existing-input, and generation checks within the shared deadline,
-  rolling back byte-for-byte via
-  `harness/snapshot.py` on any rejection or error. Verifier session telemetry is
+  fail and the CC-EVG deadline leaves time for validation and cleanup. After
+  confirmed ACP shutdown, it re-runs the exact frozen verification script plus
+  D-EVG regression, pre-existing-input, and generation checks, rolling back
+  byte-for-byte via `harness/snapshot.py` on rejection or error. An unconfirmed
+  shutdown prevents both validation and rollback. Verifier session telemetry is
   recorded in `telemetry.verifier_telemetry`,
   `telemetry.episode_totals_including_verifier`, and `cc_evg.verifier_telemetry`,
   and its served model is included in `CHK-2` route verification.

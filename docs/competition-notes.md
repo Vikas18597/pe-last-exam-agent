@@ -379,7 +379,8 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   text excerpts (never solver messages, reasoning, or summaries), executes its
   returned Python verification script inside the task container under a
   workspace snapshot guard, and
-  shares a single `<= 1` repair budget with `pre_exit_gate` / `D-EVG`. Setting
+  shares a single `<= 1` repair budget with `pre_exit_gate` / `D-EVG`. A spent
+  budget is logged even during wrap-up and skips the non-shadow verifier. Setting
   `HARNESS_CC_EVG_SHADOW=true` alongside `HARNESS_CC_EVG=true` emits the
   privacy-safe receipt without triggering repair or mutating the workspace.
 
@@ -402,9 +403,12 @@ library and reuses [`harness/snapshot.py`](../harness/snapshot.py) and
    snapshot before launch. It stops the credential-stripped subprocess group
    (Windows: Job Object) before checking hashes and uses the
    [snapshot restore primitives](../harness/snapshot.py) to undo detected
-   changes, even on timeout or crash. Incomplete restoration is reported
-   separately. The guard covers the captured workspace; it is not an OS
-   sandbox. A nonzero exit never certifies a verdict.
+   changes, even on timeout or crash. All configured roots are guarded,
+   including those that were absent before launch. The
+   [Stage-2 relay](../harness/gate_bridge.py) sends only checklist IDs and
+   carries each result once to preserve bounded Unicode details. Incomplete
+   restoration is reported separately. The guard covers the captured
+   workspace; it is not an OS sandbox. A nonzero exit never certifies a verdict.
 3. **Frozen-script monotonic comparison & rollback:** When `status == "FAIL"`
    and the shared `<= 1` repair budget remains (and not in shadow mode), the
    runtime captures a byte-exact pre-repair snapshot via

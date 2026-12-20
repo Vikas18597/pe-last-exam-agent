@@ -30,6 +30,7 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -513,6 +514,7 @@ class CCEvgCoreUnitTests(unittest.TestCase):
             ("malformed_json", '{"checklist": [}', "invalid_json"),
             ("not_object", "[1, 2, 3]", "malformed_or_prose_response"),
             ("bare_fence", f"```\n{_result_total_verifier_payload()}\n```", "malformed_or_prose_response"),
+            ("uppercase_fence", f"```JSON\n{_result_total_verifier_payload()}\n```", "malformed_or_prose_response"),
             ("duplicate_keys", '{"checklist": [], "checklist": [], "verification_script": "print(1)"}', "invalid_json"),
             ("whitespace_id", _verifier_json_payload([{"id": " check ", "requirement": "r"}], "print(1)"), "invalid_checklist"),
             ("empty_checklist", json.dumps({"checklist": [], "verification_script": "print(1)"}), "invalid_checklist"),
@@ -663,6 +665,60 @@ class CCEvgCoreUnitTests(unittest.TestCase):
                     env_script, parsed["checklist"], [ws], timeout_s=5.0,
                 )
             self.assertEqual(res_env["status"], "PASS", res_env)
+
+    def test_verifier_restores_absent_roots_on_success_or_crash(self) -> None:
+        creations = [
+            "root.write_bytes(b'new')",
+            "root.mkdir(); (root / 'nested.txt').write_bytes(b'new')",
+        ]
+        if os.name != "nt":
+            creations.append("root.symlink_to('missing-target')")
+        for create in creations:
+            for crash in (False, True):
+                with self.subTest(create=create, crash=crash), tempfile.TemporaryDirectory() as tmp:
+                    workspace = Path(tmp).resolve() / "workspace"
+                    workspace.mkdir()
+                    (workspace / "original.txt").write_bytes(b"original")
+                    absent = workspace.with_name("absent")
+                    script = (
+                        "from pathlib import Path\n"
+                        "assert Path('original.txt').read_bytes() == b'original'\n"
+                        f"root = Path({str(absent)!r})\n"
+                        f"{create}\n"
+                        'print(\'{"results":[{"id":"check","passed":true,"code":"OK","detail":"ok"}]}\')\n'
+                        + ("raise SystemExit(2)\n" if crash else "")
+                    )
+                    verdict = cc_evg.run_verification_script(
+                        script, [{"id": "check"}], [absent, workspace],
+                    )
+                    self.assertEqual(verdict["status"], "INCONCLUSIVE", verdict)
+                    self.assertEqual(verdict["reason"], "workspace_mutated_by_verifier")
+                    self.assertFalse(os.path.lexists(absent))
+                    self.assertEqual((workspace / "original.txt").read_bytes(), b"original")
+
+    def test_verifier_rolls_back_readonly_file_replacement_and_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            report = workspace / "report.txt"
+            report.write_bytes(b"original")
+            report.chmod(stat.S_IREAD)
+            original_mode = stat.S_IMODE(report.stat().st_mode)
+            verdict = cc_evg.run_verification_script(
+                "from pathlib import Path\n"
+                "import stat\n"
+                "report, extra = Path('report.txt'), Path('extra.txt')\n"
+                "report.chmod(stat.S_IREAD | stat.S_IWRITE)\n"
+                "for path in (report, extra):\n"
+                "    path.write_bytes(b'mutated')\n"
+                "    path.chmod(stat.S_IREAD)\n"
+                "raise SystemExit(2)\n",
+                [{"id": "check"}], [workspace],
+            )
+            self.assertEqual(verdict["status"], "INCONCLUSIVE", verdict)
+            self.assertEqual(verdict["reason"], "workspace_mutated_by_verifier")
+            self.assertEqual(report.read_bytes(), b"original")
+            self.assertEqual(stat.S_IMODE(report.stat().st_mode), original_mode)
+            self.assertFalse((workspace / "extra.txt").exists())
 
     def test_script_failure_rejects_nonzero_and_ambiguous_results(self) -> None:
         checklist = [{"id": "check", "requirement": "r"}]
@@ -930,6 +986,31 @@ class ServePyCCEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(canary, cc_logs[0])
             self.assertNotIn("UNIQUE_INSTRUCTION_PHRASE_4410", cc_logs[0])
             self.assertNotIn("SECRET_FILE_EXCERPT_881", cc_logs[0])
+
+    async def test_stage2_transports_full_unicode_checklist_and_verdict(self) -> None:
+        checklist = [{"id": f"check-{i}", "requirement": "\U0001f680" * 300} for i in range(25)]
+        rows = [
+            {"id": item["id"], "passed": i != 0, "code": "MATCH" if i else "MISMATCH",
+             "detail": chr(0x1F680 + i) * 400}
+            for i, item in enumerate(checklist)
+        ]
+        script = f"print({json.dumps({'results': rows[::-1]}, ensure_ascii=False)!r})"
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Mock(workdir="/app")
+
+            async def exec_in_workspace(command, *, timeout_sec):
+                return _run_gate_command_in_workspace(command, Path(tmp))
+
+            session.exec = exec_in_workspace
+            verdict = await PreExitGateBridge().run_cc_evg_script(
+                session, script, checklist, ["/app", "/filesystem"],
+            )
+
+        self.assertEqual(verdict["status"], "FAIL", verdict["reason"])
+        self.assertEqual(verdict["results"], rows)
+        self.assertEqual(verdict["passed_assertions"], rows[1:])
+        self.assertEqual(verdict["failed_assertions"], rows[:1])
+        self.assertEqual((verdict["passed_count"], verdict["failed_count"]), (24, 1))
 
     async def test_fail_closed_inconclusive_matrix_triggers_zero_repairs(self) -> None:
         scenarios = [
@@ -1210,8 +1291,61 @@ class ServePyCCEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 cc_logs,
             )
 
+    async def test_shared_repair_budget_skip_is_reported_in_wrap_up(self) -> None:
+        original_time_left = taskbridge.Session.time_left
+        bad = base64.b64encode(b'{"total": }\n').decode()
+        good = base64.b64encode(b'{"total": 42}\n').decode()
+        for enable_d_evg in ("false", "true"):
+            with self.subTest(d_evg=enable_d_evg), tempfile.TemporaryDirectory() as tmp:
+                wrapped_up = False
+
+                def time_left(session):
+                    return 1.0 if wrapped_up else original_time_left(session)
+
+                def repair_reply(_request):
+                    nonlocal wrapped_up
+                    wrapped_up = True
+                    return make_text_reply("Repaired JSON.")
+
+                client = ScriptedModelClient([
+                    make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {bad}"})]),
+                    make_text_reply("Wrote result.json."),
+                    make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /app/output/result.json {good}"})]),
+                    repair_reply,
+                ])
+                ws = Path(tmp)
+                with patch.object(taskbridge.Session, "time_left", time_left):
+                    done, logs = await self._run_episode(
+                        ws, client, env={"HARNESS_D_EVG": enable_d_evg, "HARNESS_CC_EVG": "true"},
+                    )
+                self.assertEqual(len(client.requests), 4)
+                self.assertEqual(done["final_message"], "Repaired JSON.")
+                self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 42}\n')
+                self.assertTrue(any(
+                    "cc_evg:" in line and "repair_skipped=true" in line
+                    and "reason=repair_budget_exhausted" in line for line in logs
+                ), logs)
+
 
 class AcpDriverCCEvgTests(unittest.TestCase):
+    def test_acp_close_requires_process_exit_and_both_readers(self) -> None:
+        for stdout_alive, stderr_alive in ((True, False), (False, True), (False, False)):
+            with self.subTest(stdout_alive=stdout_alive, stderr_alive=stderr_alive):
+                proc = Mock(stdin=io.StringIO(), stdout=io.StringIO(), stderr=io.StringIO())
+                proc.wait.return_value = proc.poll.return_value = 0
+                stdout_thread, stderr_thread = Mock(), Mock()
+                stdout_thread.is_alive.return_value = stdout_alive
+                stderr_thread.is_alive.return_value = stderr_alive
+                with (
+                    patch.object(acp_driver.subprocess, "Popen", return_value=proc),
+                    patch.object(acp_driver.threading, "Thread", side_effect=[stdout_thread, stderr_thread]),
+                ):
+                    client = acp_driver.ACPClient(["mock-acp"], cwd=".", env={})
+                expected_exit_code = None if stdout_alive or stderr_alive else 0
+                self.assertEqual(client.close(timeout_s=0.1), expected_exit_code)
+                self.assertTrue(proc.stdin.closed)
+                self.assertEqual(client.close(timeout_s=0.1), expected_exit_code)
+
     def _container_exec(self, temp_dir: Path):
         wrapper = """
 import builtins, pathlib, sys, types
@@ -1532,6 +1666,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 verifier_reply=_result_total_verifier_payload(42),
                 on_turn1=_t1,
                 on_turn2=_t2_fix,
+                wall_clock_cap_s=150.0,
             )
             self.assertEqual(sessions, ["sess-1", "sess-2"])
             # 3 prompts: Turn-1 (sess-1), Cold Verifier (sess-2), Turn-2 Repair (warm sess-1)

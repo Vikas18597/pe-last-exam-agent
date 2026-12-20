@@ -207,7 +207,6 @@ class Agent:
                 if (
                     self.settings.enable_cc_evg
                     and not self.session.cancelled.is_set()
-                    and not self._in_wrap_up()
                 ):
                     final = await self._run_cc_evg(messages, input_snapshot, final)
 

@@ -445,10 +445,13 @@ for name in ("snapshot", "cc_evg"):
     linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
     exec(compile(source, filename, "exec"), module.__dict__)
 script = zlib.decompress(base64.b64decode(req["script_zlib_b64"])).decode("utf-8")
-print(json.dumps(module.run_verification_script(
-    script, req["checklist"], req["roots"], workdir=req["workdir"],
+verdict = module.run_verification_script(
+    script, [{"id": cid} for cid in req["checklist_ids"]], req["roots"], workdir=req["workdir"],
     timeout_s=req["timeout_s"], deadline=deadline,
-)))
+)
+del verdict["passed_assertions"], verdict["failed_assertions"]
+sys.stdout.buffer.write(json.dumps(verdict, ensure_ascii=False, separators=(",", ":"))
+                        .encode("utf-8", "backslashreplace"))
 """
 
 
@@ -1221,7 +1224,7 @@ class PreExitGateBridge:
             request = {
                 **modules,
                 "script_zlib_b64": base64.b64encode(zlib.compress(script.encode("utf-8"), 9)).decode("ascii"),
-                "checklist": checklist,
+                "checklist_ids": [item["id"] for item in checklist],
                 "roots": canonical_roots,
                 "workdir": getattr(session, "workdir", None),
                 "timeout_s": timeout_sec,
@@ -1237,6 +1240,8 @@ class PreExitGateBridge:
             if res.get("exit_code") != 0:
                 return inconclusive("script_execution_failed")
             payload = _extract_json(str(res.get("output", "")))
+            payload["passed_assertions"] = [row for row in payload["results"] if row["passed"]]
+            payload["failed_assertions"] = [row for row in payload["results"] if not row["passed"]]
             if payload["status"] in ("PASS", "FAIL"):
                 if payload["script_sha256"] != script_sha or before_inv != await self._workspace_inventory(
                     session, roots=canonical_roots, deadline=deadline,
