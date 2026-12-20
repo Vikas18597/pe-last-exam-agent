@@ -3075,19 +3075,23 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     if followup:
                         self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_turn2_models)
                         self.assertEqual(receipt["turn2"]["summary"]["route_verified"], expected_turn2_models == [model])
-                    if scenario == "cancel_idless_tagged_closed" or scenario.startswith("followup_reused_"):
-                        summary = receipt["turn2" if followup else "turn1"]["summary"]
+                    if scenario == "cancel_idless_tagged_closed":
+                        summary = receipt["turn1"]["summary"]
                         self.assertEqual(summary["usage_event_count"], 1)
                         self.assertTrue(summary["event_frames_complete"])
+                    if scenario.startswith("followup_reused_"):
+                        summary = receipt["turn2"]["summary"]
+                        self.assertEqual(summary["usage_event_count"], 0)
+                        self.assertFalse(summary["event_frames_complete"])
                     if scenario == "cancel_idless_tagged_closed":
                         telemetry = receipt["telemetry"]
                         self.assertEqual(telemetry["usage_source"], "events_slice")
                         self.assertTrue(telemetry["reconciliation_verified"])
                         self.assertEqual(telemetry["turn_1_delta_total_tokens"], 1050)
                     if scenario.startswith("followup_late_after_start_"):
-                        self.assertEqual(receipt["turn1"]["summary"]["usage_event_count"], 1)
+                        self.assertEqual(receipt["turn1"]["summary"]["usage_event_count"], 5)
                         self.assertEqual(receipt["turn2"]["summary"]["usage_event_count"], 1)
-                        self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
+                        self.assertTrue(receipt["turn2"]["summary"]["event_frames_complete"])
                     if scenario == "followup_repaired_conflicting_closed":
                         self.assertFalse(receipt["turn2"]["summary"]["event_frames_complete"])
                         self.assertEqual(receipt["telemetry"]["usage_source"], "acp_response_usage")
@@ -3179,6 +3183,8 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 "inputTokens": 1000, "cachedReadTokens": 0, "cachedWriteTokens": 0,
                 "outputTokens": 50, "thoughtTokens": 0, "totalTokens": 1050,
             }
+            LATE_USAGE = {**USAGE, "inputTokens": 20, "outputTokens": 2, "totalTokens": 22}
+            REPAIR_USAGE = {**USAGE, "inputTokens": 200, "outputTokens": 30, "totalTokens": 230}
             turn = 0
             pending_id = None
             for line in sys.stdin:
@@ -3199,17 +3205,22 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         else:
                             if MODE in ("reset_late_same", "reset_late_foreign"):
                                 late_model = "other-model" if MODE == "reset_late_foreign" else MODEL
-                                fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": late_model, **USAGE}}) + "\\n")
+                                fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": late_model, **LATE_USAGE}}) + "\\n")
                             if MODE != "reset_no_boundary":
                                 fh.write(json.dumps({"type": "user.message", "data": {"content": "Turn 2"}}) + "\\n")
                             fh.write(json.dumps({"type": "assistant.turn_start", "data": {"turnId": "0", "model": MODEL}}) + "\\n")
-                            fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": MODEL, **USAGE}}) + "\\n")
+                            fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": MODEL, **REPAIR_USAGE}}) + "\\n")
                     if turn == 1:
-                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": USAGE}}), flush=True)
+                        checkpoint = USAGE if MODE == "reset_no_boundary" else {
+                            **USAGE, "inputTokens": 1020, "outputTokens": 52, "totalTokens": 1072,
+                        }
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": checkpoint}}), flush=True)
                     else:
                         pending_id = mid
                 elif method == "session/cancel" and pending_id is not None:
-                    print(json.dumps({"jsonrpc": "2.0", "id": pending_id, "result": {"stopReason": "cancelled", "usage": USAGE}}), flush=True)
+                    with EVENTS.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": "0"}}) + "\\n")
+                    print(json.dumps({"jsonrpc": "2.0", "id": pending_id, "result": {"stopReason": "end_turn", "usage": REPAIR_USAGE}}), flush=True)
                     pending_id = None
         """)
         orig_acp_client = driver.ACPClient
@@ -3259,15 +3270,22 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                             "--task-container", "offline", "--workdir", str(ws), "--prompt-file", str(prompt),
                             "--out-receipt", str(receipt_path), "--model", model,
                             "--mode", "verify", "--sub-deadline-cap-s", "1",
+                            "--usage-accounting-mode", "per_turn",
                         ])
 
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    self.assertEqual(exit_code, 1)
+                    no_boundary = scenario == "reset_no_boundary"
+                    self.assertEqual(exit_code, int(scenario == "reset_late_foreign"))
                     self.assertEqual(receipt["turn1"]["status"], "ok")
                     self.assertEqual(receipt["turn2"]["status"], "cancelled")
                     self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
                     self.assertEqual(receipt["turn1"]["summary"]["served_models"], expected_t1_models)
                     self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_t2_models)
+                    self.assertEqual(receipt["turn2"]["summary"]["usage_event_count"], 0 if no_boundary else 1)
+                    telemetry = receipt["telemetry"]
+                    self.assertEqual(telemetry["usage_source"], "acp_response_usage" if no_boundary else "events_slice")
+                    self.assertEqual(telemetry["turn_1_delta_total_tokens"], 1050 if no_boundary else 1072)
+                    self.assertEqual(telemetry["turn_2_delta_total_tokens"], 230)
                     self.assertTrue(receipt["post_turn2"]["rollback_applied"])
 
 

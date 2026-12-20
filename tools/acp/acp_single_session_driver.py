@@ -74,6 +74,8 @@ DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
 DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 _T1_EXPORT_TIMEOUT_S = 120.0
+_EXPORT_EXIT_RESERVE_S = 10.0
+_CONTAINER_CHECK_TIMEOUT_S = 30.0
 _T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
 _T1_EXPORT_PUBLISHER_ERRORS = frozenset({
     "t1_export_invalid_container",
@@ -488,6 +490,7 @@ def export_turn1_workspace_archive(
     archive_path: str,
     *,
     workspace_id: list[int] | None,
+    timeout_s: float = _T1_EXPORT_TIMEOUT_S + _EXPORT_EXIT_RESERVE_S,
 ) -> dict[str, Any]:
     """Publish a compressed Turn-1 workspace archive without overwriting a destination."""
     validated_path = validate_t1_export_path(archive_path)
@@ -513,9 +516,9 @@ def export_turn1_workspace_archive(
                 "archive_path": validated_path,
                 "workspace_id": workspace_id,
                 "source_script": _EXPORT_T1_SOURCE_SCRIPT,
-                "deadline": time.time() + _T1_EXPORT_TIMEOUT_S,
+                "deadline": time.time() + timeout_s - _EXPORT_EXIT_RESERVE_S,
             }),
-            timeout_s=_T1_EXPORT_TIMEOUT_S + 10,
+            timeout_s=timeout_s,
         )
     except subprocess.TimeoutExpired:
         return {**base_receipt, "error": "t1_export_publication_unconfirmed"}
@@ -924,7 +927,7 @@ def _run_container_check(
         if payload.get("expected_generation") is not None:
             helper_names.add("cc_evg.py")
     helpers = {name: encoded for name, encoded in host_backup.items() if name in helper_names}
-    timeout_s = float(payload["timeout_s"]) + 15 if action == "cc_evg_run" else 30.0
+    timeout_s = float(payload["timeout_s"]) + 15 if action == "cc_evg_run" else _CONTAINER_CHECK_TIMEOUT_S
     if deadline is not None:
         timeout_s = _time_budget(deadline, timeout_s)
     if action == "cc_evg_run":
@@ -1559,7 +1562,7 @@ def _split_followup_events(
 
 
 def _is_late_turn1_usage(ev: dict[str, Any] | None, turn1_ids: list[Any]) -> bool:
-    if ev is None or ev.get("type") not in ("assistant.usage", "session.usage_record"):
+    if not isinstance(ev, dict) or ev.get("type") not in ("assistant.usage", "session.usage_record"):
         return False
     data = ev.get("data")
     if not isinstance(data, dict):
@@ -1590,9 +1593,21 @@ def _turn_start_ids(events: list[dict[str, Any] | None]) -> list[Any]:
     return [
         ev["data"]["turnId"]
         for ev in events
-        if ev is not None and ev.get("type") == "assistant.turn_start"
+        if isinstance(ev, dict) and ev.get("type") == "assistant.turn_start"
         and isinstance(ev.get("data"), dict) and ev["data"].get("turnId") is not None
     ]
+
+
+def _valid_turn_evidence(event: Any) -> bool:
+    if not isinstance(event, dict) or not isinstance(data := event.get("data"), dict):
+        return False
+    usage = data.get("usage")
+    return all(
+        "turnId" not in record
+        or (isinstance(record["turnId"], str) and bool(record["turnId"].strip()))
+        for record in (event, data, usage)
+        if isinstance(record, dict)
+    )
 
 
 def _d_evg_followup_reply(
@@ -1602,20 +1617,19 @@ def _d_evg_followup_reply(
     workspace: str,
 ) -> tuple[str, str | None]:
     ambiguous = "turn_attribution_unverified"
-    if not route_events or None in turn1_events:
+    if not route_events:
         return "", ambiguous
     turn1_active: str | None = None
     turn1_ids: set[str] = set()
     for event in turn1_events:
-        if not isinstance(event, dict):
+        if not isinstance(event, dict) or not _valid_turn_evidence(event):
             return "", ambiguous
         kind = event.get("type")
+        turn_id = event["data"].get("turnId")
+        if kind == "assistant.message" and turn1_active is not None and turn_id not in (None, turn1_active):
+            return "", ambiguous
         if kind not in ("assistant.turn_start", "assistant.turn_end"):
             continue
-        data = event.get("data")
-        if not isinstance(data, dict):
-            return "", ambiguous
-        turn_id = data.get("turnId")
         if kind == "assistant.turn_start":
             if turn1_active is not None or not isinstance(turn_id, str) or not turn_id:
                 return "", ambiguous
@@ -1632,42 +1646,30 @@ def _d_evg_followup_reply(
     citations = d_evg._citations(turn1_reply, roots)
     in_turn2_prompt = False
     saw_pre_boundary_turn = False
-    turn2_ids: set[str] = set()
     active: str | None = None
     reply = ""
     for event in route_events:
-        if not isinstance(event, dict):
+        if not isinstance(event, dict) or not _valid_turn_evidence(event):
             return "", ambiguous
         kind = event.get("type")
         if kind == "user.message":
-            data = event.get("data")
-            if (
-                not isinstance(data, dict)
-                or active is not None
-                or in_turn2_prompt
-                or saw_pre_boundary_turn
-            ):
+            if active is not None or in_turn2_prompt or saw_pre_boundary_turn:
                 return "", ambiguous
             in_turn2_prompt = True
-            reply = ""
             continue
         if kind not in ("assistant.turn_start", "assistant.turn_end", "assistant.message"):
             continue
-        data = event.get("data")
-        if not isinstance(data, dict):
-            return "", ambiguous
+        data = event["data"]
         turn_id = data.get("turnId")
         if kind == "assistant.turn_start":
             if (
                 active is not None
                 or not isinstance(turn_id, str)
                 or not turn_id
-                or turn_id in turn2_ids
                 or (not in_turn2_prompt and turn_id in turn1_ids)
             ):
                 return "", ambiguous
             active = turn_id
-            turn2_ids.add(turn_id)
             if not in_turn2_prompt:
                 saw_pre_boundary_turn = True
             reply = ""
@@ -1738,6 +1740,25 @@ def _attribute_late_turn1_usage(
         elif not reused_id:
             followup_events.append(ev)
     return late_usage, followup_events
+
+
+def _with_late_turn1_usage(
+    turn1_events: list[dict[str, Any] | None],
+    late_usage: list[dict[str, Any] | None],
+) -> list[dict[str, Any] | None]:
+    turn1_ids = _turn_start_ids(turn1_events)
+    remaining = list(late_usage)
+    events = []
+    for event in turn1_events:
+        if isinstance(event, dict) and event.get("type") == "assistant.turn_end":
+            data = event.get("data")
+            turn_id = data.get("turnId") if isinstance(data, dict) else None
+            if turn1_ids.count(turn_id) == 1:
+                attributed = [ev for ev in remaining if _is_late_turn1_usage(ev, [turn_id])]
+                events.extend(attributed)
+                remaining = [ev for ev in remaining if ev not in attributed]
+        events.append(event)
+    return events + remaining
 
 
 def _is_valid_model_name(value: Any) -> bool:
@@ -1896,7 +1917,7 @@ def _summarize_events_slice(
     python_executed = False
 
     for ev in events:
-        if ev is None:
+        if not isinstance(ev, dict):
             malformed_evidence_observed = True
             continue
         etype = str(ev.get("type") or "")
@@ -2052,6 +2073,35 @@ def _summarize_events_slice(
         "tool_call_count": tool_call_count,
         "python_executed": python_executed,
     }
+
+
+def _summarize_followup(
+    turn1_summary: dict[str, Any],
+    turn1_events: list[dict[str, Any] | None],
+    route_events: list[dict[str, Any] | None],
+    legacy_events: list[dict[str, Any] | None] | None,
+    turn1_resp: dict[str, Any] | None,
+    turn2_resp: dict[str, Any] | None,
+    *,
+    turn2_status: str,
+    model: str,
+    shutdown_confirmed: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    late_usage, turn2_events = _attribute_late_turn1_usage(
+        turn1_events, route_events or legacy_events or [],
+    )
+    if shutdown_confirmed:
+        if legacy_events is None:
+            turn1_summary = _summarize_events_slice([], turn1_resp, requested_model=model)
+        elif late_usage:
+            turn1_summary = _summarize_events_slice(
+                _with_late_turn1_usage(turn1_events, late_usage), turn1_resp, requested_model=model,
+            )
+    turn2_summary = _summarize_events_slice(
+        turn2_events, turn2_resp, followup=True, turn_status=turn2_status,
+        requested_model=model, shutdown_confirmed=shutdown_confirmed and bool(route_events),
+    )
+    return turn1_summary, turn2_summary
 
 
 def _apply_turn_delta_to_summary(summary: dict[str, Any], turn_rec: dict[str, Any]) -> None:
@@ -2830,11 +2880,11 @@ def _run_acp_episode(
                                 and legacy_summary["route_verified"]
                             )
                             if turn2_status != "cancelled":
-                                turn2_summary = legacy_summary
-                                if legacy_events is None:
-                                    turn1_summary = _summarize_events_slice(
-                                        [], turn1_resp, requested_model=model,
-                                    )
+                                turn1_summary, turn2_summary = _summarize_followup(
+                                    turn1_summary, turn1_events, route_events, legacy_events,
+                                    turn1_resp, turn2_resp, turn2_status=turn2_status, model=model,
+                                    shutdown_confirmed=shutdown_confirmed,
+                                )
                             if full_workspace_mode and turn2_status == "ok":
                                 assert snapshot_meta is not None
                                 turn2_reply, reply_error = _d_evg_followup_reply(
@@ -2936,23 +2986,20 @@ def _run_acp_episode(
                     client.close(timeout_s=min(5, t_end - time.monotonic()))
                     if cc_evg_mode else client.close()
                 )
-                if validated_t2_export_path is not None:
+                if t2_candidate_export is not None and validated_t2_export_path is not None:
+                    cleanup_reserve = _CONTAINER_CHECK_TIMEOUT_S * (
+                        int(not post_valid) + int(snapshot_owner is not None)
+                    )
+                    export_timeout = min(
+                        _T1_EXPORT_TIMEOUT_S + _EXPORT_EXIT_RESERVE_S,
+                        t_end - time.monotonic() - cleanup_reserve,
+                    )
                     if not turn2_executed:
-                        t2_candidate_export = {
-                            "ok": False,
-                            "path": validated_t2_export_path,
-                            "sha256": None,
-                            "bytes": None,
-                            "error": "turn2_not_executed",
-                        }
+                        t2_candidate_export["error"] = "turn2_not_executed"
                     elif acp_exit_code is None:
-                        t2_candidate_export = {
-                            "ok": False,
-                            "path": validated_t2_export_path,
-                            "sha256": None,
-                            "bytes": None,
-                            "error": "acp_shutdown_unconfirmed",
-                        }
+                        t2_candidate_export["error"] = "acp_shutdown_unconfirmed"
+                    elif export_timeout <= _EXPORT_EXIT_RESERVE_S:
+                        t2_candidate_export["error"] = "t2_export_insufficient_budget"
                     else:
                         try:
                             exported_t2 = export_turn1_workspace_archive(
@@ -2961,6 +3008,7 @@ def _run_acp_episode(
                                 workdir,
                                 validated_t2_export_path,
                                 workspace_id=export_workspace_id,
+                                timeout_s=export_timeout,
                             )
                             t2_candidate_export = {
                                 "ok": bool(exported_t2["ok"]),
@@ -2970,13 +3018,7 @@ def _run_acp_episode(
                                 "error": exported_t2["error"],
                             }
                         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                            t2_candidate_export = {
-                                "ok": False,
-                                "path": validated_t2_export_path,
-                                "sha256": None,
-                                "bytes": None,
-                                "error": "t2_export_unexpected_error",
-                            }
+                            t2_candidate_export["error"] = "t2_export_unexpected_error"
                 if turn2_executed and not post_valid and acp_exit_code is not None:
                     rollback_attempted = True
                     try:
@@ -3026,29 +3068,11 @@ def _run_acp_episode(
                 _split_followup_events(turn1_events, followup_events)
                 if followup_events is not None else ([], [])
             )
-            late_usage, route_events = _attribute_late_turn1_usage(turn1_events, route_events)
-            if acp_exit_code is not None:
-                if legacy_events is None:
-                    turn1_summary = _summarize_events_slice([], turn1_resp, requested_model=model)
-                elif late_usage:
-                    finalized_turn1 = _summarize_events_slice(
-                        turn1_events + late_usage, turn1_resp, requested_model=model,
-                    )
-                    turn1_summary["served_models"] = finalized_turn1["served_models"]
-                    turn1_summary["route_verified"] = finalized_turn1["route_verified"]
-            turn2_summary = _summarize_events_slice(
-                legacy_events or [], turn2_resp, followup=True, requested_model=model,
-            )
-            route_summary = _summarize_events_slice(
-                route_events,
-                turn2_resp,
-                followup=True,
-                turn_status=turn2_status,
-                requested_model=model,
+            turn1_summary, turn2_summary = _summarize_followup(
+                turn1_summary, turn1_events, route_events, legacy_events,
+                turn1_resp, turn2_resp, turn2_status=turn2_status, model=model,
                 shutdown_confirmed=acp_exit_code is not None,
             )
-            turn2_summary["served_models"] = route_summary["served_models"]
-            turn2_summary["route_verified"] = route_summary["route_verified"]
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
@@ -3347,8 +3371,7 @@ def main(argv: list[str] | None = None) -> int:
     turn1, turn2 = receipt["turn1"], receipt["turn2"]
     post = receipt["post_turn2"]
     t1_export = receipt["t1_export"]
-    t2_candidate_export = receipt.get("t2_candidate_export")
-    cli_summary: dict[str, Any] = {
+    print(json.dumps({
         "session_id": receipt["session_id"],
         "mode": receipt["mode"],
         "usage_accounting_mode": receipt["usage_accounting_mode"],
@@ -3363,10 +3386,7 @@ def main(argv: list[str] | None = None) -> int:
         "rollback_attempted": post["rollback_attempted"],
         "rollback_applied": post["rollback_applied"],
         "t1_export": t1_export,
-    }
-    if t2_candidate_export is not None:
-        cli_summary["t2_candidate_export"] = t2_candidate_export
-    print(json.dumps(cli_summary, indent=2))
+    }, indent=2))
     ok = legacy_route_verified and turn1["status"] == "ok"
     export_ok = not t1_export["requested"] or t1_export["ok"]
     return 0 if ok and export_ok and (post["validated"] or post["rollback_applied"]) else 1

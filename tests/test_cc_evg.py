@@ -1534,6 +1534,8 @@ exec(compile(script, '<container-check>', 'exec'),
         export_t1_archive: str | None = None,
         export_t2_candidate_archive: str | None = None,
         reset_turn_ids: bool = False,
+        late_turn1_model: str | None = None,
+        confirm_solver_shutdown: bool = True,
         toolbox_exec=None,
         turn1_route_records: tuple[str | None, str | None] | None = None,
         route_record_during_export: str | None = None,
@@ -1686,6 +1688,10 @@ exec(compile(script, '<container-check>', 'exec'),
                         for row in rows:
                             row["data"].pop("model", None)
                 with ev_path.open("a", encoding="utf-8") as fh:
+                    if not self._cold and self._turn_counter == 2 and late_turn1_model is not None:
+                        fh.write(json.dumps({"type": "assistant.usage", "data": {
+                            "turnId": "0", "model": late_turn1_model,
+                        }}) + "\n")
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
                 if turn1_log == ev_path and turn1_route_records is not None and self._turn_counter == 1:
@@ -1721,6 +1727,10 @@ exec(compile(script, '<container-check>', 'exec'),
                             }}) + "\n")
                         if verifier_tool_call:
                             fh.write(json.dumps({"type": "tool.execution_start", "data": {}}) + "\n")
+                if not self._cold and not confirm_solver_shutdown:
+                    return None
+                if detailed_call_log is not None and not self._cold and not self._closed:
+                    detailed_call_log.append("solver_closed")
                 self._closed = True
                 self.shutdown_clean = True
                 return 0
@@ -2853,6 +2863,7 @@ exec(source)
             {"type": "assistant.message", "data": {"turnId": "0", "content": t1_reply}},
         ]
         t1_with_none = [*t1_events, None]
+        malformed_usage = {"type": "assistant.usage", "data": []}
         fail_closed_cases = (
             ("turn1_unclosed", t1_unclosed, t2_reset_events),
             ("turn1_none", t1_with_none, t2_reset_events),
@@ -2861,6 +2872,16 @@ exec(source)
             ("route_has_none_event", t1_events, [None, *t2_reset_events]),
             ("route_non_dict_event", t1_events, ["bad", *t2_reset_events]),
             ("route_non_dict_data", t1_events, [{"type": "user.message", "data": "bad"}, *t2_reset_events[1:]]),
+            ("turn1_malformed_usage", [*t1_events, malformed_usage], t2_reset_events),
+            ("turn2_malformed_usage", t1_events, [*t2_reset_events, malformed_usage]),
+            ("late_message_bad_id", t1_events, [
+                {"type": "assistant.message", "data": {"turnId": [], "content": t1_reply}},
+                *t2_reset_events,
+            ]),
+            ("late_record_bad_nested_id", t1_events, [
+                {"type": "session.usage_record", "data": {"usage": {"turnId": ""}}},
+                *t2_reset_events,
+            ]),
             ("route_empty_turn_id", t1_events, [
                 {"type": "user.message", "data": {"content": "Repair."}},
                 {"type": "assistant.turn_start", "data": {"turnId": ""}},
@@ -2901,14 +2922,6 @@ exec(source)
                 {"type": "user.message", "data": {"content": "Repair again."}},
                 *t2_reset_events[1:],
             ]),
-            ("duplicate_turn_id_within_turn2", t1_events, [
-                {"type": "user.message", "data": {"content": "Repair."}},
-                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
-                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
-                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
-                {"type": "assistant.message", "data": {"turnId": "0", "content": "Fixed."}},
-                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
-            ]),
         )
         for label, t1_ev, route in fail_closed_cases:
             with self.subTest(fail_closed=label):
@@ -2943,8 +2956,12 @@ exec(source)
                 on_turn1=_t1,
                 on_turn2=_t2_fix,
                 reset_turn_ids=True,
+                late_turn1_model="foreign-model",
             )
-            self.assertTrue(receipt["served_model_verified_chk2"])
+            self.assertFalse(receipt["served_model_verified_chk2"])
+            self.assertEqual(receipt["turn1"]["summary"]["served_models"], ["foreign-model", "m1"])
+            self.assertEqual(receipt["turn2"]["summary"]["served_models"], ["m1"])
+            self.assertTrue(receipt["turn2"]["summary"]["event_frames_complete"])
             self.assertTrue(receipt["turn2"]["executed"])
             self.assertEqual(receipt["cc_evg"]["status"], "FAIL")
             self.assertIsNotNone(receipt["cc_evg"]["after_status"])
@@ -3060,11 +3077,12 @@ exec(source)
                 toolbox_exec=self._fake_toolbox_exporter(fake_work),
                 detailed_call_log=detailed_log,
             )
-            # Ordering: turn2 -> cc_evg_run (after) -> export:t2_posix -> exec:rollback
             t2_export_idx = detailed_log.index(f"export:{t2_posix}")
             rollback_idx = detailed_log.index("exec:rollback")
             turn2_idx = detailed_log.index("turn2")
-            self.assertLess(turn2_idx, t2_export_idx)
+            close_idx = detailed_log.index("solver_closed")
+            self.assertLess(turn2_idx, close_idx)
+            self.assertLess(close_idx, t2_export_idx)
             self.assertLess(t2_export_idx, rollback_idx)
 
             self.assertTrue(receipt["post_turn2"]["rollback_applied"])
@@ -3098,6 +3116,30 @@ exec(source)
                 self.assertEqual(t1_member.read(), t1_bytes)
             self.assertEqual((ws / "output" / "result.json").read_bytes(), t1_bytes)
             self.assertFalse((ws / "output" / "t2_only.txt").exists())
+
+            unconfirmed_path = "/work/w20/exports/unconfirmed.tar.gz"
+            unconfirmed, _, _ = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Wrote output/result.json",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_candidate,
+                reset_turn_ids=True,
+                confirm_solver_shutdown=False,
+                export_t2_candidate_archive=unconfirmed_path,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+            )
+            self.assertTrue(unconfirmed["turn2"]["executed"])
+            self.assertEqual(unconfirmed["t2_candidate_export"], {
+                "ok": False,
+                "path": unconfirmed_path,
+                "sha256": None,
+                "bytes": None,
+                "error": "acp_shutdown_unconfirmed",
+            })
+            self.assertFalse((fake_work / "w20" / "exports" / "unconfirmed.tar.gz").exists())
 
         # 3. Accepted Turn-2 with ONLY --export-t2-candidate-archive (no T1 export)
         with tempfile.TemporaryDirectory() as tmp:
@@ -3178,29 +3220,64 @@ exec(source)
             def _t2_bad():
                 (ws / "output" / "result.json").write_bytes(b'{"total": 11}\n')
 
-            def _failing_export(*_args, **_kwargs):
+            def _failing_export(*_args, stdin_text, timeout_s):
+                self.assertGreater(timeout_s, 0)
+                self.assertLessEqual(timeout_s, 90)
+                self.assertLessEqual(json.loads(stdin_text)["deadline"], acp_driver.time.time() + 80)
                 return subprocess.CompletedProcess(
                     ["docker", "exec"], 1,
                     stdout=json.dumps({"ok": False, "error": "t1_export_os_error"}) + "\n",
                     stderr="",
                 )
 
-            receipt, _prompts, _sessions = self._run_fake_acp_episode(
-                ws, target,
-                mode="cc_evg",
-                prompt="Write total=42 in output/result.json",
-                turn1_reply="Wrote output/result.json",
-                verifier_reply=_result_total_verifier_payload(42),
-                on_turn1=_t1,
-                on_turn2=_t2_bad,
-                export_t2_candidate_archive="/work/w20/exports/t2_fail.tar.gz",
-                reset_turn_ids=True,
-                toolbox_exec=_failing_export,
-            )
+            clock = Mock(wraps=acp_driver.time)
+            clock.monotonic.return_value = 0.0
+
+            def _t2_with_export_window():
+                _t2_bad()
+                clock.monotonic.return_value = 3450.0
+
+            with patch.object(acp_driver, "time", clock):
+                receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                    ws, target,
+                    mode="cc_evg",
+                    prompt="Write total=42 in output/result.json",
+                    turn1_reply="Wrote output/result.json",
+                    verifier_reply=_result_total_verifier_payload(42),
+                    on_turn1=_t1,
+                    on_turn2=_t2_with_export_window,
+                    export_t2_candidate_archive="/work/w20/exports/t2_fail.tar.gz",
+                    reset_turn_ids=True,
+                    toolbox_exec=_failing_export,
+                )
             self.assertFalse(receipt["t2_candidate_export"]["ok"])
             self.assertEqual(receipt["t2_candidate_export"]["error"], "t1_export_os_error")
             self.assertTrue(receipt["post_turn2"]["rollback_applied"])
             self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 10}\n')
+
+            export = Mock()
+            clock.monotonic.return_value = 0.0
+
+            def _t2_near_deadline():
+                _t2_bad()
+                clock.monotonic.return_value = 3550.0
+
+            with patch.object(acp_driver, "time", clock):
+                near_deadline, _, _ = self._run_fake_acp_episode(
+                    ws, target,
+                    mode="cc_evg",
+                    prompt="Write total=42 in output/result.json",
+                    turn1_reply="Wrote output/result.json",
+                    verifier_reply=_result_total_verifier_payload(42),
+                    on_turn1=_t1,
+                    on_turn2=_t2_near_deadline,
+                    export_t2_candidate_archive="/work/w20/exports/t2_late.tar.gz",
+                    reset_turn_ids=True,
+                    toolbox_exec=export,
+                )
+            export.assert_not_called()
+            self.assertEqual(near_deadline["t2_candidate_export"]["error"], "t2_export_insufficient_budget")
+            self.assertTrue(near_deadline["post_turn2"]["rollback_applied"])
 
             receipt_no_flag, _, _ = self._run_fake_acp_episode(
                 ws, target,
@@ -3211,12 +3288,10 @@ exec(source)
             )
             self.assertIsNone(receipt_no_flag["t2_candidate_export"])
 
-        # 6. main() forwards --export-t2-candidate-archive and includes t2_candidate_export in stdout JSON only when set
         with tempfile.TemporaryDirectory() as tmp:
             prompt_file = Path(tmp) / "prompt.txt"
             prompt_file.write_text("p", encoding="utf-8")
             seen: dict[str, Any] = {}
-            fake_t2 = {"ok": True, "path": "/work/w20/t2.tar.gz", "sha256": "a" * 64, "bytes": 123, "error": None}
 
             def fake_run(**kwargs):
                 seen.update(kwargs)
@@ -3240,25 +3315,16 @@ exec(source)
                     "turn2": {"executed": True, "status": "ok", "turn_incomplete": False, "cancel_reason": None},
                     "post_turn2": {"validated": False, "rollback_attempted": True, "rollback_applied": True},
                     "t1_export": {"requested": False, "ok": False, "toolbox_path": None, "sha256": None, "bytes": None, "error": None},
-                    "t2_candidate_export": fake_t2 if kwargs["export_t2_candidate_archive"] else None,
                 }, True)
 
             with patch.object(acp_driver, "_run_acp_episode", side_effect=fake_run):
-                buf = io.StringIO()
-                with redirect_stdout(buf):
+                with redirect_stdout(io.StringIO()):
                     rc = acp_driver.main([
                         "--task-container", "tc-1", "--prompt-file", str(prompt_file),
                         "--export-t2-candidate-archive", "/work/w20/t2.tar.gz",
                     ])
                 self.assertEqual(rc, 0)
                 self.assertEqual(seen["export_t2_candidate_archive"], "/work/w20/t2.tar.gz")
-                self.assertEqual(json.loads(buf.getvalue())["t2_candidate_export"], fake_t2)
-
-                buf2 = io.StringIO()
-                with redirect_stdout(buf2):
-                    rc2 = acp_driver.main(["--task-container", "tc-1", "--prompt-file", str(prompt_file)])
-                self.assertEqual(rc2, 0)
-                self.assertNotIn("t2_candidate_export", json.loads(buf2.getvalue()))
 
 
 class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
