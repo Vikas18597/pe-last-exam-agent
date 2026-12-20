@@ -313,7 +313,7 @@ For tooling outside the submission, see the
 ### Opt-in harness features
 
 In addition to `MODEL_NAME` and `REASONING_EFFORT`,
-[`Settings.from_env`](../harness/config.py) reads the switches below.
+[`Settings.from_env`](../harness/config.py) reads the feature settings below.
 Only the exact lowercase value `true` enables a switch.
 The [submission manifest](../submission.yaml) sets none of them, so the
 default model requests preserve the frozen S0 wire format. Output-token,
@@ -374,10 +374,14 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
 - **`HARNESS_CC_EVG`:** Enables the
   [Cold-Context Executable Verifier (`CC-EVG`)](#cold-context-executable-verifier-cc-evg)
   after the usual pre-exit verification (`D-EVG` if selected). The
-  [Stage-2 agent](../harness/agent.py) sends a fresh tool-free request and
-  counts its completed reply in session usage. Both gates share one repair
-  turn. If the preceding gate used it, non-shadow CC-EVG logs
-  `repair_budget_exhausted` with `repair_skipped=true` and makes no cold request.
+  [Stage-2 agent](../harness/agent.py) sends a fresh tool-free request to the
+  solver's model with a fixed 16,000-output-token cap and counts its completed
+  reply in session usage. `HARNESS_CC_EVG_VERIFIER_EFFORT` defaults to `low`,
+  is validated and normalized at startup by
+  [`effort_for`](../harness/model_rules.py), and does not change the solver's
+  `REASONING_EFFORT`. Both gates share one repair turn. If the preceding gate
+  used it, non-shadow CC-EVG logs `repair_budget_exhausted` with
+  `repair_skipped=true` and makes no cold request.
 - **`HARNESS_CC_EVG_SHADOW`:** With `HARNESS_CC_EVG=true`, records the CC-EVG
   verdict without a CC-EVG repair, even if the earlier gate used the repair
   turn, subject to the verifier deadline. This does not disable the earlier
@@ -389,19 +393,26 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
 The [shared verifier](../harness/cc_evg.py) uses only the Python 3.12 standard
 library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off-turn-2-posture).
 
-1. **Cold-context isolation:** The verifier prompt accepts only the raw task
+1. **Cold-context isolation:** The verifier prompt is built from the task
    instruction, a sorted workspace inventory that does not follow symlinks,
-   and bounded UTF-8 text excerpts. Solver transcripts, reasoning, tool-call
-   history, and final summaries are never passed.
+   and bounded UTF-8 text excerpts. Stage-2 supplies the raw evaluator
+   instruction; for local runs see the
+   [ACP input options](../tools/acp/README.md#cold-verifier-options).
+   Neither runtime adds solver transcripts, reasoning, tool-call history, or
+   final summaries.
 2. **Executable verdict and workspace guard:** Both runtimes set aside
    time for script execution and cleanup before dispatching the cold request.
+   The prompt targets 6 to 12 substantive engineering checks and a
+   helper-driven script of at most 12,000 characters and 150 lines that reads
+   the actual workspace files at runtime, not just the supplied excerpts.
    The reply must be a single JSON object, raw or in one lowercase `json`
-   fence. It must contain a `checklist` of 1 to 25 items with unique valid IDs
-   and a syntactically valid Python 3.12 `verification_script` of at most
-   32,768 characters. The script runs in the task container with an
-   allowlisted environment, bounded output capture, and a default 30 s
-   subprocess timeout. `PASS` requires all assertions to pass; `FAIL` requires at least
-   one failing assertion. Both require a zero exit and valid JSON results
+   fence. The parser still accepts a `checklist` of 1 to 25 items with unique
+   valid IDs and a syntactically valid Python 3.12 `verification_script` of up
+   to 32,768 characters. It rejects oversized scripts rather than truncating
+   them. The script runs in the task container with an allowlisted environment,
+   bounded output capture, and a default 30 s subprocess timeout. `PASS`
+   requires all assertions to pass; `FAIL` requires at least one failing
+   assertion. Both require a zero exit and valid JSON results
    covering every ID exactly once. Invalid replies or results, timeout,
    nonzero exit, or a detected workspace change yield `INCONCLUSIVE`.
    The runner captures a byte-bounded snapshot before launch. After subprocess

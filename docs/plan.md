@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-5 ACP export review).**
+**Last updated: 2026-12-20 (Wave 20 PR-6 cold verifier).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -37,9 +37,9 @@ Issues; each work item below becomes one Issue when it starts.
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
-- **ACP practice tooling:** **PR-5** is a local-only follow-up. See the [local
-  driver guide](../tools/acp/README.md) for usage accounting, workspace
-  verification, export, and live prerequisites.
+- **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
+  cold verification and ACP accounting. See the [local driver guide](../tools/acp/README.md)
+  and [opt-in Stage-2 settings](competition-notes.md#opt-in-harness-features).
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
   about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
@@ -455,3 +455,5 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-5 added [ACP Turn-1 export](../tools/acp/README.md#immutable-turn-1-workspace-export---export-t1-archive)
   and [CC-EVG repair admission parity](../tools/acp/README.md#default-off-turn-2-posture).
   No readiness gate or submission behavior changed.
+- 2026-12-20: Wave 20 PR-6 updated opt-in CC-EVG and ACP accounting.
+  No readiness gate or submission default changed.

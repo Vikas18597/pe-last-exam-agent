@@ -58,13 +58,12 @@ dispatch. This floor gates repair, not the cold verifier.
   [shared CC-EVG verdict and repair rules](../../docs/competition-notes.md#cold-context-executable-verifier-cc-evg).
   After a successful, route-verified Turn 1, the driver starts a separate
   ACP process with a fresh Copilot home, no tools, and permissions denied.
-  It accepts the verifier's reply only after bounded shutdown and confirmation
-  that the prompt completed, there were no tool calls or permission requests,
-  and the finalized events verify the requested model. Both modes write a
-  `cc_evg` receipt, including the verifier session ID when available and
-  whether it was distinct. `cc_evg_shadow` never sends Turn 2. `cc_evg` can
-  send a repair in the original warm solver session if the shared checks
-  admit it, Turn 1's reply and route still match, and there is time for
+  It accepts a completed verifier reply only if there were no tool calls or
+  permission requests and the [verifier route](#served-model-verification-chk-2)
+  is verified. Both modes write a `cc_evg` receipt, including the verifier
+  session ID when available and whether it was distinct. `cc_evg_shadow`
+  never sends Turn 2. `cc_evg` can send a repair in the warm solver session
+  if the shared checks admit it, Turn 1's reply and route still match, and there is time for
   validation and cleanup. The repair trigger checks shadow mode first, then
   reports `insufficient_time_left:<time>s` if the remaining time is below
   the floor or is NaN. Unconfirmed solver shutdown prevents post-repair
@@ -84,6 +83,20 @@ or cell contents. Check `post_turn2.reason` for rejections before reinspection,
 when no D-EVG verdict is available. `post_turn2.rollback_attempted` records
 whether the driver started rollback after confirmed shutdown;
 `post_turn2.rollback_applied` is true only for verified completion.
+
+### Cold verifier options
+
+Pass `--task-instruction-file <path>` (Python: `task_instruction=` to
+`run_acp_episode`) with the raw task instruction, separate from the solver's
+`--prompt-file`. If omitted, the driver uses the Turn 1 prompt as supplied.
+It neither prepends nor strips the solver system prompt.
+
+`--verifier-reasoning-effort` (Python: `verifier_effort=`) defaults to `low`
+without changing the solver's `--effort`. The receipt records the setting as
+`cc_evg.verifier_reasoning_effort`. The cold session's timeout budgets use
+a 300 s deadline or the earlier episode verifier deadline. The
+`--sub-deadline-cap-s` option can shorten the cold prompt wait but cannot
+extend the cold session deadline.
 
 ### Snapshot and rollback
 
@@ -185,38 +198,44 @@ derive a total from prompt input and output when all checkpoints omit totals.
 Every receipt records `usage_accounting_mode`, raw turn payloads, per-turn
 `delta_*` fields, `session_total_*` fields, `added_token_cost_pct`
 (`0.0` when Turn 2 did not run and Turn 1 cost is known; `null` when Turn 2
-ran and Turn 1 cost is zero), and `reconciliation_verified`.
+ran and Turn 1 cost is zero, or when a required cost is unknown), and
+`reconciliation_verified`.
 Missing raw counters are `null`, never zero. Only reported values can trigger
 non-monotonic fallback. Each source uses one cache convention for the whole
 episode, inferred from distinguishing token totals or when cached reads exceed
 reported input. Ambiguous or conflicting evidence leaves cache-dependent
-counts and costs unknown. The driver prices its receipts at the fixed Hydrogen
-rates in
-[competition notes §5](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
-Usage reconciliation is verified only when every reconciled counter is known.
-Unconfirmed counts and costs are `null`, not zero.
+counts and costs unknown. Solver and verifier costs are Stage-2 reference
+estimates at the requested model's
+[fixed rates](../../docs/competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices)
+for either usage source. If that model is not in the
+[`telemetry.py` price catalog](telemetry.py#L41), the driver preserves available
+counters, leaves costs `null`, and records `unsupported_stage2_pricing_model`
+in the solver's `accounting_notes`. Usage reconciliation is verified only
+when the counters and cost are known and reconcile. Unconfirmed counts and
+costs are `null`, not zero.
 
 With a CC-EVG verifier session, its per-turn usage is recorded separately in
 `telemetry.verifier_telemetry` and `cc_evg.verifier_telemetry`. The solver totals
 remain unchanged; `telemetry.episode_totals_including_verifier` adds each solver
-and verifier counter, leaving the sum `null` when either side is unknown.
+and verifier counter and their `stage2_usd` costs, leaving each sum `null`
+when either side is unknown. `complete` is true only when every combined
+counter and the cost are known. If the verifier's `raw_usage` is `null`,
+`verifier_usage_missing` is true, all combined counters and `stage2_usd`
+are `null`, and `complete` is false.
 
-For model-specific reference costs, pass `model=` to
-`telemetry.reconcile_session_usage(...)`. See
-[`resolve_stage2_pricing`](telemetry.py#L41) for accepted IDs and aliases.
+For standalone reconciliation, pass `model=` to
+`telemetry.reconcile_session_usage(...)` to select the reference rates.
 
 ## Served-model verification (`CHK-2`)
 
-Each executed turn must resolve to the requested model only. For completed
-turns, Turn 1 can use unframed `data.usage` model IDs or session-wide
+Each executed solver turn must resolve to the requested model only. A
+completed Turn 1 can use unframed `data.usage` model IDs or session-wide
 `data.modelMetrics` as route evidence. Turn 2 needs model evidence from its own
 closed assistant frames; session-wide metrics do not establish its route or
-supply per-call counters. If a distinct CC-EVG verifier session was established,
-its finalized model evidence must also match for `served_model_verified_chk2`
-to be true.
+supply per-call counters.
 
-After ACP shutdown is confirmed, a cancelled turn can still verify its route
-without `assistant.turn_end`. Its last frame must contain attributable
+After ACP shutdown is confirmed, a cancelled solver turn can still verify
+its route without `assistant.turn_end`. Its last frame must contain attributable
 `assistant.usage` or `session.usage_record` (`data.usage`) for the requested
 model, and all observed model names must be well-formed and match that model.
 If the frame closed during cancellation grace, the ACP response must report
@@ -232,6 +251,23 @@ verifies. Completed turns record `turn_incomplete: false` and
 `cancel_reason: null`. The CLI's stdout JSON also reports whether either turn
 was incomplete and its cancellation reason. Verifying a cancelled turn's
 route does not make it successful or change rollback or the CLI exit decision.
+
+For a distinct cold verifier session, CHK-2 also scans the full finalized
+event log for foreign model IDs and malformed route evidence, even if the
+prompt was cancelled or the events could not be attributed to a turn.
+Foreign model IDs, detected malformed evidence, unreadable or empty logs, and
+unconfirmed cancellation or shutdown all fail CHK-2. A foreign model seen
+only in a startup selection fails the check without being listed in
+`served_models`.
+
+If the verifier confirms cancellation and shuts down cleanly, a readable,
+nonempty log with no detected malformed or foreign evidence but no verified
+route yields `cc_evg.verifier_route_status: "route_unobserved"`. In that
+case, `served_model_verified_chk2` can still be true if Turn 1 verified,
+`cc_evg.status` is `INCONCLUSIVE`, and Turn 2 did not run. Otherwise a
+distinct verifier needs a verified route for CHK-2 to pass. The local
+exception does not change the
+[frozen experiment rules](../../docs/experiment-architecture.md#1-threat-model-and-isolation-guarantees).
 
 A turn counts as successful only on stop reason `end_turn`. Receipts omit
 assistant prose and subprocess stderr.
