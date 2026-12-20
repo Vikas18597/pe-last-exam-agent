@@ -70,7 +70,7 @@ DEFAULT_SUB_DEADLINE_CAP_S = 300.0
 DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
 DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
-DEFAULT_T1_EXPORT_TIMEOUT_S = 120.0
+_T1_EXPORT_TIMEOUT_S = 120.0
 _T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
 _T1_EXPORT_ERROR_RE = re.compile(r"[a-z0-9_]{1,64}")
 
@@ -186,15 +186,11 @@ def _docker_exec_in_toolbox(
     toolbox: str,
     inner_argv: list[str],
     *,
-    stdin_text: str | None = None,
-    timeout_s: float = DEFAULT_T1_EXPORT_TIMEOUT_S,
+    stdin_text: str,
+    timeout_s: float,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = ["docker", "exec"]
-    if stdin_text is not None:
-        cmd.append("-i")
-    cmd.extend([toolbox, *inner_argv])
     return subprocess.run(
-        cmd,
+        ["docker", "exec", "-i", toolbox, *inner_argv],
         input=stdin_text,
         capture_output=True,
         text=True,
@@ -223,16 +219,27 @@ def validate_t1_export_path(path: str) -> str:
 
 
 _EXPORT_T1_ARCHIVE_SCRIPT = r"""
-import gzip, hashlib, json, os, pathlib, stat, subprocess, sys, uuid
+import gzip, hashlib, json, os, signal, subprocess, sys, time, uuid
 
 d = json.load(sys.stdin)
 task_container = d['task_container']
 workdir = d['workdir']
 archive_path = d['archive_path']
+deadline = d['deadline']
 
 def fail(code):
     print(json.dumps({'ok': False, 'error': code}))
     sys.exit(1)
+
+def timed_out(*_):
+    fail('t1_export_timeout')
+
+def mount_id(fd):
+    with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as info:
+        for line in info:
+            if line.startswith('mnt_id:'):
+                return int(line.split()[1])
+    fail('t1_export_path_escape')
 
 if (not isinstance(task_container, str) or not task_container
         or task_container.startswith('-')
@@ -246,33 +253,41 @@ if (not archive_path.startswith('/work/') or len(parts) < 2
         or parts[0] != 'work' or any(not p or p in ('.', '..') for p in parts)):
     fail('t1_export_invalid_path')
 
-dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 fd_cur = None
 tmp_leaf = None
 proc = None
 try:
-    work_real = os.path.realpath('/work')
-    fd_cur = os.open('/work', dir_flags)
-    cur = pathlib.Path('/work')
-    for part in parts[1:-1]:
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        timed_out()
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    fd_cur = os.open('/', dir_flags)
+    root_mount = mount_id(fd_cur)
+    root_dev = os.fstat(fd_cur).st_dev
+    for index, part in enumerate(parts[:-1]):
         try:
-            os.mkdir(part, 0o755, dir_fd=fd_cur)
-        except FileExistsError:
-            pass
-        fd_next = os.open(part, dir_flags, dir_fd=fd_cur)
+            fd_next = os.open(part, dir_flags, dir_fd=fd_cur)
+        except FileNotFoundError:
+            if index == 0:
+                raise
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd_cur)
+            except FileExistsError:
+                pass
+            fd_next = os.open(part, dir_flags, dir_fd=fd_cur)
         os.close(fd_cur)
         fd_cur = fd_next
-        cur = cur / part
-    parent_real = os.path.realpath(str(cur))
-    if parent_real != work_real and not parent_real.startswith(work_real + os.sep):
-        fail('t1_export_path_escape')
+        if os.fstat(fd_cur).st_dev != root_dev or mount_id(fd_cur) != root_mount:
+            fail('t1_export_path_escape')
     target_leaf = parts[-1]
     try:
-        st_target = os.stat(target_leaf, dir_fd=fd_cur, follow_symlinks=False)
+        os.stat(target_leaf, dir_fd=fd_cur, follow_symlinks=False)
     except FileNotFoundError:
-        st_target = None
-    if st_target is not None and not stat.S_ISREG(st_target.st_mode):
-        fail('t1_export_target_not_regular')
+        pass
+    else:
+        fail('t1_export_target_exists')
 
     class _HashWriter:
         def __init__(self, fh):
@@ -291,9 +306,10 @@ try:
 
     src_dir = workdir.rstrip('/') or '/'
     cp_src = f'{task_container}:{src_dir}/.' if src_dir != '/' else f'{task_container}:/.'
-    tmp_leaf = f'.t1_export_{uuid.uuid4().hex}.tmp'
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-    tmp_fd = os.open(tmp_leaf, open_flags, 0o644, dir_fd=fd_cur)
+    temp_name = f'.t1_export_{uuid.uuid4().hex}.tmp'
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    tmp_fd = os.open(temp_name, open_flags, 0o600, dir_fd=fd_cur)
+    tmp_leaf = temp_name
     raw_bytes = 0
     with os.fdopen(tmp_fd, 'wb') as raw_fh:
         writer = _HashWriter(raw_fh)
@@ -320,15 +336,13 @@ try:
         os.fsync(raw_fh.fileno())
         if os.fstat(raw_fh.fileno()).st_size != writer.total:
             fail('t1_export_size_mismatch')
-        os.fchmod(raw_fh.fileno(), 0o644)
+    if time.time() >= deadline:
+        timed_out()
     try:
-        st_target = os.stat(target_leaf, dir_fd=fd_cur, follow_symlinks=False)
-    except FileNotFoundError:
-        st_target = None
-    if st_target is not None and not stat.S_ISREG(st_target.st_mode):
-        fail('t1_export_target_not_regular')
-    os.replace(tmp_leaf, target_leaf, src_dir_fd=fd_cur, dst_dir_fd=fd_cur)
-    tmp_leaf = None
+        os.link(tmp_leaf, target_leaf, src_dir_fd=fd_cur, dst_dir_fd=fd_cur, follow_symlinks=False)
+    except FileExistsError:
+        fail('t1_export_target_exists')
+    signal.setitimer(signal.ITIMER_REAL, 0)
     print(json.dumps({
         'ok': True,
         'toolbox_path': archive_path,
@@ -342,6 +356,7 @@ except OSError:
 except Exception:
     fail('t1_export_unexpected_error')
 finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
     if proc is not None and proc.poll() is None:
         try:
             proc.kill()
@@ -366,8 +381,6 @@ def export_turn1_workspace_archive(
     task_container: str,
     workdir: str,
     archive_path: str,
-    *,
-    timeout_s: float = DEFAULT_T1_EXPORT_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Atomically export the untouched Turn-1 task workspace to toolbox /work/*.tar.gz."""
     validated_path = validate_t1_export_path(archive_path)
@@ -379,6 +392,8 @@ def export_turn1_workspace_archive(
         "bytes": None,
         "error": None,
     }
+    if toolbox != DEFAULT_TOOLBOX:
+        return {**base_receipt, "error": "t1_export_invalid_toolbox"}
     try:
         proc = _docker_exec_in_toolbox(
             toolbox,
@@ -387,31 +402,28 @@ def export_turn1_workspace_archive(
                 "task_container": task_container,
                 "workdir": workdir,
                 "archive_path": validated_path,
+                "deadline": time.time() + _T1_EXPORT_TIMEOUT_S,
             }),
-            timeout_s=timeout_s,
+            timeout_s=_T1_EXPORT_TIMEOUT_S + 10,
         )
     except subprocess.TimeoutExpired:
         return {**base_receipt, "error": "t1_export_timeout"}
     except (OSError, subprocess.SubprocessError):
         return {**base_receipt, "error": "t1_export_exec_failed"}
 
-    out = proc.stdout.strip()
-    payload: dict[str, Any] | None = None
-    if out:
-        try:
-            candidate = json.loads(out.splitlines()[-1])
-            if isinstance(candidate, dict):
-                payload = candidate
-        except ValueError:
-            payload = None
+    try:
+        candidate = json.loads(proc.stdout)
+    except ValueError:
+        candidate = None
+    payload = candidate if isinstance(candidate, dict) else None
 
     if proc.returncode != 0 or payload is None or payload.get("ok") is not True:
         raw_err = payload.get("error") if isinstance(payload, dict) else None
-        err = (
-            raw_err
-            if isinstance(raw_err, str) and _T1_EXPORT_ERROR_RE.fullmatch(raw_err)
-            else f"t1_export_rc_{proc.returncode}"
-        )
+        err = "t1_export_invalid_receipt"
+        if isinstance(raw_err, str) and _T1_EXPORT_ERROR_RE.fullmatch(raw_err):
+            err = raw_err
+        elif proc.returncode:
+            err = f"t1_export_rc_{proc.returncode}"
         return {**base_receipt, "error": err}
 
     sha256 = payload.get("sha256")
@@ -2354,11 +2366,18 @@ def _run_acp_episode(
                     elif full_workspace_mode and _assistant_summary(turn1_events) != turn1_reply:
                         trigger_bool, trigger_reason = False, "turn1_reply_changed"
                 if trigger_bool:
-                    manifest_block = (
-                        ""
-                        if full_workspace_mode
-                        else wm._format_manifest_section(interlude_manifest)
-                    )
+                    if cc_evg_mode:
+                        assert cc_evg_before is not None
+                        t2_prompt = cc_evg.build_cc_evg_repair_prompt(
+                            cc_evg_before["failed_assertions"]
+                        )
+                    elif d_evg_mode:
+                        assert interlude_d_evg is not None
+                        t2_prompt = d_evg.build_d_evg_repair_prompt(
+                            interlude_d_evg["repair_findings"]
+                        )
+                    else:
+                        manifest_block = wm._format_manifest_section(interlude_manifest)
                     t2_start = time.monotonic()
                     time_left = t_end - t2_start
                     trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
@@ -2371,17 +2390,7 @@ def _run_acp_episode(
                         trigger_bool, trigger_reason = False, "insufficient_verification_budget"
                 if trigger_bool:
                     turn2_sub_deadline_s = int(remaining)
-                    if cc_evg_mode:
-                        assert cc_evg_before is not None
-                        t2_prompt = cc_evg.build_cc_evg_repair_prompt(
-                            cc_evg_before["failed_assertions"]
-                        )
-                    elif d_evg_mode:
-                        assert interlude_d_evg is not None
-                        t2_prompt = d_evg.build_d_evg_repair_prompt(
-                            interlude_d_evg["repair_findings"]
-                        )
-                    else:
+                    if not full_workspace_mode:
                         t2_prompt = wm.build_verification_prompt(
                             manifest_block, turn2_sub_deadline_s
                         )
@@ -2837,6 +2846,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     turn1, turn2 = receipt["turn1"], receipt["turn2"]
     post = receipt["post_turn2"]
+    t1_export = receipt["t1_export"]
     print(json.dumps({
         "session_id": receipt["session_id"],
         "mode": receipt["mode"],
@@ -2851,10 +2861,11 @@ def main(argv: list[str] | None = None) -> int:
         "added_token_cost_pct": receipt["telemetry"]["added_token_cost_pct"],
         "rollback_attempted": post["rollback_attempted"],
         "rollback_applied": post["rollback_applied"],
-        "t1_export": receipt["t1_export"],
+        "t1_export": t1_export,
     }, indent=2))
     ok = legacy_route_verified and turn1["status"] == "ok"
-    return 0 if ok and (post["validated"] or post["rollback_applied"]) else 1
+    export_ok = not t1_export["requested"] or t1_export["ok"]
+    return 0 if ok and export_ok and (post["validated"] or post["rollback_applied"]) else 1
 
 
 if __name__ == "__main__":

@@ -110,15 +110,17 @@ under `files/`.
 Pass `--export-t1-archive <toolbox-path>` (or `export_t1_archive=` to
 `run_acp_episode`) to archive the untouched Turn-1 task workspace atomically
 inside the `ple-practice` toolbox before any interlude check or Turn-2 repair
-runs. Paths must be absolute POSIX paths strictly under `/work/` with no `..`
-traversal, whitespace, NUL bytes, or shell metacharacters, so gated task data
-never leaves `/work/`.
+runs. Paths must be absolute POSIX paths strictly under `/work/` with no `.`
+or `..` components, whitespace, NUL bytes, or shell metacharacters. `/work`
+and its destination directories must be on the toolbox root filesystem, not
+symlinks or mounts. New directories and archives are owner-only, and existing
+destinations are never overwritten.
 
 Export runs unconditionally after a clean, route-verified Turn 1 regardless of
 `--mode` or whether Turn 2 triggers, passes, or rolls back. Episode output JSON
 records `t1_export` (`requested`, `ok`, `toolbox_path`, `sha256`, `bytes`,
 `error`), and `cleanup_container_snapshot` never deletes the exported archive.
-If a requested export fails, the driver fails closed and skips Turn 2
+If a requested export fails, the CLI exits nonzero and the driver skips Turn 2
 (`trigger_reason: "t1_export_failed"`) so the unexported Turn-1 workspace is
 never overwritten.
 

@@ -30,6 +30,7 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -1678,7 +1679,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 mode=mode,
                 model="m1",
                 effort="medium",
-                toolbox="tb",
+                toolbox=acp_driver.DEFAULT_TOOLBOX,
                 wall_clock_cap_s=wall_clock_cap_s,
                 sub_deadline_cap_s=300.0,
                 cancel_margin_s=10.0,
@@ -2001,43 +2002,52 @@ exec(compile(script, '<container-check>', 'exec'),
             self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_time_left")
             self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
 
-        # 2. Pre-Turn-2 re-check refuses Turn 2 when time drops below 180 s after snapshot
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            ws, target = root / "work", root / "ctmp"
-            ws.mkdir()
-            target.mkdir()
-            orig_out = b'{"total": 10}\n'
-            now = [1000.0]
+        for delay_at in ("snapshot", "repair_prompt"):
+            with self.subTest(delay_at=delay_at), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                orig_out = b'{"total": 10}\n'
+                now = [1000.0]
 
-            def _t1():
-                (ws / "output").mkdir(exist_ok=True)
-                (ws / "output" / "result.json").write_bytes(orig_out)
+                def _t1():
+                    (ws / "output").mkdir(exist_ok=True)
+                    (ws / "output" / "result.json").write_bytes(orig_out)
 
-            def _advance_clock_on_snapshot():
-                # wall_clock_cap_s=300 -> t_end=1300; advance to 1150 so time_left=150 < 180
-                now[0] = 1150.0
+                def _advance_clock():
+                    now[0] = 1121.0
 
-            clock = Mock(wraps=acp_driver.time)
-            clock.monotonic.side_effect = lambda: now[0]
-            with patch.object(acp_driver, "time", clock):
-                receipt, prompts, _sessions = self._run_fake_acp_episode(
-                    ws, target,
-                    mode="cc_evg",
-                    prompt="Write total=42 in output/result.json",
-                    turn1_reply="Done.",
-                    verifier_reply=_result_total_verifier_payload(42),
-                    on_turn1=_t1,
-                    on_turn2=lambda: self.fail("Pre-Turn-2 re-check must block Turn 2"),
-                    on_snapshot=_advance_clock_on_snapshot,
-                    wall_clock_cap_s=300.0,
+                build_prompt = cc_evg.build_cc_evg_repair_prompt
+
+                def _build_prompt(findings):
+                    _advance_clock()
+                    return build_prompt(findings)
+
+                clock = Mock(wraps=acp_driver.time)
+                clock.monotonic.side_effect = lambda: now[0]
+                prompt_patch = (
+                    patch.object(cc_evg, "build_cc_evg_repair_prompt", side_effect=_build_prompt)
+                    if delay_at == "repair_prompt" else nullcontext()
                 )
-            self.assertEqual(len(prompts), 2)
-            self.assertFalse(receipt["turn2"]["executed"])
-            self.assertFalse(receipt["interlude"]["trigger_fired"])
-            self.assertTrue(receipt["interlude"]["trigger_reason"].startswith("insufficient_time_left:"))
-            self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_time_left")
-            self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
+                with patch.object(acp_driver, "time", clock), prompt_patch:
+                    receipt, prompts, _sessions = self._run_fake_acp_episode(
+                        ws, target,
+                        mode="cc_evg",
+                        prompt="Write total=42 in output/result.json",
+                        turn1_reply="Done.",
+                        verifier_reply=_result_total_verifier_payload(42),
+                        on_turn1=_t1,
+                        on_turn2=lambda: self.fail("Pre-Turn-2 re-check must block Turn 2"),
+                        on_snapshot=_advance_clock if delay_at == "snapshot" else None,
+                        wall_clock_cap_s=300.0,
+                    )
+                self.assertEqual(len(prompts), 2)
+                self.assertFalse(receipt["turn2"]["executed"])
+                self.assertFalse(receipt["interlude"]["trigger_fired"])
+                self.assertEqual(receipt["interlude"]["trigger_reason"], "insufficient_time_left:179.0s")
+                self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_time_left")
+                self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
 
     def test_export_t1_archive_path_validation_and_cli_parsing(self) -> None:
         valid_paths = (
@@ -2092,7 +2102,7 @@ exec(compile(script, '<container-check>', 'exec'),
 
     def _fake_toolbox_exporter(self, fake_work_root: Path):
         def _exec(toolbox, argv, *, stdin_text=None, timeout_s=120.0):
-            self.assertEqual(toolbox, "tb")
+            self.assertEqual(toolbox, "ple-practice")
             self.assertEqual(argv[:3], ["python3", "-I", "-c"])
             payload = json.loads(stdin_text or "{}")
             archive_path = payload["archive_path"]
@@ -2289,15 +2299,31 @@ exec(compile(script, '<container-check>', 'exec'),
             })
             self.assertNotIn("sensitive stderr", json.dumps(receipt))
             self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("Control task.", encoding="utf-8")
+            with patch.object(acp_driver, "_run_acp_episode", return_value=(receipt, True)), \
+                    patch.object(sys, "stdout", new_callable=io.StringIO) as stdout:
+                rc = acp_driver.main([
+                    "--task-container", "tc-1", "--prompt-file", str(prompt_file),
+                    "--export-t1-archive", archive_posix,
+                ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(stdout.getvalue())["t1_export"], receipt["t1_export"])
 
     def test_export_turn1_workspace_archive_error_and_receipt_validation(self) -> None:
         path = "/work/w20/t1_exports/edge.tar.gz"
+        export = partial(acp_driver.export_turn1_workspace_archive, "ple-practice", "tc-1", "/app", path)
+        with patch.object(acp_driver, "_docker_exec_in_toolbox") as docker_exec:
+            res = acp_driver.export_turn1_workspace_archive("other-toolbox", "tc-1", "/app", path)
+        docker_exec.assert_not_called()
+        self.assertEqual(res["error"], "t1_export_invalid_toolbox")
+
         with patch.object(
             acp_driver,
             "_docker_exec_in_toolbox",
             side_effect=subprocess.TimeoutExpired(["docker", "exec"], 120.0),
         ):
-            res = acp_driver.export_turn1_workspace_archive("tb", "tc-1", "/app", path)
+            res = export()
         self.assertEqual(res["error"], "t1_export_timeout")
         self.assertFalse(res["ok"])
 
@@ -2307,15 +2333,110 @@ exec(compile(script, '<container-check>', 'exec'),
             {"ok": True, "toolbox_path": path, "sha256": "a" * 64, "bytes": 0},
             {"ok": True, "toolbox_path": path, "sha256": "a" * 64, "bytes": True},
         )
-        for payload in bad_payloads:
-            with self.subTest(payload=payload), patch.object(
+        valid = json.dumps({"ok": True, "toolbox_path": path, "sha256": "a" * 64, "bytes": 10})
+        bad_frames = [json.dumps(payload) for payload in bad_payloads] + [
+            f"unexpected stdout\n{valid}", f"{valid}\n{valid}",
+        ]
+        for frame in bad_frames:
+            with self.subTest(frame=frame), patch.object(
                 acp_driver,
                 "_docker_exec_in_toolbox",
-                return_value=subprocess.CompletedProcess(["docker"], 0, stdout=json.dumps(payload), stderr=""),
+                return_value=subprocess.CompletedProcess(["docker"], 0, stdout=frame, stderr=""),
             ):
-                res = acp_driver.export_turn1_workspace_archive("tb", "tc-1", "/app", path)
+                res = export()
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["error"], "t1_export_invalid_receipt")
+
+    @unittest.skipUnless(sys.platform == "linux", "publisher uses Linux fdinfo and dir_fd")
+    def test_toolbox_publisher_archive_and_destination_guards(self) -> None:
+        content = b"Turn-1 deliverable"
+        tar_bytes = io.BytesIO()
+        with tarfile.open(fileobj=tar_bytes, mode="w") as tf:
+            item = tarfile.TarInfo("result.txt")
+            item.size = len(content)
+            tf.addfile(item, io.BytesIO(content))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (work / "symlink").symlink_to(outside, target_is_directory=True)
+            (work / "mounted").mkdir()
+            dest = work / "new" / "t1.tar.gz"
+            real_open = os.open
+            now = acp_driver.time.time()
+            deadline = now + 60
+
+            def open_at_test_root(path, *args, **kwargs):
+                return real_open(root if path == "/" else path, *args, **kwargs)
+
+            def fdinfo(path, *args, **kwargs):
+                fd = Path(path).name
+                if Path(os.readlink(f"/proc/self/fd/{fd}")) == work / "mounted":
+                    return io.StringIO("mnt_id:\t-1\n")
+                return open(path, *args, **kwargs)
+
+            def publish(path, *, race=False, expire=False):
+                def copy(argv, *, stdout, stderr):
+                    self.assertEqual(argv, ["docker", "cp", "task:/app/.", "-"])
+                    if race:
+                        dest.write_bytes(b"racing archive")
+                    if expire:
+                        clock.return_value = deadline
+                    return Mock(stdout=io.BytesIO(tar_bytes.getvalue()), wait=Mock(return_value=0),
+                                poll=Mock(return_value=0))
+
+                stdin = io.StringIO(json.dumps({
+                    "task_container": "task", "workdir": "/app",
+                    "archive_path": path, "deadline": deadline,
+                }))
+                stdout = io.StringIO()
+                handler = signal.getsignal(signal.SIGALRM)
+                try:
+                    with patch.object(os, "open", side_effect=open_at_test_root), \
+                            patch.object(acp_driver.time, "time", return_value=now) as clock, \
+                            patch.object(subprocess, "Popen", side_effect=copy) as popen, \
+                            patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", stdout):
+                        try:
+                            exec(acp_driver._EXPORT_T1_ARCHIVE_SCRIPT, {"open": fdinfo})
+                        except SystemExit as exc:
+                            self.assertEqual(exc.code, 1)
+                finally:
+                    signal.signal(signal.SIGALRM, handler)
+                return json.loads(stdout.getvalue()), popen.call_count
+
+            archive = "/work/new/t1.tar.gz"
+            result, copies = publish(archive)
+            self.assertEqual(copies, 1)
+            data = dest.read_bytes()
+            self.assertEqual(result, {
+                "ok": True, "toolbox_path": archive,
+                "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            })
+            with tarfile.open(dest, "r:gz") as tf:
+                self.assertEqual(tf.extractfile("result.txt").read(), content)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(dest.parent.stat().st_mode), 0o700)
+
+            for path, error in (
+                (archive, "t1_export_target_exists"),
+                ("/work/symlink/sub/t1.tar.gz", "t1_export_os_error"),
+                ("/work/mounted/sub/t1.tar.gz", "t1_export_path_escape"),
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(publish(path), ({"ok": False, "error": error}, 0))
+            self.assertEqual(dest.read_bytes(), data)
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(list((work / "mounted").iterdir()), [])
+
+            dest.unlink()
+            self.assertEqual(publish(archive, expire=True), ({"ok": False, "error": "t1_export_timeout"}, 1))
+            self.assertEqual(list(dest.parent.iterdir()), [])
+            self.assertEqual(publish(archive, race=True), ({"ok": False, "error": "t1_export_target_exists"}, 1))
+            self.assertEqual(dest.read_bytes(), b"racing archive")
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
 
 
 if __name__ == "__main__":
