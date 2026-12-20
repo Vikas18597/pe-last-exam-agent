@@ -547,7 +547,7 @@ def _run_container_check(
     if deadline is not None:
         timeout_s = _time_budget(deadline, timeout_s)
     if action == "cc_evg_run":
-        payload["run_budget_s"] = timeout_s - cc_evg.SCRIPT_CLEANUP_S - 1
+        payload["run_budget_s"] = timeout_s - cc_evg.SCRIPT_EXEC_RESERVE_S
         if payload["run_budget_s"] <= 0:
             raise TimeoutError("Verifier cleanup would exceed the deadline")
     return _docker_exec_in_task(
@@ -1045,7 +1045,7 @@ class ACPClient:
 
         with self._write_lock:
             if self._stdin_closed:
-                return self._shutdown_exit_code
+                return self.proc.poll() if deadline is None else self._shutdown_exit_code
             self._stdin_closed = True
             self._fail_transport("ACP client closed")
             try:
@@ -1068,7 +1068,9 @@ class ACPClient:
                             capture_output=True,
                             timeout=remaining(10),
                         )
-                    if self.proc.poll() is None:
+                    if (deadline is None and os.name != "nt") or (
+                        deadline is not None and self.proc.poll() is None
+                    ):
                         self.proc.kill()
                     rc = self.proc.wait(timeout=remaining(5))
                 except Exception:
@@ -1077,7 +1079,7 @@ class ACPClient:
             return None
         self._stdout_thread.join(timeout=remaining(2.0))
         self._stderr_thread.join(timeout=remaining(2.0))
-        if self._stdout_thread.is_alive() or self._stderr_thread.is_alive():
+        if deadline is not None and (self._stdout_thread.is_alive() or self._stderr_thread.is_alive()):
             return None
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
@@ -1904,9 +1906,10 @@ def _run_acp_episode(
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
                 if cc_evg_mode:
+                    verifier_deadline = cc_deadline - cc_evg.SCRIPT_EXEC_RESERVE_S
                     turn1_reply = _assistant_summary(turn1_events)
                     cold_ctx = run_container_cc_evg_context(
-                        toolbox, task_container, workdir, host_backup=host_backup, deadline=cc_deadline,
+                        toolbox, task_container, workdir, host_backup=host_backup, deadline=verifier_deadline,
                     )
                     if not cold_ctx.get("ok"):
                         cc_evg_status = "INCONCLUSIVE"
@@ -1925,7 +1928,7 @@ def _run_acp_episode(
                                 [*common_cmd, "--available-tools="], cold_cwd,
                                 sanitized_copilot_env(token, cold_home, gh_config_dir),
                                 init_params, cold_prompt, solver_session=session_id, model=model,
-                                deadline=cc_deadline, prompt_cap=sub_deadline_cap_s,
+                                deadline=verifier_deadline, prompt_cap=sub_deadline_cap_s,
                             )
                         except TimeoutError:
                             cc_evg_reason = "verifier_timeout"

@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-4 CC-EVG rollback and relay fixes).**
+**Last updated: 2026-12-20 (Wave 20 PR-4 CC-EVG scope and deadline fixes).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -33,7 +33,8 @@ Issues; each work item below becomes one Issue when it starts.
   merged), **PR-3** (opt-in [D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
   for Stage-2 and [local ACP](../tools/acp/README.md#default-off-turn-2-posture)),
   and **PR-4** (opt-in [CC-EVG cold-context executable verifier](competition-notes.md#cold-context-executable-verifier-cc-evg)
-  wired into both Stage-2 and local ACP behind default-OFF flags).
+  wired into both Stage-2 and local ACP behind default-OFF flags, with the
+  same `.git` exclusion as D-EVG rollback).
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
@@ -459,3 +460,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-20: Wave 20 PR-4 review closed gaps in
   [workspace restoration and Stage-2 transport](competition-notes.md#cold-context-executable-verifier-cc-evg)
   and tightened [ACP shutdown and repair timing](../tools/acp/README.md#default-off-turn-2-posture).
+- 2026-12-20: Wave 20 PR-4 review aligned verifier and rollback scope, resolved
+  Stage-2's default cwd to a guarded root, preserved legacy ACP shutdown, and
+  reserved script and cleanup time before cold dispatch in both runtimes.

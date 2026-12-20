@@ -384,7 +384,8 @@ class Agent:
         now = asyncio.get_running_loop().time()
         left = self.session.time_left()
         deadline = None if left is None else now + left - self.settings.wrap_up_sec
-        if deadline is not None and deadline <= now:
+        verifier_deadline = None if deadline is None else deadline - cc_evg.SCRIPT_EXEC_RESERVE_S
+        if verifier_deadline is not None and verifier_deadline <= now:
             receipt = cc_evg.format_cc_evg_receipt(
                 status="SKIPPED",
                 reason="repair_budget_unavailable",
@@ -395,7 +396,7 @@ class Agent:
             return final
 
         cold_ctx = await self.gate_bridge.collect_cold_context(
-            self.session, deadline=deadline,
+            self.session, deadline=verifier_deadline,
         )
         if not cold_ctx.get("ok"):
             receipt = cc_evg.format_cc_evg_receipt(
@@ -418,9 +419,9 @@ class Agent:
             tools=[],
         )
         try:
-            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            if verifier_deadline is not None and asyncio.get_running_loop().time() >= verifier_deadline:
                 raise TimeoutError()
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout_at(verifier_deadline):
                 reply = await self._call_cancelable(cold_request, wrap_up=False)
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
@@ -569,7 +570,7 @@ class Agent:
                 snap.get("ok")
                 and (
                     not d_evg.captured_generation_matches(d_evg_before, snap["files"])
-                    or before["workspace_generation"] != await self.gate_bridge._workspace_inventory(
+                    or before["workspace_generation"] != await self.gate_bridge.cc_evg_workspace_inventory(
                         self.session, roots=roots, deadline=deadline,
                     )
                 )
@@ -655,7 +656,7 @@ class Agent:
                     self.session, snap, checked_files, deadline=deadline,
                 ):
                     reason, accepted = "pre_existing_input_changed", False
-                if accepted and after["workspace_generation"] != await self.gate_bridge._workspace_inventory(
+                if accepted and after["workspace_generation"] != await self.gate_bridge.cc_evg_workspace_inventory(
                     self.session, roots=roots, deadline=deadline,
                 ):
                     reason, accepted = "verdict_generation_mismatch", False

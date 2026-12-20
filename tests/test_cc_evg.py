@@ -696,6 +696,35 @@ class CCEvgCoreUnitTests(unittest.TestCase):
                     self.assertFalse(os.path.lexists(absent))
                     self.assertEqual((workspace / "original.txt").read_bytes(), b"original")
 
+    def test_verifier_generation_and_restore_exclude_git_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            report = workspace / "report.txt"
+            report.write_bytes(b"original")
+            git = workspace / ".git"
+            git.mkdir()
+            index = git / "index"
+            index.write_bytes(b"old index")
+            nested = workspace / "nested"
+            nested.mkdir()
+            generation = cc_evg.workspace_generation([workspace])
+
+            index.write_bytes(b"new index")
+            git_file = nested / ".git"
+            git_file.write_bytes(b"gitdir: elsewhere\n")
+            self.assertEqual(cc_evg.workspace_generation([workspace]), generation)
+
+            verdict = cc_evg.run_verification_script(
+                "from pathlib import Path\n"
+                "Path('report.txt').write_bytes(b'mutated')\n",
+                [{"id": "check"}], [workspace],
+            )
+            self.assertEqual(verdict["status"], "INCONCLUSIVE", verdict)
+            self.assertEqual(verdict["reason"], "workspace_mutated_by_verifier")
+            self.assertEqual(report.read_bytes(), b"original")
+            self.assertEqual(index.read_bytes(), b"new index")
+            self.assertEqual(git_file.read_bytes(), b"gitdir: elsewhere\n")
+
     def test_verifier_rolls_back_readonly_file_replacement_and_creation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp).resolve()
@@ -913,8 +942,10 @@ class ServePyCCEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
         env: dict[str, str],
         instruction: str = "Compute total=42 in output/result.json",
         budget_sec: float = 600.0,
+        evaluator: _WorkspaceMockEvaluator | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
-        evaluator = _WorkspaceMockEvaluator(workspace)
+        if evaluator is None:
+            evaluator = _WorkspaceMockEvaluator(workspace)
         gate = PreExitGateBridge()
         records: list[str] = []
 
@@ -1011,6 +1042,50 @@ class ServePyCCEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verdict["passed_assertions"], rows[1:])
         self.assertEqual(verdict["failed_assertions"], rows[:1])
         self.assertEqual((verdict["passed_count"], verdict["failed_count"]), (24, 1))
+
+    async def test_stage2_protocol_root_uses_guarded_filesystem_for_both_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            evaluator = _WorkspaceMockEvaluator(workspace, workdir="/filesystem")
+            evaluator.workdir = "/"
+            orig = base64.b64encode(b'{"total": 9}').decode()
+            fixed = base64.b64encode(b'{"total": 42}').decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /filesystem/output/result.json {orig}"})]),
+                make_text_reply("Original answer."),
+                make_text_reply(_result_total_verifier_payload()),
+                make_tool_reply([("c2", "bash", {"command": f"WRITE_B64 /filesystem/output/result.json {fixed}"})]),
+                make_text_reply("Repaired answer."),
+            ])
+
+            done, logs = await self._run_episode(
+                workspace, client, env={"HARNESS_CC_EVG": "true"}, evaluator=evaluator,
+            )
+
+            self.assertEqual(len(client.requests), 5)
+            self.assertEqual(done["final_message"], "Repaired answer.")
+            self.assertEqual((workspace / "output" / "result.json").read_bytes(), b'{"total": 42}')
+            self.assertTrue(any("cc_evg:" in line and "accepted=true" in line for line in logs), logs)
+
+    async def test_stage2_skips_cold_request_without_script_cleanup_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            good = base64.b64encode(b'{"total": 42}').decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {good}"})]),
+                make_text_reply("Original answer."),
+                make_text_reply(_result_total_verifier_payload()),
+            ])
+            with patch.object(taskbridge.Session, "time_left", return_value=Settings().wrap_up_sec + 8):
+                done, logs = await self._run_episode(
+                    workspace, client, env={"HARNESS_CC_EVG": "true"},
+                )
+
+            self.assertEqual(len(client.requests), 2)
+            self.assertEqual(done["final_message"], "Original answer.")
+            self.assertTrue(any(
+                "cc_evg:" in line and "reason=repair_budget_unavailable" in line for line in logs
+            ), logs)
 
     async def test_fail_closed_inconclusive_matrix_triggers_zero_repairs(self) -> None:
         scenarios = [
@@ -1328,23 +1403,27 @@ class ServePyCCEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AcpDriverCCEvgTests(unittest.TestCase):
-    def test_acp_close_requires_process_exit_and_both_readers(self) -> None:
-        for stdout_alive, stderr_alive in ((True, False), (False, True), (False, False)):
-            with self.subTest(stdout_alive=stdout_alive, stderr_alive=stderr_alive):
-                proc = Mock(stdin=io.StringIO(), stdout=io.StringIO(), stderr=io.StringIO())
-                proc.wait.return_value = proc.poll.return_value = 0
-                stdout_thread, stderr_thread = Mock(), Mock()
-                stdout_thread.is_alive.return_value = stdout_alive
-                stderr_thread.is_alive.return_value = stderr_alive
-                with (
-                    patch.object(acp_driver.subprocess, "Popen", return_value=proc),
-                    patch.object(acp_driver.threading, "Thread", side_effect=[stdout_thread, stderr_thread]),
-                ):
-                    client = acp_driver.ACPClient(["mock-acp"], cwd=".", env={})
-                expected_exit_code = None if stdout_alive or stderr_alive else 0
-                self.assertEqual(client.close(timeout_s=0.1), expected_exit_code)
-                self.assertTrue(proc.stdin.closed)
-                self.assertEqual(client.close(timeout_s=0.1), expected_exit_code)
+    def test_only_bounded_acp_close_requires_both_readers_to_exit(self) -> None:
+        for close_options in ({}, {"timeout_s": 0.1}):
+            for stdout_alive, stderr_alive in ((True, False), (False, True), (False, False)):
+                with self.subTest(close_options=close_options, stdout_alive=stdout_alive, stderr_alive=stderr_alive):
+                    proc = Mock(stdin=io.StringIO(), stdout=io.StringIO(), stderr=io.StringIO())
+                    proc.wait.return_value = proc.poll.return_value = 0
+                    stdout_thread, stderr_thread = Mock(), Mock()
+                    stdout_thread.is_alive.return_value = stdout_alive
+                    stderr_thread.is_alive.return_value = stderr_alive
+                    with (
+                        patch.object(acp_driver.subprocess, "Popen", return_value=proc),
+                        patch.object(acp_driver.threading, "Thread", side_effect=[stdout_thread, stderr_thread]),
+                    ):
+                        client = acp_driver.ACPClient(["mock-acp"], cwd=".", env={})
+                    confirmed = not close_options or not (stdout_alive or stderr_alive)
+                    expected_exit_code = 0 if confirmed else None
+                    self.assertEqual(client.close(**close_options), expected_exit_code)
+                    self.assertTrue(proc.stdin.closed)
+                    self.assertEqual(proc.stdout.closed, confirmed)
+                    self.assertEqual(proc.stderr.closed, confirmed)
+                    self.assertEqual(client.close(**close_options), expected_exit_code)
 
     def _container_exec(self, temp_dir: Path):
         wrapper = """
@@ -1781,20 +1860,28 @@ exec(compile(script, '<container-check>', 'exec'),
                     self.assertEqual(result.read_bytes(), b'{"total": 9}')
                 self.assertEqual(receipt["cc_evg"]["reason"], "verdict_generation_mismatch")
 
-    def test_acp_with_no_cleanup_margin_does_not_dispatch_cold_verifier(self) -> None:
+    def test_acp_skips_cold_request_without_script_and_shutdown_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             ws, target = root / "work", root / "ctmp"
             ws.mkdir()
             target.mkdir()
-            receipt, prompts, sessions = self._run_fake_acp_episode(
-                ws, target, mode="cc_evg_shadow", prompt="Check task.",
-                turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(),
-                wall_clock_cap_s=8,
-            )
+            with (
+                patch.object(acp_driver, "time", Mock(wraps=acp_driver.time)) as clock,
+                patch.object(acp_driver, "run_container_cc_evg_context", return_value={
+                    "ok": True, "inventory": [], "excerpts": {},
+                }),
+            ):
+                clock.monotonic.return_value = 100.0
+                receipt, prompts, sessions = self._run_fake_acp_episode(
+                    ws, target, mode="cc_evg_shadow", prompt="Check task.",
+                    turn1_reply="Done.", verifier_reply=_result_total_verifier_payload(),
+                    wall_clock_cap_s=38,
+                )
             self.assertEqual(len(prompts), 1)
             self.assertEqual(sessions, ["sess-1"])
             self.assertEqual(receipt["cc_evg"]["status"], "INCONCLUSIVE")
+            self.assertEqual(receipt["cc_evg"]["reason"], "verifier_timeout")
 
     def test_acp_cc_evg_inconclusive_and_control_mode_unaffected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

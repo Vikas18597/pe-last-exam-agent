@@ -107,7 +107,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)
-  (including `D-EVG` and snapshot-guarded `CC-EVG`) in the submission manifest.
+  (including `D-EVG` and deadline-bounded, snapshot-guarded `CC-EVG`) in the
+  submission manifest.
 - Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See

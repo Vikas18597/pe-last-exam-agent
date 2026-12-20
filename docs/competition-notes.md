@@ -404,9 +404,12 @@ library and reuses [`harness/snapshot.py`](../harness/snapshot.py) and
    (Windows: Job Object) before checking hashes and uses the
    [snapshot restore primitives](../harness/snapshot.py) to undo detected
    changes, even on timeout or crash. All configured roots are guarded,
-   including those that were absent before launch. The
+   including those that were absent before launch. Generation checks and
+   restoration exclude `.git`, matching the D-EVG rollback scope. The
    [Stage-2 relay](../harness/gate_bridge.py) sends only checklist IDs and
-   carries each result once to preserve bounded Unicode details. Incomplete
+   carries each result once to preserve bounded Unicode details. When the task
+   uses the protocol default cwd `/`, the verifier runs in `/app` if it exists,
+   otherwise in the first existing guarded root. Incomplete
    restoration is reported separately. The guard covers the captured
    workspace; it is not an OS sandbox. A nonzero exit never certifies a verdict.
 3. **Frozen-script monotonic comparison & rollback:** When `status == "FAIL"`
@@ -420,9 +423,9 @@ library and reuses [`harness/snapshot.py`](../harness/snapshot.py) and
    decreased, no new D-EVG defects were introduced, pre-existing inputs remain
    unchanged, and the script, D-EVG inspection and snapshot or acceptance
    agree on the workspace generation. Incomplete D-EVG evidence does not
-   qualify. Both runtimes reserve time for rollback before they dispatch the
-   cold verifier. A rejected repair restores the pre-repair summary and
-   attempts byte-exact rollback.
+   qualify. Both runtimes reserve time for script execution and cleanup before
+   they dispatch the cold verifier. A rejected repair restores the pre-repair
+   summary and attempts byte-exact rollback.
 4. **Privacy-safe receipts:** Logs and ACP receipts record only status, reason
    code, counts, checklist positions, script hash, and shadow/repair/rollback
    flags — never verifier-generated labels, raw task prompts, solver text, or

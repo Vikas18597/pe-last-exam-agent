@@ -61,6 +61,8 @@ by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
   and Python script only after shutdown confirms zero tool calls and CHK-2
   checks the finalized model evidence. The script runs inside the task
   container with a bounded timeout, sanitized environment, and snapshot guard.
+  The driver reserves execution and cleanup time before it sends the cold
+  prompt. The guard excludes `.git`, like the repair snapshot and rollback.
   `--mode cc_evg_shadow` records the privacy-safe `cc_evg` receipt
   and exits with zero repair. `--mode cc_evg` triggers at most one bounded
   Turn-2 repair on the original warm solver session when executable assertions
@@ -68,7 +70,8 @@ by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
   confirmed ACP shutdown, it re-runs the exact frozen verification script plus
   D-EVG regression, pre-existing-input, and generation checks, rolling back
   byte-for-byte via `harness/snapshot.py` on rejection or error. An unconfirmed
-  shutdown prevents both validation and rollback. Verifier session telemetry is
+  bounded shutdown prevents both validation and rollback in CC-EVG modes
+  without changing legacy shutdown behavior. Verifier session telemetry is
   recorded in `telemetry.verifier_telemetry`,
   `telemetry.episode_totals_including_verifier`, and `cc_evg.verifier_telemetry`,
   and its served model is included in `CHK-2` route verification.

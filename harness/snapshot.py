@@ -201,13 +201,12 @@ def _with_directory_access(directory, operation, *args, **kwargs):
         return operation(*args, **kwargs)
 
 
-def _inventory_children(directory, include_git=False):
+def _inventory_children(directory):
     with _parent_directory(directory / ".inventory") as (_, fd):
         if fd is not None:
             os.stat(".", dir_fd=fd)
         names = os.listdir(directory if fd is None else fd)
-    return [directory / name for name in sorted(names)
-            if include_git or os.path.normcase(name) != ".git"]
+    return [directory / name for name in sorted(names) if os.path.normcase(name) != ".git"]
 
 
 def _is_directory_record(entry: str) -> bool:
@@ -410,7 +409,6 @@ def _match_root_and_check_regular(
 
 def _walk_inventory(
     root: Path, *, failures: list[str] | None = None, recover: bool = False,
-    include_git: bool = False,
 ) -> dict[str, tuple[str, tuple[int, ...]]]:
     """Returns the workspace inventory (excluding .git) without following links."""
     root_stat, root_kind = _entry_metadata(root)
@@ -422,8 +420,8 @@ def _walk_inventory(
             _check_parents(current)
             if _entry_kind(current) != "directory":
                 raise ValueError("workspace directory changed during inventory")
-            children = (_with_directory_access(current, _inventory_children, current, include_git)
-                        if recover else _inventory_children(current, include_git))
+            children = (_with_directory_access(current, _inventory_children, current)
+                        if recover else _inventory_children(current))
         except OSError:
             if failures is None:
                 raise
@@ -456,7 +454,7 @@ def restore_local_workspace(root: Path, entries, files) -> None:
         if not _is_directory_record(kind):
             _with_directory_access(root.parent, _remove_entry, root, kind)
             return
-    current = _walk_inventory(root, recover=True, include_git=True)
+    current = _walk_inventory(root, recover=True)
     for rel in sorted(current, key=lambda path: len(Path(path).parts), reverse=True):
         kind = current[rel][0]
         original = entries.get(rel)

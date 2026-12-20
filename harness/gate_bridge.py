@@ -466,10 +466,14 @@ def verify_pre_exit_gate_hash() -> bytes:
     return data
 
 
+def _is_root_workdir(workdir: str) -> bool:
+    return posixpath.normpath(workdir) in ("/", "//")
+
+
 def _roots_for(workdir: str | None, *, strict: bool = False) -> tuple[str, ...]:
     roots = list(pre_exit_gate.DEFAULT_ROOTS)
     if workdir and workdir.startswith("/") and workdir not in ("/", *roots) and (
-        not strict or posixpath.normpath(workdir) != "/"
+        not strict or not _is_root_workdir(workdir)
     ):
         roots.append(workdir)
     return tuple(roots)
@@ -982,6 +986,13 @@ class PreExitGateBridge:
         self._remaining(deadline, timeout_sec)
         return {path: (info[3], tuple(info[4])) for path, info in files.items()}
 
+    async def cc_evg_workspace_inventory(
+        self, session: Any, *, roots: list[str], deadline: float | None = None,
+    ) -> dict[str, tuple[str, tuple[int, ...]]]:
+        return cc_evg.generation_inventory(
+            await self._workspace_inventory(session, roots=roots, deadline=deadline)
+        )
+
     async def inspect_d_evg(
         self,
         session: Any,
@@ -1214,11 +1225,14 @@ class PreExitGateBridge:
                 ).decode("ascii")
                 for module in (snapshot, cc_evg)
             }
-            before_inv = await self._workspace_inventory(
+            before_inv = await self.cc_evg_workspace_inventory(
                 session, roots=canonical_roots, deadline=deadline,
             )
+            workdir = getattr(session, "workdir", None)
+            if workdir is not None and _is_root_workdir(workdir):
+                workdir = "/app" if "/app" in before_inv else None
             exec_budget = self._remaining(deadline, timeout_sec)
-            run_budget = exec_budget - cc_evg.SCRIPT_CLEANUP_S - 1
+            run_budget = exec_budget - cc_evg.SCRIPT_EXEC_RESERVE_S
             if run_budget <= 0:
                 return inconclusive("script_timeout")
             request = {
@@ -1226,7 +1240,7 @@ class PreExitGateBridge:
                 "script_zlib_b64": base64.b64encode(zlib.compress(script.encode("utf-8"), 9)).decode("ascii"),
                 "checklist_ids": [item["id"] for item in checklist],
                 "roots": canonical_roots,
-                "workdir": getattr(session, "workdir", None),
+                "workdir": workdir,
                 "timeout_s": timeout_sec,
                 "run_budget_s": run_budget,
             }
@@ -1243,7 +1257,7 @@ class PreExitGateBridge:
             payload["passed_assertions"] = [row for row in payload["results"] if row["passed"]]
             payload["failed_assertions"] = [row for row in payload["results"] if not row["passed"]]
             if payload["status"] in ("PASS", "FAIL"):
-                if payload["script_sha256"] != script_sha or before_inv != await self._workspace_inventory(
+                if payload["script_sha256"] != script_sha or before_inv != await self.cc_evg_workspace_inventory(
                     session, roots=canonical_roots, deadline=deadline,
                 ):
                     return inconclusive("verdict_generation_mismatch")

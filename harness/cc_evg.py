@@ -50,6 +50,7 @@ MAX_TOTAL_EXCERPT_BYTES = 24_000
 MAX_EXCERPT_FILES = 16
 DEFAULT_SCRIPT_TIMEOUT_S = 30.0
 SCRIPT_CLEANUP_S = 10.0
+SCRIPT_EXEC_RESERVE_S = SCRIPT_CLEANUP_S + 1
 MAX_SCRIPT_STDOUT_BYTES = 256 * 1024
 MAX_SCRIPT_STDERR_BYTES = 32 * 1024
 MAX_DETAIL_CHARS = 400
@@ -430,6 +431,15 @@ def sanitized_script_env(*, temp_dir: str) -> dict[str, str]:
     return env
 
 
+def generation_inventory(
+    entries: Mapping[str, tuple[str, tuple[int, ...]]],
+) -> dict[str, tuple[str, tuple[int, ...]]]:
+    return {
+        path: (kind, version[-3:] if snapshot._is_directory_record(kind) else version)
+        for path, (kind, version) in entries.items()
+    }
+
+
 def _guard_inventory(root):
     try:
         snapshot._workspace_root_path(root)
@@ -438,7 +448,7 @@ def _guard_inventory(root):
         return {}
     if not snapshot._is_directory_record(kind):
         raise ValueError("workspace root is not a regular directory")
-    return snapshot._walk_inventory(root, include_git=True)
+    return generation_inventory(snapshot._walk_inventory(root))
 
 
 def _scan_workspace(roots, *, capture=False, deadline=None):
