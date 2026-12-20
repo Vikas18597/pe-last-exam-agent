@@ -30,6 +30,7 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -1442,7 +1443,7 @@ exec(compile(script, '<container-check>', 'exec'),
      {'__name__': '__main__', '__builtins__': {**vars(builtins), '__import__': container_import}})
 """
 
-        def execute(_toolbox, _container, workdir, argv, *, stdin_text, timeout_s):
+        def execute(_toolbox, _container, workdir, argv, *, stdin_text=None, timeout_s=45):
             self.assertEqual(argv[:3], ["python3", "-I", "-c"])
             return subprocess.run(
                 [sys.executable, "-I", "-B", "-c", wrapper, str(temp_dir), *argv[3:]],
@@ -1532,11 +1533,20 @@ exec(compile(script, '<container-check>', 'exec'),
         wall_clock_cap_s: float = 3600.0,
         export_t1_archive: str | None = None,
         toolbox_exec=None,
+        turn1_route_records: tuple[str | None, str | None] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
         sent_prompts: list[tuple[str, str]] = []
         created_sessions: list[str] = []
         rc = self._readiness_fixture(target.parent)
         resolve_helper = acp_driver._resolve_helper_file
+        turn1_log = None
+
+        def append_model_record(log, model):
+            if model is not None:
+                with log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "session.usage_record", "data": {
+                        "modelMetrics": {model: {}},
+                    }}) + "\n")
 
         def resolve(name: str) -> Path:
             if name in ("task_container_mcp_v5.py", "readiness_check_v15a.py"):
@@ -1572,6 +1582,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 raise AssertionError(method)
 
             def send_prompt(self, session_id, text, *, timeout_s, cancel_grace_s=None):
+                nonlocal turn1_log
                 self._turn_counter += 1
                 sent_prompts.append((session_id, text))
                 if session_id == "sess-1" and len([s for s, _ in sent_prompts if s == "sess-1"]) == 1:
@@ -1611,6 +1622,10 @@ exec(compile(script, '<container-check>', 'exec'),
                     {"type": "assistant.message", "data": {"turnId": turn_id, "content": reply}},
                     {"type": "assistant.turn_end", "data": {"turnId": turn_id, "model": "m1"}},
                 ]
+                if turn1_route_records is not None and not self._cold and self._turn_counter == 1:
+                    turn1_log = ev_path
+                    for row in rows:
+                        row["data"].pop("model", None)
                 with ev_path.open("a", encoding="utf-8") as fh:
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
@@ -1635,6 +1650,8 @@ exec(compile(script, '<container-check>', 'exec'),
                 )
 
             def close(self, *, timeout_s=None):
+                if turn1_route_records is not None and not self._cold and not self._closed:
+                    append_model_record(turn1_log, turn1_route_records[1])
                 if self._verifier_log is not None and not self._closed:
                     with self._verifier_log.open("a", encoding="utf-8") as fh:
                         if late_verifier_model is not None:
@@ -1663,6 +1680,12 @@ exec(compile(script, '<container-check>', 'exec'),
             if toolbox_exec is not None
             else nullcontext()
         )
+        route_ctx = (
+            patch.object(acp_driver, "sleep", side_effect=lambda _: append_model_record(
+                turn1_log, turn1_route_records[0],
+            ))
+            if turn1_route_records is not None else nullcontext()
+        )
         with (
             patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
             patch.object(acp_driver, "_resolve_helper_file", side_effect=resolve),
@@ -1671,6 +1694,7 @@ exec(compile(script, '<container-check>', 'exec'),
             patch.object(acp_driver, "_docker_exec_in_task", side_effect=execute),
             patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(target.parent / "rollback")),
             toolbox_ctx,
+            route_ctx,
         ):
             receipt = acp_driver.run_acp_episode(
                 task_container="tc-1",
@@ -2269,7 +2293,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 return subprocess.CompletedProcess(
                     ["docker", "exec"],
                     1,
-                    stdout=json.dumps({"ok": False, "error": "t1_export_docker_cp_failed"}) + "\n",
+                    stdout=json.dumps({"ok": False, "error": "t1_export_source_failed"}) + "\n",
                     stderr="sensitive stderr must not leak",
                 )
 
@@ -2295,7 +2319,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 "toolbox_path": archive_posix,
                 "sha256": None,
                 "bytes": None,
-                "error": "t1_export_docker_cp_failed",
+                "error": "t1_export_source_failed",
             })
             self.assertNotIn("sensitive stderr", json.dumps(receipt))
             self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
@@ -2310,11 +2334,36 @@ exec(compile(script, '<container-check>', 'exec'),
             self.assertEqual(rc, 1)
             self.assertEqual(json.loads(stdout.getvalue())["t1_export"], receipt["t1_export"])
 
+    def test_export_and_receipt_share_turn1_route_cutoff(self) -> None:
+        for records, exported in ((("m1", "m2"), True), ((None, "m1"), False),
+                                  (("m2", "m1"), False)):
+            with self.subTest(records=records), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                fake_work = root / "toolbox"
+                receipt, _, _ = self._run_fake_acp_episode(
+                    ws, target, mode="control", prompt="Write a deliverable",
+                    turn1_reply="Done.", verifier_reply="",
+                    on_turn1=lambda: (ws / "result.txt").write_text("result", encoding="utf-8"),
+                    export_t1_archive="/work/t1.tar.gz",
+                    toolbox_exec=self._fake_toolbox_exporter(fake_work),
+                    turn1_route_records=records,
+                )
+                self.assertEqual(receipt["served_model_verified_chk2"], exported)
+                self.assertEqual(receipt["turn1"]["summary"]["route_verified"], exported)
+                self.assertEqual(receipt["t1_export"]["ok"], exported)
+                self.assertEqual((fake_work / "t1.tar.gz").exists(), exported)
+                self.assertEqual(receipt["t1_export"]["error"], None if exported else "turn1_model_unverified")
+
     def test_export_turn1_workspace_archive_error_and_receipt_validation(self) -> None:
         path = "/work/w20/t1_exports/edge.tar.gz"
-        export = partial(acp_driver.export_turn1_workspace_archive, "ple-practice", "tc-1", "/app", path)
+        export = partial(acp_driver.export_turn1_workspace_archive, "ple-practice", "tc-1", "/app", path,
+                         workspace_id=[1, 2])
         with patch.object(acp_driver, "_docker_exec_in_toolbox") as docker_exec:
-            res = acp_driver.export_turn1_workspace_archive("other-toolbox", "tc-1", "/app", path)
+            res = acp_driver.export_turn1_workspace_archive("other-toolbox", "tc-1", "/app", path,
+                                                           workspace_id=None)
         docker_exec.assert_not_called()
         self.assertEqual(res["error"], "t1_export_invalid_toolbox")
 
@@ -2346,6 +2395,17 @@ exec(compile(script, '<container-check>', 'exec'),
                 res = export()
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["error"], "t1_export_invalid_receipt")
+        for rc, error, expected in (
+            (1, "t1_export_target_exists", "t1_export_target_exists"),
+            (1, "private_token", "t1_export_invalid_receipt"),
+            (125, None, "t1_export_invalid_receipt"),
+        ):
+            with self.subTest(rc=rc, error=error), patch.object(
+                acp_driver, "_docker_exec_in_toolbox", return_value=subprocess.CompletedProcess(
+                    ["docker"], rc, stdout=json.dumps({"ok": False, "error": error}), stderr="",
+                ),
+            ):
+                self.assertEqual(export()["error"], expected)
 
     @unittest.skipUnless(sys.platform == "linux", "publisher uses Linux fdinfo and dir_fd")
     def test_toolbox_publisher_archive_and_destination_guards(self) -> None:
@@ -2378,25 +2438,35 @@ exec(compile(script, '<container-check>', 'exec'),
                     return io.StringIO("mnt_id:\t-1\n")
                 return open(path, *args, **kwargs)
 
-            def publish(path, *, race=False, expire=False):
+            def publish(path, *, race=False, expire=False, alarm_at_link=False,
+                        workdir="/app", stream=None, source_rc=0):
                 def copy(argv, *, stdout, stderr):
-                    self.assertEqual(argv, ["docker", "cp", "task:/app/.", "-"])
+                    self.assertEqual(argv[:8], ["docker", "exec", "-w", "/", "task", "python3", "-I", "-c"])
                     if race:
                         dest.write_bytes(b"racing archive")
                     if expire:
                         clock.return_value = deadline
-                    return Mock(stdout=io.BytesIO(tar_bytes.getvalue()), wait=Mock(return_value=0),
-                                poll=Mock(return_value=0))
+                    return Mock(stdout=io.BytesIO(tar_bytes.getvalue() if stream is None else stream),
+                                wait=Mock(return_value=source_rc), poll=Mock(return_value=source_rc))
+
+                real_link = os.link
+
+                def link(*args, **kwargs):
+                    real_link(*args, **kwargs)
+                    if alarm_at_link:
+                        signal.raise_signal(signal.SIGALRM)
 
                 stdin = io.StringIO(json.dumps({
-                    "task_container": "task", "workdir": "/app",
+                    "task_container": "task", "workdir": workdir,
                     "archive_path": path, "deadline": deadline,
+                    "source_script": acp_driver._EXPORT_T1_SOURCE_SCRIPT, "workspace_id": [1, 2],
                 }))
                 stdout = io.StringIO()
                 handler = signal.getsignal(signal.SIGALRM)
                 try:
                     with patch.object(os, "open", side_effect=open_at_test_root), \
                             patch.object(acp_driver.time, "time", return_value=now) as clock, \
+                            patch.object(os, "link", side_effect=link), \
                             patch.object(subprocess, "Popen", side_effect=copy) as popen, \
                             patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", stdout):
                         try:
@@ -2408,7 +2478,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 return json.loads(stdout.getvalue()), popen.call_count
 
             archive = "/work/new/t1.tar.gz"
-            result, copies = publish(archive)
+            result, copies = publish(archive, alarm_at_link=True)
             self.assertEqual(copies, 1)
             data = dest.read_bytes()
             self.assertEqual(result, {
@@ -2432,11 +2502,54 @@ exec(compile(script, '<container-check>', 'exec'),
             self.assertEqual(list((work / "mounted").iterdir()), [])
 
             dest.unlink()
+            self.assertEqual(publish(archive, workdir="/"), ({"ok": False, "error": "t1_export_invalid_workdir"}, 0))
+            self.assertEqual(publish(archive, source_rc=1), ({"ok": False, "error": "t1_export_source_failed"}, 1))
+            self.assertEqual(publish(archive, stream=tar_bytes.getvalue()[:1024]),
+                             ({"ok": False, "error": "t1_export_invalid_archive"}, 1))
             self.assertEqual(publish(archive, expire=True), ({"ok": False, "error": "t1_export_timeout"}, 1))
             self.assertEqual(list(dest.parent.iterdir()), [])
             self.assertEqual(publish(archive, race=True), ({"ok": False, "error": "t1_export_target_exists"}, 1))
             self.assertEqual(dest.read_bytes(), b"racing archive")
             self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("tar"), "producer uses Linux GNU tar")
+    def test_toolbox_archive_source_rejects_redirects_and_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "task" / "workspace"
+            ws.mkdir(parents=True)
+            output = ws / "result.txt"
+            output.write_bytes(b"untouched")
+            alias = root / "alias"
+            alias.symlink_to(ws.parent, target_is_directory=True)
+
+            def run(workdir, *args, env=None):
+                return subprocess.run(
+                    [sys.executable, "-I", "-c", acp_driver._EXPORT_T1_SOURCE_SCRIPT, str(workdir), *args],
+                    capture_output=True, env=env, timeout=30,
+                )
+
+            identity = run(ws)
+            self.assertEqual(identity.returncode, 0, identity.stderr)
+            self.assertNotEqual(run("/").returncode, 0)
+            self.assertNotEqual(run(alias / ws.name).returncode, 0)
+            deadline = str(acp_driver.time.time() + 30)
+            args = (identity.stdout.decode().strip(), deadline)
+            archive = run(ws, *args)
+            self.assertEqual(archive.returncode, 0, archive.stderr)
+            with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tf:
+                self.assertEqual(tf.extractfile("./result.txt").read(), b"untouched")
+
+            fake_tar = root / "tar"
+            real_tar = shlex.quote(shutil.which("tar"))
+            fake_tar.write_text(
+                f'#!/bin/sh\n{real_tar} "$@" || exit $?\nrm -- result.txt\n', encoding="utf-8",
+            )
+            fake_tar.chmod(0o700)
+            self.assertNotEqual(run(ws, *args, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}).returncode, 0)
+            ws.rename(ws.with_name("old"))
+            ws.mkdir()
+            self.assertNotEqual(run(ws, *args).returncode, 0)
 
 
 if __name__ == "__main__":

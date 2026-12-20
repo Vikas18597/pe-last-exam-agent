@@ -116,8 +116,15 @@ and its destination directories must be on the toolbox root filesystem, not
 symlinks or mounts. New directories and archives are owner-only, and existing
 destinations are never overwritten.
 
+The task workspace must be a canonical, non-root path with no nested mounts.
+The task container streams tar from the workspace identified before Turn 1;
+source changes, tar warnings, and incomplete streams prevent publication.
+
 Export runs unconditionally after a clean, route-verified Turn 1 regardless of
-`--mode` or whether Turn 2 triggers, passes, or rolls back. Episode output JSON
+`--mode` or whether Turn 2 triggers, passes, or rolls back. Export and the final
+Turn-1 route verdict use the same event cutoff, up to 0.5 seconds after the
+prompt returns to allow delayed usage records to land. Later conflicting
+evidence can still block repair. Episode output JSON
 records `t1_export` (`requested`, `ok`, `toolbox_path`, `sha256`, `bytes`,
 `error`), and `cleanup_container_snapshot` never deletes the exported archive.
 If a requested export fails, the CLI exits nonzero and the driver skips Turn 2

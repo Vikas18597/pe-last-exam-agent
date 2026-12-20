@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+from time import sleep
 from typing import Any
 import uuid
 
@@ -71,8 +72,14 @@ DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
 DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 _T1_EXPORT_TIMEOUT_S = 120.0
+_T1_EXPORT_ROUTE_GRACE_S = 0.5
 _T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
-_T1_EXPORT_ERROR_RE = re.compile(r"[a-z0-9_]{1,64}")
+_T1_EXPORT_PUBLISHER_ERRORS = frozenset({
+    "t1_export_invalid_container", "t1_export_invalid_workdir",
+    "t1_export_invalid_path", "t1_export_path_escape", "t1_export_target_exists",
+    "t1_export_timeout", "t1_export_source_failed", "t1_export_invalid_archive",
+    "t1_export_size_mismatch", "t1_export_os_error", "t1_export_unexpected_error",
+})
 
 FROZEN_PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
@@ -218,8 +225,70 @@ def validate_t1_export_path(path: str) -> str:
     return path
 
 
+_EXPORT_T1_SOURCE_SCRIPT = f"snapshot_dir = {DEFAULT_SNAPSHOT_DIR!r}\n" + r"""
+import json, os, re, subprocess, sys, time
+
+workdir, *archive_args = sys.argv[1:]
+if not os.path.isabs(workdir) or os.path.normpath(workdir) != workdir.rstrip(os.sep):
+    sys.exit(1)
+workdir = os.path.normpath(workdir)
+snapshot_dir = os.path.abspath(snapshot_dir)
+if (os.path.dirname(workdir) == workdir or
+        os.path.commonpath([workdir, snapshot_dir]) in (workdir, snapshot_dir) or
+        os.path.realpath(workdir, strict=True) != workdir):
+    sys.exit(1)
+os.chdir(workdir)
+
+def workspace_id():
+    current = os.stat('.')
+    if os.getcwd() != workdir or not os.path.samestat(current, os.lstat(workdir)):
+        sys.exit(1)
+    return [current.st_dev, current.st_ino]
+
+identity = workspace_id()
+if not archive_args:
+    print(json.dumps(identity))
+    sys.exit(0)
+expected, deadline = archive_args
+if identity != json.loads(expected):
+    sys.exit(1)
+
+def inventory():
+    root = os.fsencode(workdir) + b'/'
+    with open('/proc/self/mountinfo', 'rb') as mounts:
+        for line in mounts:
+            mount = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
+            if mount.startswith(root):
+                sys.exit(1)
+    entries = {}
+    def raise_error(error):
+        raise error
+    for path, dirs, files, fd in os.fwalk('.', onerror=raise_error):
+        for name in ('.', *dirs, *files):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            entries[os.path.normpath(os.path.join(path, name))] = (
+                st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+            )
+    return entries
+
+before = inventory()
+deadline = float(deadline)
+remaining = deadline - time.time()
+if remaining <= 0:
+    sys.exit(1)
+env = dict(os.environ)
+env.pop('TAR_OPTIONS', None)
+result = subprocess.run(
+    ['tar', '--format=pax', '--one-file-system', '--warning=all', '-cf', '-', '.'],
+    stderr=subprocess.PIPE, timeout=remaining, env=env,
+)
+if result.returncode or result.stderr or inventory() != before or workspace_id() != identity:
+    sys.exit(1)
+"""
+
+
 _EXPORT_T1_ARCHIVE_SCRIPT = r"""
-import gzip, hashlib, json, os, signal, subprocess, sys, time, uuid
+import gzip, hashlib, json, os, signal, subprocess, sys, tarfile, time, uuid
 
 d = json.load(sys.stdin)
 task_container = d['task_container']
@@ -245,7 +314,8 @@ if (not isinstance(task_container, str) or not task_container
         or task_container.startswith('-')
         or any(ch.isspace() or ord(ch) < 32 for ch in task_container)):
     fail('t1_export_invalid_container')
-if not isinstance(workdir, str) or not workdir.startswith('/') or '\x00' in workdir:
+if (not isinstance(workdir, str) or not workdir.startswith('/') or '\x00' in workdir
+        or os.path.normpath(workdir).strip('/') == ''):
     fail('t1_export_invalid_workdir')
 
 parts = archive_path.split('/')[1:]
@@ -304,17 +374,15 @@ try:
         def flush(self):
             self.fh.flush()
 
-    src_dir = workdir.rstrip('/') or '/'
-    cp_src = f'{task_container}:{src_dir}/.' if src_dir != '/' else f'{task_container}:/.'
     temp_name = f'.t1_export_{uuid.uuid4().hex}.tmp'
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    open_flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     tmp_fd = os.open(temp_name, open_flags, 0o600, dir_fd=fd_cur)
     tmp_leaf = temp_name
-    raw_bytes = 0
-    with os.fdopen(tmp_fd, 'wb') as raw_fh:
+    with os.fdopen(tmp_fd, 'w+b') as raw_fh:
         writer = _HashWriter(raw_fh)
         proc = subprocess.Popen(
-            ['docker', 'cp', cp_src, '-'],
+            ['docker', 'exec', '-w', '/', task_container, 'python3', '-I', '-c',
+             d['source_script'], workdir, json.dumps(d['workspace_id']), str(deadline)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
@@ -324,25 +392,38 @@ try:
                 chunk = proc.stdout.read(65536)
                 if not chunk:
                     break
-                raw_bytes += len(chunk)
                 gz_fh.write(chunk)
-        proc.stdout.close()
         rc = proc.wait()
         if rc != 0:
-            fail('t1_export_docker_cp_failed')
-        if raw_bytes == 0 or writer.total == 0:
-            fail('t1_export_empty_archive')
+            fail('t1_export_source_failed')
         raw_fh.flush()
         os.fsync(raw_fh.fileno())
         if os.fstat(raw_fh.fileno()).st_size != writer.total:
             fail('t1_export_size_mismatch')
+        raw_fh.seek(0)
+        try:
+            with gzip.GzipFile(fileobj=raw_fh, mode='rb') as gz_fh:
+                with tarfile.open(fileobj=gz_fh, mode='r:') as tar:
+                    for _ in tar:
+                        pass
+                    gz_fh.seek(tar.offset)
+                trailing_bytes = 0
+                while chunk := gz_fh.read(65536):
+                    if chunk.strip(b'\0'):
+                        fail('t1_export_invalid_archive')
+                    trailing_bytes += len(chunk)
+                if trailing_bytes < 1024 or trailing_bytes % 512:
+                    fail('t1_export_invalid_archive')
+        except (tarfile.TarError, EOFError, gzip.BadGzipFile):
+            fail('t1_export_invalid_archive')
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    signal.setitimer(signal.ITIMER_REAL, 0)
     if time.time() >= deadline:
         timed_out()
     try:
         os.link(tmp_leaf, target_leaf, src_dir_fd=fd_cur, dst_dir_fd=fd_cur, follow_symlinks=False)
     except FileExistsError:
         fail('t1_export_target_exists')
-    signal.setitimer(signal.ITIMER_REAL, 0)
     print(json.dumps({
         'ok': True,
         'toolbox_path': archive_path,
@@ -363,6 +444,8 @@ finally:
             proc.wait(timeout=5)
         except Exception:
             pass
+    if proc is not None and proc.stdout is not None:
+        proc.stdout.close()
     if tmp_leaf is not None and fd_cur is not None:
         try:
             os.unlink(tmp_leaf, dir_fd=fd_cur)
@@ -376,11 +459,31 @@ finally:
 """
 
 
+def _identify_t1_export_workspace(
+    toolbox: str, task_container: str, workdir: str,
+) -> list[int] | None:
+    if toolbox != DEFAULT_TOOLBOX:
+        return None
+    try:
+        proc = _docker_exec_in_task(
+            toolbox, task_container, "/",
+            ["python3", "-I", "-c", _EXPORT_T1_SOURCE_SCRIPT, workdir],
+        )
+        identity = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if isinstance(identity, list) and len(identity) == 2 and all(type(n) is int for n in identity):
+        return identity
+    return None
+
+
 def export_turn1_workspace_archive(
     toolbox: str,
     task_container: str,
     workdir: str,
     archive_path: str,
+    *,
+    workspace_id: list[int] | None,
 ) -> dict[str, Any]:
     """Atomically export the untouched Turn-1 task workspace to toolbox /work/*.tar.gz."""
     validated_path = validate_t1_export_path(archive_path)
@@ -394,6 +497,8 @@ def export_turn1_workspace_archive(
     }
     if toolbox != DEFAULT_TOOLBOX:
         return {**base_receipt, "error": "t1_export_invalid_toolbox"}
+    if workspace_id is None:
+        return {**base_receipt, "error": "t1_export_invalid_workdir"}
     try:
         proc = _docker_exec_in_toolbox(
             toolbox,
@@ -402,6 +507,8 @@ def export_turn1_workspace_archive(
                 "task_container": task_container,
                 "workdir": workdir,
                 "archive_path": validated_path,
+                "workspace_id": workspace_id,
+                "source_script": _EXPORT_T1_SOURCE_SCRIPT,
                 "deadline": time.time() + _T1_EXPORT_TIMEOUT_S,
             }),
             timeout_s=_T1_EXPORT_TIMEOUT_S + 10,
@@ -420,10 +527,9 @@ def export_turn1_workspace_archive(
     if proc.returncode != 0 or payload is None or payload.get("ok") is not True:
         raw_err = payload.get("error") if isinstance(payload, dict) else None
         err = "t1_export_invalid_receipt"
-        if isinstance(raw_err, str) and _T1_EXPORT_ERROR_RE.fullmatch(raw_err):
+        if (proc.returncode == 1 and payload is not None and payload.get("ok") is False
+                and isinstance(raw_err, str) and raw_err in _T1_EXPORT_PUBLISHER_ERRORS):
             err = raw_err
-        elif proc.returncode:
-            err = f"t1_export_rc_{proc.returncode}"
         return {**base_receipt, "error": err}
 
     sha256 = payload.get("sha256")
@@ -2023,6 +2129,10 @@ def _run_acp_episode(
         expected_backup = _BACKUP_NAMES
     if not isinstance(host_backup, dict) or host_backup.keys() != expected_backup:
         raise ValueError("Container helper backup is incomplete")
+    export_workspace_id = (
+        _identify_t1_export_workspace(toolbox, task_container, workdir)
+        if validated_export_path is not None else None
+    )
 
     with tempfile.TemporaryDirectory(prefix="ple_acp_") as tmp_root:
         blind_cwd = os.path.join(tmp_root, "blind_cwd")
@@ -2086,6 +2196,7 @@ def _run_acp_episode(
         turn1_cancel_reason: str | None = None
         turn1_elapsed_s = 0.0
         turn1_summary: dict[str, Any] = {}
+        t1_export_route_frozen = False
         t1_export: dict[str, Any] = {
             "requested": validated_export_path is not None,
             "ok": False,
@@ -2185,6 +2296,9 @@ def _run_acp_episode(
                 turn1_cancel_reason = client.last_cancel_reason
 
             if turn1_status == "ok":
+                if validated_export_path is not None:
+                    sleep(min(_T1_EXPORT_ROUTE_GRACE_S, max(0.0, t_end - time.monotonic())))
+                    t1_export_route_frozen = True
                 turn1_events = _read_session_events(cop_home, session_id)
                 turn1_summary = _summarize_events_slice(
                     turn1_events,
@@ -2194,20 +2308,21 @@ def _run_acp_episode(
                 )
 
             t1_export_failed = False
-            if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
-                if validated_export_path is not None:
-                    t1_export = export_turn1_workspace_archive(
-                        toolbox,
-                        task_container,
-                        workdir,
-                        validated_export_path,
-                    )
-                    t1_export_failed = not t1_export["ok"]
+            turn1_verified = turn1_status == "ok" and turn1_summary["route_verified"]
+            if turn1_verified and validated_export_path is not None:
+                t1_export = export_turn1_workspace_archive(
+                    toolbox,
+                    task_container,
+                    workdir,
+                    validated_export_path,
+                    workspace_id=export_workspace_id,
+                )
+                t1_export_failed = not t1_export["ok"]
 
             if t1_export_failed:
                 trigger_bool = False
                 trigger_reason = "t1_export_failed"
-            elif turn1_status == "ok" and turn1_summary["served_models"] == [model]:
+            elif turn1_verified:
                 inter_t0 = time.monotonic()
                 if cc_evg_mode:
                     verifier_deadline = cc_deadline - cc_evg.SCRIPT_EXEC_RESERVE_S
@@ -2354,15 +2469,18 @@ def _run_acp_episode(
                         trigger_bool, trigger_reason = False, "snapshot_unavailable"
                 if trigger_bool:
                     turn1_events = _read_session_events(cop_home, session_id)
-                    turn1_summary = _summarize_events_slice(
+                    latest_turn1 = _summarize_events_slice(
                         turn1_events,
                         turn1_resp,
                         turn_status=turn1_status,
                         requested_model=model,
                     )
+                    if not t1_export_route_frozen:
+                        turn1_summary = latest_turn1
                     trigger_bool, trigger_reason = _check_turn2_trigger(t_end - time.monotonic())
-                    if turn1_summary["served_models"] != [model]:
-                        trigger_bool, trigger_reason = False, "turn1_model_unverified"
+                    if not latest_turn1["route_verified"]:
+                        trigger_bool = False
+                        trigger_reason = "turn1_route_changed" if t1_export_route_frozen else "turn1_model_unverified"
                     elif full_workspace_mode and _assistant_summary(turn1_events) != turn1_reply:
                         trigger_bool, trigger_reason = False, "turn1_reply_changed"
                 if trigger_bool:
@@ -2426,7 +2544,7 @@ def _run_acp_episode(
                             )
                             if turn2_status != "cancelled":
                                 turn2_summary = legacy_summary
-                                if legacy_events is None:
+                                if legacy_events is None and not t1_export_route_frozen:
                                     turn1_summary = _summarize_events_slice(
                                         [], turn1_resp, requested_model=model,
                                     )
@@ -2562,13 +2680,17 @@ def _run_acp_episode(
                             episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
-            turn1_summary = _summarize_events_slice(
+            finalized_turn1 = _summarize_events_slice(
                 _read_session_events(cop_home, session_id),
                 turn1_resp,
                 turn_status=turn1_status,
                 requested_model=model,
                 shutdown_confirmed=acp_exit_code is not None,
             )
+            if t1_export_route_frozen:
+                finalized_turn1["served_models"] = turn1_summary["served_models"]
+                finalized_turn1["route_verified"] = turn1_summary["route_verified"]
+            turn1_summary = finalized_turn1
             legacy_route_verified = turn1_summary["route_verified"]
         elif turn2_status == "cancelled":
             if followup_events is None:
@@ -2581,7 +2703,7 @@ def _run_acp_episode(
                 if followup_events is not None else ([], [])
             )
             late_usage, route_events = _attribute_late_turn1_usage(turn1_events, route_events)
-            if acp_exit_code is not None:
+            if acp_exit_code is not None and not t1_export_route_frozen:
                 if legacy_events is None:
                     turn1_summary = _summarize_events_slice([], turn1_resp, requested_model=model)
                 elif late_usage:
