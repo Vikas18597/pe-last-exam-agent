@@ -258,8 +258,8 @@ From the [Guide][guide], the [Agents][agents] page and the
   [opt-in harness features](#opt-in-harness-features).
   Terminal model errors, incomplete output and blank final replies end with
   an explicit error.
-  The frozen gate evaluates read-only workspace metadata and file bytes in a
-  bounded server-side async worker subprocess, without sending
+  By default, the frozen gate evaluates read-only workspace metadata and
+  file bytes in a bounded server-side async worker subprocess without sending
   snapshots or final replies in container commands. Probes stay below the
   pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/5cf736f8/kit/relay.py);
   metadata is paginated and incomplete scans are rejected. Files above the
@@ -359,86 +359,76 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   requires both an initial time reading above the wrap-up threshold and a
   current reading above that threshold but at most 20% of the initial budget,
   while not already wrapping up. It logs `time_pacing: noticed remaining_sec=...`.
-- **`HARNESS_D_EVG`:** Replaces the single baseline pre-exit pass with the
-  shared [Deterministic Extended Verification Gate](../harness/d_evg.py) and
-  [byte-exact workspace snapshot/rollback](../harness/snapshot.py). `D-EVG`
-  composes on top of the untouched frozen [`pre_exit_gate.py`](../harness/pre_exit_gate.py)
-  inside the read-only [gate bridge](../harness/gate_bridge.py) and adds
-  pure-stdlib bounded `.xlsx` (and `.xlsx`-in-`.zip`) OPC integrity, non-empty
-  sheet/cell, formula-error (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
-  `#NUM!`, `#NULL!`), and placeholder checks. Malformed cell and string structure
-  or duplicate worksheet coordinates is an integrity failure, including data
-  nodes hidden outside their expected parents. The
-  [shared verifier](../harness/d_evg.py) also
-  rejects malformed CSV and TSV quoting and binds placeholders to their column
-  headers in both files and ZIP members. It
-  checks readable JSON, CSV, and TSV members when another ZIP member fails
-  CRC, stream completion, or its declared length, or is ambiguous or uses an
-  unsupported compression method. Each unreadable ZIP member counts once, so
-  fixing one member can count as progress while another remains unreadable.
-  It checks workbook part
-  readability even when workbook XML is invalid or declares an unsupported
-  encoding. It counts unreadable workbook parts separately and still checks
-  independent worksheet cells when the shared-string table is malformed.
-  Files and archive members beyond the shared read limits are unverified
-  without suppressing verified sibling defects. The exact defect identity
-  budget also marks inspection incomplete without dropping the total count.
-  The bounded display gives concrete defects priority over unverified notices.
-  Only concrete defects admit repair. When defects are found and
-  remaining time exceeds `wrap_up_sec`, the [agent](../harness/agent.py)
-  snapshots regular file bytes, file and directory modes, and symlink targets, including
-  hidden workspace entries outside `.git`.
-  Pre-repair inspection, including [worker startup](../harness/gate_bridge.py),
-  inventory, and capture share the Stage-2 pre-wrap-up deadline.
-  [Snapshot capture](../harness/snapshot.py) checks file versions during reads
-  and rechecks the full inventory before admitting repair.
-  It skips repair if capture fails, the
-  [visible files or absent citations change](../harness/d_evg.py), or too little
-  time remains. It keeps at most
-  one repair, and only after a completed final summary and a strict decrease in
-  concrete defects (restored read coverage is not progress), without regressing clean
-  deliverables, corrupting readable artifacts, dropping deliverables, ZIP
-  members or readable workbook parts, corrupting previously readable bytes, dropping unresolved
-  missing-file citations, deleting sheets or emptying populated worksheets,
-  leaving an artifact unverified, or changing pre-repair inputs, including
-  empty directories and unchanged inputs inspected only because a summary cited
-  them. [Stage-2](../harness/agent.py) and [ACP](../tools/acp/acp_single_session_driver.py)
-  also recheck the full workspace generation after checking protected inputs
-  and reject the repair if it changed during or after reinspection.
-  ACP requires a nonblank assistant reply in the final closed follow-up frame
-  before reinspection, even when the ACP stop reason is `end_turn`.
-  [ACP full-workspace rollback](../tools/acp/workspace_manifest.py) requires
-  the episode snapshot identity. Reinspection includes exact paths and explicit
-  `archive.zip::member` references under canonical workspace roots from
-  both summaries, distinguishing unreadable archives from confirmed missing
-  members and preserving spaces and colons in quoted POSIX paths. Explicitly
-  cited hidden members receive the same bounded content checks as visible
-  members and count toward archive content in the [shared verifier](../harness/d_evg.py).
-  Quoted citations must open and close on the same line. A citation
-  does not turn an unchanged input or a pre-existing hidden input into a deliverable.
-  The comparison uses exact defect locations and occurrence counts, independent
-  of the bounded display list; table placeholders are tracked by row and column.
-  The [shared verifier](../harness/d_evg.py) bounds JSON path display as it
-  traverses, without truncating comparison identity, and tracks sheet mapping
-  defects independently in standalone and ZIP-contained workbooks.
-  Removing a cached result or observed error from a still-present formula
-  without supplying a valid result leaves the repair unverified. An explicit
-  cached empty string is a result, not a missing cache.
-  On rejection it
-  leaves matching files in place and replaces unreadable destinations when
-  possible. It restores changed bytes, modes, symlinks,
-  and directory shapes without following workspace
-  symlinks in container file operations, restores the absence of initially
-  missing roots, then verifies bytes and modes between matching final
-  inventories with canonical root keys in
-  [Stage-2](../harness/snapshot.py) and [ACP D-EVG](../tools/acp/workspace_manifest.py).
-  [Rollback](../harness/snapshot.py) retries permission-denied operations with
-  temporary owner access and continues restoring accessible siblings if a
-  subtree cannot be recovered.
-  If evaluator cancellation prevents further file RPCs,
-  Stage-2 returns the pre-repair summary and logs whether rollback was
-  unattempted, interrupted, or completed but unverified instead of claiming
-  verified restoration. D-EVG logs use reason codes and counts.
+- **`HARNESS_D_EVG`:** Selects [D-EVG](#deterministic-extended-verification-d-evg)
+  instead of the baseline pre-exit flow. The [Stage-2 agent](../harness/agent.py)
+  skips inspection if the initial workspace inventory is unavailable. It
+  shares the pre-wrap-up deadline across inspection (including [worker
+  startup](../harness/gate_bridge.py)), inventory and pre-repair capture, and
+  requires a completed, nonblank repair summary. Rollback is incomplete if
+  the evaluator cannot start a [`Session.exec`](../third_party/ple/taskbridge.py)
+  command because the repair removed or replaced the workdir: the transport
+  has no working-directory override. If evaluator cancellation prevents
+  further file RPCs, the agent returns the pre-repair summary and distinguishes
+  rollback not attempted, interrupted, or completed but unverified. It logs
+  reason codes and counts, not artifact content.
+
+### Deterministic extended verification (D-EVG)
+
+The [shared verifier](../harness/d_evg.py) builds on the frozen
+[`pre_exit_gate.py`](../harness/pre_exit_gate.py) using only the Python standard
+library. It checks `.xlsx` files, including `.xlsx` members in `.zip` files,
+for package integrity, empty workbooks, malformed cell or string structure,
+duplicate coordinates, misplaced data nodes, formula errors and placeholders.
+It checks JSON, CSV and TSV output both as files and as ZIP members, rejects
+malformed table quoting, and tracks table placeholders by row, column and
+header.
+
+ZIP members are checked individually for ambiguous names, unsupported
+compression, CRC failures and malformed streams or lengths. A bad member
+does not hide defects in readable siblings. Workbook part readability is
+checked even when workbook XML is invalid or declares an unsupported encoding;
+a bad sheet mapping or shared-string table does not prevent checks on
+independently readable sheet content where the mapping permits it. Files or
+members exceeding read limits are unverified, not repair targets. Exhausting
+the defect identity budget marks inspection incomplete without discarding the
+total count. The bounded display prioritizes concrete defects and truncates
+long JSON paths without truncating their comparison identity.
+
+Citations refer to exact paths under canonical workspace roots, including
+explicit `archive.zip::member` references. Quote paths containing spaces or
+colons on a single line. Explicitly cited hidden ZIP members count as archive
+content and get the same bounded checks as visible members. An unreadable
+archive or member is distinguished from a confirmed missing member. A
+citation does not promote an unchanged or pre-existing hidden input to a
+deliverable.
+
+Only concrete defects can trigger a repair. Before allowing at most one turn,
+the runtime takes a bounded snapshot of workspace file bytes and modes,
+directory shapes and modes, and symlink targets, including hidden entries
+except `.git`. Snapshot capture checks file versions and rechecks the inventory.
+Repair is skipped if capture fails, if the visible inventory, inspected bytes
+or absent citations no longer match, or if too little time remains.
+
+Reinspection uses citations from both summaries. The exact defect occurrence
+counts must strictly decrease without adding any new defect; restored read
+coverage alone is not progress. The repair must preserve existing deliverables,
+archive members, readable workbook parts and tracked sheets without emptying
+previously populated worksheets. It must leave the inspection complete and
+must not leave a still-present formula without a cached result where one was
+previously observed, including a cached error. An explicit cached empty
+string counts as a result. Both runtimes also check that pre-repair inputs
+(including cited inputs and empty directories) are unchanged and that the
+workspace inventory stays stable through reinspection and input verification.
+
+On rejection, [rollback](../harness/snapshot.py) leaves matching files alone,
+removes newly created entries in scope, and restores bytes, modes, symlink
+targets and directory shapes without following workspace symlinks. It uses
+temporary owner access when possible and continues restoring accessible
+siblings if a subtree is blocked. Completion requires the final inventory to
+match the snapshot, with file digests and modes verified between unchanged
+inventory reads. Stage-2 also restores the absence of roots that did not
+exist before repair. See the [local driver guide](../tools/acp/README.md#default-off-turn-2-posture)
+for ACP-specific admission, snapshot ownership and receipt behavior.
 
 ## 7. Tasks and scoring
 

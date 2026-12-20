@@ -1307,5 +1307,3 @@ def build_d_evg_repair_prompt(findings: Sequence[str]) -> str:
         "required to fix a listed defect. Then provide your concise final "
         "summary reply without calling a tool."
     )
-
-

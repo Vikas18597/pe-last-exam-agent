@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-3 ACP repair summary checks).**
+**Last updated: 2026-12-20 (Wave 20 PR-3 verification guidance).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -30,13 +30,9 @@ Issues; each work item below becomes one Issue when it starts.
   into Dec 22 Azure single-lever A/B runs: **PR-1** (Stage-2 Neon foundation,
   `model_rules` Gemini family fix, 144-tool `mcp_list_tools` pagination, Wave
   19-C logging), **PR-2** ([opt-in harness features](competition-notes.md#opt-in-harness-features),
-  merged), **PR-3** (shared `D-EVG` `.xlsx` verification gate and byte-exact
-  snapshot/rollback wired behind default-OFF `HARNESS_D_EVG` and ACP
-  `--mode d_evg`), and **PR-4** (`CC-EVG` cold-context executable verifier
-  behind flags). PR-3 repair admission preserves formula caches and rejects
-  malformed CSV/TSV output in both runtimes. D-EVG rollback reports success
-  only after checking the final workspace generation. ACP rejects repairs
-  without a nonblank final follow-up reply.
+  merged), **PR-3** (opt-in [D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
+  for Stage-2 and [local ACP](../tools/acp/README.md#default-off-turn-2-posture)),
+  and **PR-4** (`CC-EVG` cold-context executable verifier behind flags).
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
@@ -437,80 +433,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-19: documented the [PR-2 opt-ins](competition-notes.md#opt-in-harness-features)
   and corrected the build sequence to reflect the decision to defer automatic
   file spill.
-- 2026-12-19: Wave 20 PR-3 (shared `D-EVG` + byte-exact deliverable
-  snapshot/rollback). Added pure-stdlib [`harness/snapshot.py`](../harness/snapshot.py)
-  and [`harness/d_evg.py`](../harness/d_evg.py) composing on top of untouched
-  frozen `pre_exit_gate.py`, wired behind default-OFF `HARNESS_D_EVG` in
-  Stage-2 (`serve.py` / `harness/agent.py` / `harness/gate_bridge.py`) and
-  opt-in `--mode d_evg` in [`tools/acp/acp_single_session_driver.py`](../tools/acp/acp_single_session_driver.py),
-  with offline unit and WebSocket end-to-end tests in
+- 2026-12-19: Wave 20 PR-3 added [shared D-EVG and workspace rollback](competition-notes.md#deterministic-extended-verification-d-evg)
+  with offline unit and WebSocket coverage in
   [`tests/test_d_evg_and_rollback.py`](../tests/test_d_evg_and_rollback.py).
   Frozen artifacts and `submission.yaml` remain untouched; no readiness gate
   changed or scored evaluation run executed.
-- 2026-12-19: Wave 20 PR-3 review bounded ZIP reads on both D-EVG paths,
-  enforced workbook package integrity, separated display limits from repair
-  decisions, and added full regular-file rollback and input preservation.
-  Stage-2 logs and ACP receipts contain only D-EVG codes and counts.
-- 2026-12-19: Wave 20 PR-3 follow-up rejects package and ZIP-member
-  regressions, shares the bounded archive bytes across verifier passes, and
-  restores directory shapes through no-follow container file operations.
-  ACP keeps D-EVG input templates out of public helper staging.
-- 2026-12-19: Wave 20 PR-3 review preserves missing citations and artifact
-  presence across repair, validates chart sheets and numeric cells, and
-  makes archive read-limit findings non-actionable. The shared rollback paths
-  preserve unchanged files and restore recorded modes and symlinks.
-  Stage-2 distinguishes cancellation before, during, and after rollback.
-- 2026-12-19: Wave 20 PR-3 review checks every archive member for read
-  failures, validates spreadsheet value structure, and protects pre-repair
-  directories. Both verifier paths use deterministic read order. Stage-2
-  carries citations forward, bounds pre-repair capture by the wrap-up
-  deadline, and dispatches rollback cleanup without link targets.
-- 2026-12-19: Wave 20 PR-3 review rejects malformed spreadsheet cell structure
-  and checks readable structured ZIP members even when a sibling fails CRC.
-  Exact citations, shared read limits, stable snapshot reads, and deadline
-  checks through worker startup close the remaining repair admission gaps.
-- 2026-12-19: Wave 20 PR-3 review binds the visible workspace and absent
-  citations at capture, compares exact defect locations, and preserves verified
-  findings on a file-read failure. ACP skips D-EVG when its initial template
-  budget is exceeded without blocking Turn 1.
-- 2026-12-19: Wave 20 PR-3 review rejects ambiguous worksheet coordinates and
-  compares workbook-part readability independently of workbook XML errors.
-  Archive checks retain verified member findings after budget exhaustion.
-  ACP checks both summaries for citations and skips D-EVG when strict root
-  checks fail; citations to unchanged inputs do not count as deliverables.
-- 2026-12-19: Wave 20 PR-3 review preserved verified sheet and archive
-  sibling findings, bound invalid workbook bytes to the verdict, and checked
-  ZIP member lengths and worksheet structure. Stage-2 rolls back unfinished
-  repair summaries; citations honor configured workspaces and ACP stages only
-  the D-EVG sources each action needs.
-- 2026-12-19: Wave 20 PR-3 review preserved worksheet identities and contents
-  against removal or emptying, verified ZIP stream lengths, and kept sibling
-  findings on malformed XML. ACP and Stage-2 budget reads in the same order;
-  ACP uses the shared repair verdict and isolates optional template capture.
-- 2026-12-19: Wave 20 PR-3 review rejects misplaced worksheet data, preserves
-  readable ZIP siblings, and recognizes quoted paths with spaces. Rollback
-  replaces unreadable destinations.
-- 2026-12-20: Wave 20 PR-3 review [preserves cited hidden inputs and directory modes](competition-notes.md#opt-in-harness-features),
-  retains readable ZIP siblings, recognizes colons in quoted POSIX citations,
-  and removes the [legacy manifest from ACP D-EVG](../tools/acp/README.md).
-- 2026-12-20: Wave 20 PR-3 [checks explicitly cited hidden ZIP members and recovers rollback access per subtree](competition-notes.md#opt-in-harness-features).
-- 2026-12-20: Wave 20 PR-3 [rejects unverified formula repairs, counts cited
-  hidden ZIP content, and restores absent workspace roots](competition-notes.md#opt-in-harness-features).
-- 2026-12-20: Wave 20 PR-3 [preserves verified formula caches, rejects malformed
-  CSV/TSV quotes, and requires complete quoted citations](competition-notes.md#opt-in-harness-features).
-  [ACP](../tools/acp/README.md) keeps readiness checks in legacy modes.
-- 2026-12-20: Wave 20 PR-3 [tracks empty formula errors, bounds finding
-  display, and normalizes rollback inventory roots](competition-notes.md#opt-in-harness-features).
-  [ACP D-EVG](../tools/acp/README.md) stages only the helpers each action uses.
-- 2026-12-20: Wave 20 PR-3 [rejects unstable snapshots, bounds defect identities,
-  preserves logical table columns, and counts unreadable ZIP members separately](competition-notes.md#opt-in-harness-features).
-  [ACP D-EVG](../tools/acp/README.md) no longer boots legacy readiness or installs public helpers.
-- 2026-12-20: Wave 20 PR-3 [binds repair acceptance to the inspected workspace,
-  keeps workbook-part findings independent, and prioritizes actionable defects](competition-notes.md#opt-in-harness-features).
-  Full-workspace ACP rollback requires the episode snapshot identity.
-- 2026-12-20: Wave 20 PR-3 [verifies final D-EVG rollback bytes and modes,
-  isolates sheet mapping defects, and bounds JSON path display during traversal](competition-notes.md#opt-in-harness-features).
-  [ACP](../tools/acp/README.md) rejects late Turn-1 citation changes and keeps
-  legacy rollback on its existing per-file hash checks.
-- 2026-12-20: Wave 20 PR-3 [rolls back ACP repairs without a final
-  follow-up reply](competition-notes.md#opt-in-harness-features).
+- 2026-12-20: Wave 20 PR-3 review tightened [verification and rollback](competition-notes.md#deterministic-extended-verification-d-evg)
+  and [ACP repair admission](../tools/acp/README.md#default-off-turn-2-posture).

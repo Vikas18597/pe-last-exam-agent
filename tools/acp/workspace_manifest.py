@@ -836,7 +836,7 @@ def _load_snapshot(
 def rollback_outputs(
     workspace: str | Path, snapshot_dir: str | Path, *, expected_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Restore pre-Turn-2 deliverables byte-identically and delete newly created Turn-2 files."""
+    """Restore pre-Turn-2 state within the snapshot's legacy or full-workspace scope."""
     full_workspace = expected_snapshot is not None and expected_snapshot.get("full_workspace") is True
     if full_workspace:
         if "snapshot_identity" not in expected_snapshot:

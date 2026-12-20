@@ -1,8 +1,7 @@
 """Official ``copilot --acp`` Single-Session Warm-Cache Driver (Default-OFF Turn-2).
 
 Zero unofficial proxies, Rs 0 paid spend (personal GitHub Copilot CLI via GH_CONFIG_DIR).
-Defaults strictly to ``--mode control`` (single-turn baseline; Turn 2 NEVER runs unless
-the caller explicitly opts in with ``--mode verify`` or legacy alias ``--mode ic_w16_v``).
+Turn 2 is opt-in; see the mode guide in the adjacent README.
 
 Reconciles both session-cumulative ACP ``session/prompt`` usage payloads (as emitted by
 ``copilot --acp`` 1.0.127) and per-turn payloads via ``tools.acp.telemetry``.

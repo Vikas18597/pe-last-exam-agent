@@ -1,4 +1,4 @@
-"""Deterministic, symlink-safe, root-bounded deliverable snapshot and rollback.
+"""Deterministic, symlink-safe, root-bounded workspace snapshot and rollback.
 
 Shared filesystem primitives for ACP and the Stage-2 Session rollback API.
 """
@@ -480,7 +480,7 @@ async def snapshot_via_session(
     allowed_roots: Sequence[str],
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Captures exact raw bytes + SHA-256 of deliverable files over a PLE Session.
+    """Captures workspace inventory and exact regular file bytes over a PLE Session.
 
     Fails closed (returns ``{"ok": False, "error": ...}``) if any path is invalid,
     unreadable, or exceeds configured byte bounds.

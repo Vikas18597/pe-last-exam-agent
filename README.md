@@ -108,14 +108,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   submission harness.
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)
   in the submission manifest.
-- CC-EVG (cold-context verification); opt-in D-EVG checks are deterministic
-  and reject misplaced worksheet data, sheet loss, new package-part read failures,
-  corruption of cited hidden ZIP members, erased formula errors or caches,
-  malformed CSV/TSV quotes, displaced table defects, and unstable snapshots
-  that could lose pre-repair inputs, including empty directories. It also
-  rejects repairs if the workspace changes during post-repair verification
-  and reports rollback incomplete when restored bytes do not stay verified.
-  Local ACP rejects repairs without a nonblank final follow-up reply.
+- CC-EVG (cold-context verification).
 - Prompt summarization, gate-disable/shadow modes, reasoning-disable aliases,
   prompt-cache policy overrides, arbitrary turn caps and model-family overrides
   beyond Gemini/Claude: deliberately excluded from this package. See
