@@ -442,6 +442,10 @@ library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off
    The Stage-2 log omits the hash. Neither includes verifier-generated labels,
    task prompts, solver text, or file excerpts.
 
+The [local ACP driver guide](../tools/acp/README.md#served-model-verification-chk-2)
+covers how resetting turn IDs are attributed and the optional pre-rollback
+Turn-2 candidate export.
+
 ### Deterministic extended verification (D-EVG)
 
 The [shared verifier](../harness/d_evg.py) builds on the frozen
