@@ -167,6 +167,25 @@ preflight runs before the episode budget starts, and publication time extends
 the episode deadline. Neither reduces the Turn-1, interlude, Turn-2, or CC-EVG
 shutdown budgets. `total_elapsed_s` includes both.
 
+### Turn-2 Candidate Export (`--export-t2-candidate-archive`)
+
+Pass `--export-t2-candidate-archive <toolbox-path>` (or
+`export_t2_candidate_archive=` to `run_acp_episode`) to publish the post-Turn-2
+workspace the same way. The path rules and publisher match
+[`--export-t1-archive`](#immutable-turn-1-workspace-export---export-t1-archive),
+and the two paths must differ.
+
+The driver exports once, after Turn 2 has run and ACP shutdown is confirmed,
+and before reinspection and any rollback. Unlike the Turn-1 export, it runs
+inside `wall_clock_cap_s`: it is skipped with `t2_export_insufficient_budget`
+unless time remains for the post-repair checks and rollback. Export failure
+never blocks rollback.
+
+When requested, the episode receipt includes `t2_candidate_export` (`ok`,
+`path`, `sha256`, `bytes`, `error`); otherwise it is `null`. The error is
+`turn2_not_executed` if Turn 2 never ran and `acp_shutdown_unconfirmed` if
+shutdown was not confirmed. The CLI stdout JSON and exit code ignore it.
+
 ## Usage Accounting (`cumulative` vs `per_turn` vs `auto`)
 
 `copilot --acp` `1.0.127` reports running **session-cumulative** token counters
@@ -240,10 +259,19 @@ its route without `assistant.turn_end`. Its last frame must contain attributable
 model, and all observed model names must be well-formed and match that model.
 If the frame closed during cancellation grace, the ACP response must report
 `end_turn`. For a cancelled Turn 2, the usage that proves the route must carry a
-matching turn ID that was not reused from Turn 1. Untagged usage records may
+matching turn ID. Untagged usage records may
 still count toward accounting but cannot prove that follow-up's route. Missing,
 ambiguous, malformed, or conflicting route evidence leaves the cancelled
 turn's `summary.served_models` empty.
+
+Copilot CLI 1.0.128+ may restart turn IDs (`"0"`, `"1"`, ...) for Turn 2. The
+driver uses the Turn-2 `user.message` as the prompt boundary. Before it, usage
+tagged with a Turn-1 ID counts as late Turn-1 usage, a reused Turn-1
+`assistant.turn_start` fails attribution, and other usage stays out of Turn-2
+route and token evidence; a foreign or malformed model in that usage still
+fails CHK-2. From the boundary on, reset IDs belong to Turn 2. Without a
+boundary, only distinct IDs are attributed and reused-ID events are dropped.
+Malformed, conflicting, nested, or unclosed turn evidence fails attribution.
 
 The receipt keeps `status: "cancelled"` and sets `turn_incomplete: true` and
 `cancel_reason: "solver_timeout"` on the timed-out turn, even if its route
