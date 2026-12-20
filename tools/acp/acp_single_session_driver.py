@@ -184,7 +184,7 @@ def _docker_exec_in_task(
     inner_argv: list[str],
     *,
     stdin_text: str | None = None,
-    timeout_s: int = 45,
+    timeout_s: float = 45,
 ) -> subprocess.CompletedProcess[str]:
     use_stdin = stdin_text is not None
     cmd = ["docker", "exec"]
@@ -375,7 +375,7 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
 
 
 _RUN_CONTAINER_CHECK = _INSTALL_HELPERS + r"""
-import runpy
+import runpy, time
 
 d = json.load(sys.stdin)
 action, workdir, *args = sys.argv[1:]
@@ -411,7 +411,14 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             sys.exit(0)
         if not isinstance(d_evg_init, dict):
             raise ValueError('D-EVG initial snapshot must be an object')
-        if 'protected_inputs' in d:
+        expected = d.get('expected_generation')
+        if expected is not None:
+            import cc_evg
+            generation = cc_evg.workspace_generation([root])
+            if generation != expected:
+                print(json.dumps({'generation_matches': False, 'gate_error': 'inspection_failed'}))
+                sys.exit(0)
+        elif 'protected_inputs' in d:
             inventory_failures = []
             generation = snapshot._walk_inventory(root, failures=inventory_failures)
         receipt = d_evg_mod.inspect_deliverables_extended(
@@ -436,12 +443,14 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
                 if not same:
                     receipt['inputs_unchanged'] = False
                     break
-            if receipt['inputs_unchanged']:
+            if receipt['inputs_unchanged'] and expected is None:
                 receipt['generation_matches'] = (
                     not inventory_failures
                     and generation == snapshot._walk_inventory(root, failures=inventory_failures)
                     and not inventory_failures
                 )
+        if expected is not None:
+            receipt['generation_matches'] = expected == cc_evg.workspace_generation([root])
         print(json.dumps(receipt))
     elif action == 'cc_evg_context':
         import cc_evg as cc_evg_mod
@@ -453,7 +462,8 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
             d['checklist'],
             [workdir],
             workdir=workdir,
-            timeout_s=float(d.get('timeout_s', cc_evg_mod.DEFAULT_SCRIPT_TIMEOUT_S)),
+            timeout_s=d['timeout_s'],
+            deadline=time.monotonic() + d['run_budget_s'],
         )
         print(json.dumps(res))
     else:
@@ -472,14 +482,28 @@ with tempfile.TemporaryDirectory(dir=target) as tmp:
                 if not isinstance(initial, dict):
                     raise ValueError('Initial snapshot must be an object')
             if action == 'snapshot':
+                expected = d.get('expected_generation')
+                if expected is not None:
+                    import cc_evg
+                    if cc_evg.workspace_generation([workdir]) != expected:
+                        raise ValueError('Workspace generation changed before snapshot')
                 receipt = wm.snapshot_episode_outputs(
                     workdir, args[0], owner=d['owner'], initial_snapshot=initial,
                     full_workspace=d['d_evg_mode'],
                 )
+                if expected is not None and cc_evg.workspace_generation([workdir]) != expected:
+                    raise ValueError('Workspace generation changed during snapshot')
             else:
                 receipt = wm.build_workspace_manifest(workdir, initial_snapshot=initial)
             print(json.dumps(receipt))
 """
+
+
+def _time_budget(deadline: float, limit: float) -> float:
+    remaining = min(limit, deadline - time.monotonic())
+    if remaining < 0.1:
+        raise TimeoutError("CC-EVG deadline expired")
+    return remaining
 
 
 def _run_container_check(
@@ -489,6 +513,7 @@ def _run_container_check(
     host_backup: dict[str, str],
     action: str,
     *args: str,
+    deadline: float | None = None,
     **payload: Any,
 ) -> subprocess.CompletedProcess[str]:
     if action in ("readiness", "manifest"):
@@ -515,12 +540,16 @@ def _run_container_check(
             helper_names.update(("pre_exit_gate.py", "d_evg.py", ".fm_d_evg_initial_snapshot.json"))
         elif action in ("cc_evg_context", "cc_evg_run"):
             helper_names.update(("pre_exit_gate.py", "d_evg.py", "cc_evg.py"))
+        if payload.get("expected_generation") is not None:
+            helper_names.add("cc_evg.py")
     helpers = {name: encoded for name, encoded in host_backup.items() if name in helper_names}
-    timeout_s = (
-        max(30, int(float(payload.get("timeout_s", cc_evg.DEFAULT_SCRIPT_TIMEOUT_S))) + 15)
-        if action == "cc_evg_run"
-        else 30
-    )
+    timeout_s = float(payload["timeout_s"]) + 15 if action == "cc_evg_run" else 30.0
+    if deadline is not None:
+        timeout_s = _time_budget(deadline, timeout_s)
+    if action == "cc_evg_run":
+        payload["run_budget_s"] = timeout_s - cc_evg.SCRIPT_CLEANUP_S - 1
+        if payload["run_budget_s"] <= 0:
+            raise TimeoutError("Verifier cleanup would exceed the deadline")
     return _docker_exec_in_task(
         toolbox,
         task_container,
@@ -537,12 +566,13 @@ def run_container_cc_evg_context(
     workdir: str,
     *,
     host_backup: dict[str, str],
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     try:
         proc = _run_container_check(
-            toolbox, task_container, workdir, host_backup, "cc_evg_context",
+            toolbox, task_container, workdir, host_backup, "cc_evg_context", deadline=deadline,
         )
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         proc = None
     out = proc.stdout.strip() if proc is not None else ""
     if proc is None or proc.returncode != 0 or not out:
@@ -564,9 +594,11 @@ def run_container_cc_evg_script(
     host_backup: dict[str, str],
     script: str,
     checklist: list[dict[str, str]],
-    timeout_s: float = cc_evg.DEFAULT_SCRIPT_TIMEOUT_S,
+    timeout_s: float | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
+    timeout_s = cc_evg.DEFAULT_SCRIPT_TIMEOUT_S if timeout_s is None else timeout_s
     try:
         proc = _run_container_check(
             toolbox,
@@ -576,9 +608,10 @@ def run_container_cc_evg_script(
             "cc_evg_run",
             script=script,
             checklist=checklist,
-            timeout_s=float(timeout_s),
+            timeout_s=timeout_s,
+            deadline=deadline,
         )
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         return cc_evg.evaluate_script_execution(
             checklist=checklist,
             script_sha256=script_sha,
@@ -586,11 +619,10 @@ def run_container_cc_evg_script(
             exit_code=None,
             stdout_text="",
             stdout_truncated=False,
-            stderr_has_traceback=False,
             workspace_mutated=False,
         )
-    out = proc.stdout.strip() if proc is not None else ""
-    if proc is None or proc.returncode != 0 or not out:
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or not out:
         return cc_evg.evaluate_script_execution(
             checklist=checklist,
             script_sha256=script_sha,
@@ -598,7 +630,6 @@ def run_container_cc_evg_script(
             exit_code=None,
             stdout_text="",
             stdout_truncated=False,
-            stderr_has_traceback=False,
             workspace_mutated=False,
         )
     return json.loads(out.splitlines()[-1])
@@ -618,10 +649,14 @@ def should_trigger_cc_evg(
         return False, str(cc_evg_result.get("reason") or "cc_evg_not_failed")
     if time_left_s < wm.MIN_TIME_LEFT_FOR_TURN2_S:
         return False, f"insufficient_time_left:{time_left_s:.1f}s"
-    if d_evg_baseline is not None and (
-        d_evg_baseline.get("gate_error") or d_evg_baseline.get("skipped")
-    ):
+    if d_evg_baseline is None:
         return False, "d_evg_baseline_unavailable"
+    if d_evg_baseline.get("generation_matches") is False:
+        return False, "verdict_generation_mismatch"
+    if not cc_evg.d_evg_available(d_evg_baseline):
+        return False, "d_evg_baseline_unavailable"
+    if not cc_evg_result.get("workspace_generation") or d_evg_baseline.get("generation_matches") is not True:
+        return False, "verdict_generation_mismatch"
     failed = cc_evg_result.get("failed_assertions") or []
     if not failed:
         return False, "no_cc_evg_failures"
@@ -636,14 +671,18 @@ def run_container_d_evg(
     host_backup: dict[str, str],
     final_reply: str = "",
     protected_inputs: list[dict[str, Any]] | None = None,
+    expected_generation: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     protection = {} if protected_inputs is None else {"protected_inputs": protected_inputs}
+    if expected_generation is not None:
+        protection["expected_generation"] = expected_generation
     try:
         proc = _run_container_check(
             toolbox, task_container, workdir, host_backup, "d_evg",
-            final_reply=final_reply, **protection,
+            final_reply=final_reply, deadline=deadline, **protection,
         )
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         proc = None
     out = proc.stdout.strip() if proc is not None else ""
     if proc is None or proc.returncode != 0 or not out:
@@ -726,9 +765,12 @@ def run_container_snapshot(
     *,
     host_backup: dict[str, str],
     owner: str,
+    expected_generation: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     proc = _run_container_check(
-        toolbox, task_container, workdir, host_backup, "snapshot", DEFAULT_SNAPSHOT_DIR, owner=owner,
+        toolbox, task_container, workdir, host_backup, "snapshot", DEFAULT_SNAPSHOT_DIR,
+        owner=owner, expected_generation=expected_generation, deadline=deadline,
     )
     if proc.returncode != 0:
         if "d_evg.py" in host_backup:
@@ -793,6 +835,7 @@ class ACPClient:
         *,
         cwd: str,
         env: dict[str, str],
+        allow_permissions: bool = True,
     ) -> None:
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
@@ -816,6 +859,7 @@ class ACPClient:
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self.stderr_lines: list[str] = []
         self.permission_requests: list[dict[str, Any]] = []
+        self.allow_permissions = allow_permissions
         self.last_cancel_reason: str | None = None
         self._closed = False
         self._transport_error: str | None = None
@@ -869,7 +913,7 @@ class ACPClient:
         params = msg.get("params") or {}
         if method == "session/request_permission":
             self.permission_requests.append(msg)
-            options = params.get("options") or []
+            options = (params.get("options") or []) if self.allow_permissions else []
             chosen = None
             for opt in options:
                 if isinstance(opt, dict) and str(opt.get("kind", "")).startswith("allow"):
@@ -967,6 +1011,7 @@ class ACPClient:
         text: str,
         *,
         timeout_s: float,
+        cancel_grace_s: float = CANCEL_ACK_GRACE_S,
     ) -> tuple[dict[str, Any] | None, str, float | None]:
         """Send session/prompt; on timeout sends session/cancel and returns (resp, status, cancel_latency_s)."""
         self.last_cancel_reason = None
@@ -985,7 +1030,7 @@ class ACPClient:
             status = STOP_REASON_STATUS.get(stop_reason, "error")
             return resp, status, 0.0 if status == "cancelled" else None
         except queue.Empty:
-            resp, cancel_lat = self.cancel_and_await_prompt(session_id, q)
+            resp, cancel_lat = self.cancel_and_await_prompt(session_id, q, grace_s=cancel_grace_s)
             status = "error" if resp is not None and "error" in resp else "cancelled"
             if status == "cancelled":
                 self.last_cancel_reason = "solver_timeout"
@@ -994,7 +1039,12 @@ class ACPClient:
             with self._lock:
                 self._pending.pop(rid, None)
 
-    def close(self) -> int | None:
+    def close(self, *, timeout_s: float | None = None) -> int | None:
+        deadline = None if timeout_s is None else time.monotonic() + max(0, timeout_s)
+
+        def remaining(cap):
+            return cap if deadline is None else min(cap, max(0, deadline - time.monotonic()))
+
         with self._write_lock:
             if self._closed:
                 return self.proc.poll()
@@ -1007,28 +1057,30 @@ class ACPClient:
                 pass
         rc: int | None = None
         try:
-            rc = self.proc.wait(timeout=8)
+            rc = self.proc.wait(timeout=remaining(8) if deadline is None else max(0, remaining(8) - 1))
         except subprocess.TimeoutExpired:
             try:
                 self.proc.terminate()
-                rc = self.proc.wait(timeout=5)
+                rc = self.proc.wait(timeout=remaining(5) if deadline is None else 0)
             except Exception:
                 try:
                     if os.name == "nt":
                         subprocess.run(
                             ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
                             capture_output=True,
-                            timeout=10,
+                            timeout=remaining(10),
                         )
-                    else:
+                    if self.proc.poll() is None:
                         self.proc.kill()
-                    rc = self.proc.wait(timeout=5)
+                    rc = self.proc.wait(timeout=remaining(5))
                 except Exception:
                     rc = self.proc.poll()
         if rc is None:
             return None
-        self._stdout_thread.join(timeout=2.0)
-        self._stderr_thread.join(timeout=2.0)
+        self._stdout_thread.join(timeout=remaining(2.0))
+        self._stderr_thread.join(timeout=remaining(2.0))
+        if deadline is not None and (self._stdout_thread.is_alive() or self._stderr_thread.is_alive()):
+            return None
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
                 if stream and not stream.closed:
@@ -1574,6 +1626,56 @@ def run_acp_episode(
     return receipt
 
 
+def _run_cold_verifier(
+    cmd: list[str], cwd: str, env: dict[str, str], init: dict[str, Any],
+    prompt: str, *, solver_session: str, model: str, deadline: float, prompt_cap: float,
+) -> tuple[str, dict[str, Any], str, str]:
+    close_reserve = 5.0
+    dispatch_deadline = deadline - close_reserve
+    _time_budget(dispatch_deadline, 30)
+    client = ACPClient(cmd, cwd=cwd, env=env, allow_permissions=False)
+    session_id, status, resp = "", "error", None
+    try:
+        initialized = client.request("initialize", init, timeout_s=_time_budget(dispatch_deadline, 30))
+        if "error" in initialized:
+            return "", {}, "cold_session_unavailable", ""
+        response = client.request(
+            "session/new", {"cwd": cwd, "mcpServers": []},
+            timeout_s=_time_budget(dispatch_deadline, 45),
+        )
+        candidate = str((response.get("result") or {}).get("sessionId") or "")
+        if "error" in response or not candidate or candidate == solver_session:
+            return "", {}, "cold_session_unavailable", ""
+        session_id = candidate
+        resp, status, _ = client.send_prompt(
+            session_id, prompt, timeout_s=_time_budget(dispatch_deadline - 1, prompt_cap),
+            cancel_grace_s=1,
+        )
+    except TimeoutError:
+        status = "cancelled"
+    except (ConnectionError, OSError):
+        status = "error"
+    finally:
+        closed = client.close(timeout_s=min(close_reserve, deadline - time.monotonic())) is not None
+    if not session_id:
+        return "", {}, "cold_session_unavailable", ""
+    events = _read_session_events(env["COPILOT_HOME"], session_id) if closed else []
+    summary = _summarize_events_slice(
+        events, resp, turn_status=status, requested_model=model, shutdown_confirmed=closed,
+    )
+    if not closed:
+        reason = "verifier_shutdown_unconfirmed"
+    elif status != "ok":
+        reason = f"verifier_status_{status}"
+    elif summary["tool_call_count"] != 0 or client.permission_requests:
+        reason = "verifier_tool_call"
+    elif None in events or summary["served_models"] != [model]:
+        reason = "verifier_model_unverified"
+    else:
+        return session_id, summary, "ok", _assistant_summary(events)
+    return session_id, summary, reason, ""
+
+
 def _run_acp_episode(
     *,
     task_container: str,
@@ -1611,6 +1713,7 @@ def _run_acp_episode(
     episode_t0 = time.monotonic()
     episode_started_epoch = time.time()
     t_end = episode_t0 + float(wall_clock_cap_s)
+    cc_deadline = t_end - max(cancel_margin_s, 30.0)
 
     inject_kwargs: dict[str, Any] = {
         "started_epoch": episode_started_epoch,
@@ -1664,18 +1767,13 @@ def _run_acp_episode(
         }
         Path(mcp_cfg_path).write_text(json.dumps(mcp_cfg), encoding="utf-8")
 
-        cmd = [
+        common_cmd = [
             copilot_exe,
             "--acp",
-            "--allow-all",
             "--model",
             model,
             "--reasoning-effort",
             effort,
-            "--available-tools",
-            "taskbox",
-            "--allow-tool",
-            "taskbox",
             "--disable-builtin-mcps",
             "--secret-env-vars",
             "COPILOT_GITHUB_TOKEN",
@@ -1684,8 +1782,10 @@ def _run_acp_episode(
             "--no-auto-update",
             "--disallow-temp-dir",
             "--sync-session=off",
-            "--additional-mcp-config",
-            f"@{mcp_cfg_path}",
+        ]
+        cmd = [
+            *common_cmd, "--allow-all", "--available-tools", "taskbox",
+            "--allow-tool", "taskbox", "--additional-mcp-config", f"@{mcp_cfg_path}",
         ]
 
         client = ACPClient(
@@ -1732,12 +1832,9 @@ def _run_acp_episode(
         after_d_evg: dict[str, Any] | None = None
         d_evg_verdict: dict[str, Any] | None = None
         cc_evg_verifier_session_id = ""
-        cc_evg_verifier_resp: dict[str, Any] | None = None
-        cc_evg_verifier_status = "skipped"
         cc_evg_verifier_summary: dict[str, Any] = {}
         cc_evg_before: dict[str, Any] | None = None
         cc_evg_after: dict[str, Any] | None = None
-        cc_evg_verdict: dict[str, Any] | None = None
         cc_evg_frozen_script: str | None = None
         cc_evg_frozen_checklist: list[dict[str, str]] = []
         cc_evg_status = "SKIPPED"
@@ -1749,29 +1846,26 @@ def _run_acp_episode(
         rollback_receipt: dict[str, Any] | None = None
 
         try:
-            init_resp = client.request(
-                "initialize",
-                {
-                    "protocolVersion": 1,
-                    "clientInfo": {"name": "pele-acp-driver", "version": "1.1.0"},
-                    "clientCapabilities": {
-                        "_meta": {
-                            "github.com/copilot": {
-                                "interactive": False,
-                                "events": [
-                                    "assistant.turn_start",
-                                    "assistant.turn_end",
-                                    "assistant.message",
-                                    "assistant.idle",
-                                    "session.idle",
-                                    "session.usage_checkpoint",
-                                ],
-                            }
+            init_params = {
+                "protocolVersion": 1,
+                "clientInfo": {"name": "pele-acp-driver", "version": "1.1.0"},
+                "clientCapabilities": {
+                    "_meta": {
+                        "github.com/copilot": {
+                            "interactive": False,
+                            "events": [
+                                "assistant.turn_start",
+                                "assistant.turn_end",
+                                "assistant.message",
+                                "assistant.idle",
+                                "session.idle",
+                                "session.usage_checkpoint",
+                            ],
                         }
-                    },
+                    }
                 },
-                timeout_s=30.0,
-            )
+            }
+            init_resp = client.request("initialize", init_params, timeout_s=30.0)
             if "error" in init_resp:
                 stderr_hint = " | ".join(client.stderr_lines[-5:])
                 raise RuntimeError(f"ACP initialize error: {init_resp['error']} stderr={stderr_hint!r}")
@@ -1808,84 +1902,60 @@ def _run_acp_episode(
                     requested_model=model,
                 )
 
-            # Read-only host interlude.
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
                 if cc_evg_mode:
                     turn1_reply = _assistant_summary(turn1_events)
                     cold_ctx = run_container_cc_evg_context(
-                        toolbox, task_container, workdir, host_backup=host_backup,
+                        toolbox, task_container, workdir, host_backup=host_backup, deadline=cc_deadline,
                     )
                     if not cold_ctx.get("ok"):
                         cc_evg_status = "INCONCLUSIVE"
                         cc_evg_reason = str(cold_ctx.get("error") or "cold_context_unavailable")
                     else:
+                        cold_home = os.path.join(tmp_root, "cold_home")
+                        cold_cwd = os.path.join(tmp_root, "cold_cwd")
+                        os.makedirs(cold_home)
+                        os.makedirs(cold_cwd)
+                        cold_prompt = cc_evg.build_cold_verifier_prompt(
+                            turn1_prompt, cold_ctx["inventory"], cold_ctx["excerpts"],
+                        )
                         try:
-                            v_new_resp = client.request(
-                                "session/new",
-                                {"cwd": blind_cwd, "mcpServers": []},
-                                timeout_s=45.0,
+                            (cc_evg_verifier_session_id, cc_evg_verifier_summary,
+                             cc_evg_reason, v_reply) = _run_cold_verifier(
+                                [*common_cmd, "--available-tools="], cold_cwd,
+                                sanitized_copilot_env(token, cold_home, gh_config_dir),
+                                init_params, cold_prompt, solver_session=session_id, model=model,
+                                deadline=cc_deadline, prompt_cap=sub_deadline_cap_s,
                             )
-                        except (TimeoutError, ConnectionError, OSError):
-                            v_new_resp = {"error": "cold_session_error"}
-                        v_res = v_new_resp.get("result") if isinstance(v_new_resp, dict) else None
-                        cand_vid = str((v_res or {}).get("sessionId") or "")
-                        if "error" in v_new_resp or not cand_vid or cand_vid == session_id:
-                            cc_evg_status = "INCONCLUSIVE"
+                        except TimeoutError:
+                            cc_evg_reason = "verifier_timeout"
+                        except (ConnectionError, OSError):
                             cc_evg_reason = "cold_session_unavailable"
+                        if cc_evg_reason != "ok":
+                            cc_evg_status = "INCONCLUSIVE"
                         else:
-                            cc_evg_verifier_session_id = cand_vid
-                            # Hard cold-context isolation: pass ONLY raw instruction + workspace inventory + excerpts.
-                            cold_prompt = cc_evg.build_cold_verifier_prompt(
-                                turn1_prompt,
-                                cold_ctx["inventory"],
-                                cold_ctx["excerpts"],
-                            )
-                            v_timeout = max(5.0, min(sub_deadline_cap_s, t_end - time.monotonic() - cancel_margin_s))
-                            try:
-                                cc_evg_verifier_resp, cc_evg_verifier_status, _ = client.send_prompt(
-                                    cc_evg_verifier_session_id,
-                                    cold_prompt,
-                                    timeout_s=v_timeout,
-                                )
-                            except (TimeoutError, ConnectionError, OSError):
-                                cc_evg_verifier_resp, cc_evg_verifier_status = None, "error"
-                            v_events = _read_session_events(cop_home, cc_evg_verifier_session_id)
-                            cc_evg_verifier_summary = _summarize_events_slice(
-                                v_events,
-                                cc_evg_verifier_resp,
-                                turn_status=cc_evg_verifier_status,
-                                requested_model=model,
-                            )
-                            if cc_evg_verifier_status != "ok":
+                            parsed_v = cc_evg.parse_verifier_response(v_reply)
+                            if parsed_v["status"] != "READY":
                                 cc_evg_status = "INCONCLUSIVE"
-                                cc_evg_reason = f"verifier_status_{cc_evg_verifier_status}"
-                            elif cc_evg_verifier_summary["served_models"] != [model]:
-                                cc_evg_status = "INCONCLUSIVE"
-                                cc_evg_reason = "verifier_model_unverified"
+                                cc_evg_reason = parsed_v["reason"]
                             else:
-                                parsed_v = cc_evg.parse_verifier_response(_assistant_summary(v_events))
-                                if parsed_v["status"] != "READY":
-                                    cc_evg_status = "INCONCLUSIVE"
-                                    cc_evg_reason = parsed_v["reason"]
-                                else:
-                                    cc_evg_frozen_script = parsed_v["verification_script"]
-                                    cc_evg_frozen_checklist = parsed_v["checklist"]
-                                    cc_evg_before = run_container_cc_evg_script(
-                                        toolbox,
-                                        task_container,
-                                        workdir,
-                                        host_backup=host_backup,
-                                        script=cc_evg_frozen_script,
-                                        checklist=cc_evg_frozen_checklist,
+                                cc_evg_frozen_script = parsed_v["verification_script"]
+                                cc_evg_frozen_checklist = parsed_v["checklist"]
+                                cc_evg_before = run_container_cc_evg_script(
+                                    toolbox, task_container, workdir, host_backup=host_backup,
+                                    script=cc_evg_frozen_script, checklist=cc_evg_frozen_checklist,
+                                    deadline=cc_deadline,
+                                )
+                                cc_evg_status = str(cc_evg_before["status"])
+                                cc_evg_reason = str(cc_evg_before["reason"])
+                                if cc_evg_status == "FAIL" and not cc_evg_shadow:
+                                    interlude_d_evg = run_container_d_evg(
+                                        toolbox, task_container, workdir,
+                                        host_backup=host_backup, final_reply=turn1_reply,
+                                        expected_generation=cc_evg_before["workspace_generation"],
+                                        deadline=cc_deadline,
                                     )
-                                    cc_evg_status = str(cc_evg_before["status"])
-                                    cc_evg_reason = str(cc_evg_before["reason"])
-                                    if cc_evg_status == "FAIL" and not cc_evg_shadow:
-                                        interlude_d_evg = run_container_d_evg(
-                                            toolbox, task_container, workdir,
-                                            host_backup=host_backup, final_reply=turn1_reply,
-                                        )
                 elif d_evg_mode:
                     turn1_reply = _assistant_summary(turn1_events)
                     interlude_d_evg = run_container_d_evg(
@@ -1935,8 +2005,15 @@ def _run_acp_episode(
                 if trigger_bool:
                     snapshot_owner = uuid.uuid4().hex
                     try:
+                        snapshot_options = {}
+                        if cc_evg_before is not None:
+                            snapshot_options = {
+                                "expected_generation": cc_evg_before["workspace_generation"],
+                                "deadline": cc_deadline,
+                            }
                         snapshot_meta = run_container_snapshot(
                             toolbox, task_container, workdir, host_backup=host_backup, owner=snapshot_owner,
+                            **snapshot_options,
                         )
                         if full_workspace_mode:
                             assert interlude_d_evg is not None
@@ -1993,6 +2070,10 @@ def _run_acp_episode(
                     time_left = t_end - t2_start
                     trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
                     remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
+                    if cc_evg_mode:
+                        remaining = min(
+                            remaining, cc_deadline - t2_start - (cc_evg.SCRIPT_CLEANUP_S + 12),
+                        )
                     if trigger_bool and remaining < 1:
                         trigger_bool, trigger_reason = False, "insufficient_verification_budget"
                 if trigger_bool:
@@ -2017,14 +2098,18 @@ def _run_acp_episode(
                     post_valid, post_valid_reason = False, "post_validation_error"
                     turn2_status = "error"
                     try:
+                        prompt_options = {"cancel_grace_s": 1.0} if cc_evg_mode else {}
                         turn2_resp, turn2_status, turn2_cancel_lat = client.send_prompt(
-                            session_id, t2_prompt, timeout_s=turn2_sub_deadline_s
+                            session_id, t2_prompt, timeout_s=turn2_sub_deadline_s, **prompt_options,
                         )
                         turn2_elapsed_s = round(time.monotonic() - t2_start, 3)
                         if turn2_status == "cancelled":
                             turn2_cancel_reason = client.last_cancel_reason
                             turn2_margin_at_cancel_s = round(t_end - time.monotonic(), 3)
-                        shutdown_confirmed = client.close() is not None
+                        shutdown_confirmed = (
+                            client.close(timeout_s=min(5, cc_deadline - time.monotonic()))
+                            if cc_evg_mode else client.close()
+                        ) is not None
                         reply_error = None
                         if shutdown_confirmed:
                             followup_events = _read_session_events(cop_home, session_id)
@@ -2061,7 +2146,6 @@ def _run_acp_episode(
                                 assert cc_evg_before is not None
                                 assert cc_evg_frozen_script is not None
                                 assert interlude_d_evg is not None
-                                # Re-run the EXACT frozen verification_script post-repair.
                                 cc_evg_after = run_container_cc_evg_script(
                                     toolbox,
                                     task_container,
@@ -2069,21 +2153,27 @@ def _run_acp_episode(
                                     host_backup=host_backup,
                                     script=cc_evg_frozen_script,
                                     checklist=cc_evg_frozen_checklist,
+                                    deadline=cc_deadline,
                                 )
-                                after_d_evg = run_container_d_evg(
-                                    toolbox, task_container, workdir, host_backup=host_backup,
-                                    final_reply="\n".join((turn1_reply, turn2_reply)),
-                                    protected_inputs=protected_inputs,
-                                )
+                                if cc_evg_after["status"] in ("PASS", "FAIL"):
+                                    after_d_evg = run_container_d_evg(
+                                        toolbox, task_container, workdir, host_backup=host_backup,
+                                        final_reply="\n".join((turn1_reply, turn2_reply)),
+                                        protected_inputs=protected_inputs,
+                                        expected_generation=cc_evg_after["workspace_generation"],
+                                        deadline=cc_deadline,
+                                    )
                                 cc_evg_verdict = cc_evg.compare_cc_evg_repair(
                                     cc_evg_before,
                                     cc_evg_after,
                                     d_evg_before=interlude_d_evg,
                                     d_evg_after=after_d_evg,
                                 )
-                                if cc_evg_verdict["should_rollback"]:
+                                if after_d_evg is not None and after_d_evg.get("generation_matches") is False:
+                                    post_valid_reason = "verdict_generation_mismatch"
+                                elif cc_evg_verdict["should_rollback"]:
                                     post_valid_reason = cc_evg_verdict["reason"]
-                                elif after_d_evg.get("inputs_unchanged") is not True:
+                                elif after_d_evg is None or after_d_evg.get("inputs_unchanged") is not True:
                                     post_valid_reason = "pre_existing_input_changed"
                                 elif after_d_evg.get("generation_matches") is not True:
                                     post_valid_reason = "verdict_generation_mismatch"
@@ -2131,7 +2221,10 @@ def _run_acp_episode(
                 )
         finally:
             try:
-                acp_exit_code = client.close()
+                acp_exit_code = (
+                    client.close(timeout_s=min(5, t_end - time.monotonic()))
+                    if cc_evg_mode else client.close()
+                )
                 if turn2_executed and not post_valid and acp_exit_code is not None:
                     rollback_attempted = True
                     try:
@@ -2204,15 +2297,6 @@ def _run_acp_episode(
             )
             turn2_summary["served_models"] = route_summary["served_models"]
             turn2_summary["route_verified"] = route_summary["route_verified"]
-        if cc_evg_verifier_session_id:
-            cc_evg_verifier_summary = _summarize_events_slice(
-                _read_session_events(cop_home, cc_evg_verifier_session_id),
-                cc_evg_verifier_resp,
-                turn_status=cc_evg_verifier_status,
-                requested_model=model,
-                shutdown_confirmed=acp_exit_code is not None,
-            )
-
         episode_telemetry = build_episode_telemetry(
             turn1_summary,
             turn2_summary if turn2_executed else None,
@@ -2383,7 +2467,7 @@ def _run_acp_episode(
                 checklist_count=len(cc_evg_frozen_checklist),
                 passed_count=int((cc_evg_before or {}).get("passed_count", 0)),
                 failed_count=int((cc_evg_before or {}).get("failed_count", 0)),
-                failed_assertions=(cc_evg_before or {}).get("failed_assertions") or (),
+                results=(cc_evg_before or {}).get("results") or (),
                 shadow=cc_evg_shadow,
                 repair_attempted=turn2_executed,
                 repair_skipped=(cc_evg_status == "FAIL" and not turn2_executed),

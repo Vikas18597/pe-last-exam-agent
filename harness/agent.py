@@ -407,7 +407,6 @@ class Agent:
             await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
             return final
 
-        # Strict cold-context isolation: pass ONLY raw instruction + workspace inventory + excerpts.
         cold_messages = cc_evg.build_cold_verifier_messages(
             self.session.instruction,
             cold_ctx["inventory"],
@@ -420,14 +419,10 @@ class Agent:
             tools=[],
         )
         try:
-            if deadline is not None:
-                rem = deadline - asyncio.get_running_loop().time()
-                if rem <= 0:
-                    raise asyncio.TimeoutError()
-                async with asyncio.timeout(rem):
-                    reply = await self.client.complete(cold_request)
-            else:
-                reply = await self.client.complete(cold_request)
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError()
+            async with asyncio.timeout_at(deadline):
+                reply = await self._call_cancelable(cold_request, wrap_up=False)
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except asyncio.TimeoutError:
@@ -491,7 +486,7 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=shadow,
                 script_sha256=before.get("script_sha256"),
             )
@@ -505,24 +500,9 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=True,
                 repair_attempted=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        if self._repair_turns_used >= 1:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason="repair_budget_exhausted",
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
-                shadow=False,
                 repair_skipped=True,
                 script_sha256=before.get("script_sha256"),
             )
@@ -540,7 +520,7 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=False,
                 repair_skipped=True,
                 script_sha256=before.get("script_sha256"),
@@ -555,7 +535,7 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=False,
                 repair_skipped=True,
                 script_sha256=before.get("script_sha256"),
@@ -566,14 +546,14 @@ class Agent:
         d_evg_before = await self.gate_bridge.inspect_d_evg(
             self.session, input_snapshot, final, deadline=deadline,
         )
-        if d_evg_before.get("gate_error") or d_evg_before.get("skipped"):
+        if not cc_evg.d_evg_available(d_evg_before):
             receipt = cc_evg.format_cc_evg_receipt(
                 status="FAIL",
                 reason="d_evg_baseline_unavailable",
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=False,
                 repair_skipped=True,
                 script_sha256=before.get("script_sha256"),
@@ -588,7 +568,12 @@ class Agent:
             )
             if (
                 snap.get("ok")
-                and not d_evg.captured_generation_matches(d_evg_before, snap["files"])
+                and (
+                    not d_evg.captured_generation_matches(d_evg_before, snap["files"])
+                    or before["workspace_generation"] != await self.gate_bridge._workspace_inventory(
+                        self.session, roots=roots, deadline=deadline,
+                    )
+                )
             ):
                 snap = {"ok": False}
         except (taskbridge.Cancelled, asyncio.CancelledError):
@@ -602,7 +587,7 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=False,
                 repair_skipped=True,
                 script_sha256=before.get("script_sha256"),
@@ -621,7 +606,7 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=False,
                 repair_skipped=True,
                 script_sha256=before.get("script_sha256"),
@@ -652,21 +637,14 @@ class Agent:
             repaired_final = final
             after: dict[str, Any] | None = None
             try:
-                repaired_final = await self._work(messages, require_final=True)
-                generation = await self.gate_bridge._workspace_inventory(
-                    self.session, roots=roots,
-                )
-                # Re-run the EXACT frozen verification_script post-repair.
+                async with asyncio.timeout_at(deadline):
+                    repaired_final = await self._work(messages, require_final=True)
                 after = await self.gate_bridge.run_cc_evg_script(
-                    self.session, frozen_script, frozen_checklist, roots,
+                    self.session, frozen_script, frozen_checklist, roots, deadline=deadline,
                 )
-                d_evg_after: dict[str, Any] | None = None
-                if d_evg_before is not None:
-                    d_evg_after = await self.gate_bridge.inspect_d_evg(
-                        self.session,
-                        input_snapshot,
-                        "\n".join((final, repaired_final)),
-                    )
+                d_evg_after = await self.gate_bridge.inspect_d_evg(
+                    self.session, input_snapshot, "\n".join((final, repaired_final)), deadline=deadline,
+                )
                 verdict = cc_evg.compare_cc_evg_repair(
                     before,
                     after,
@@ -674,14 +652,12 @@ class Agent:
                     d_evg_after=d_evg_after,
                 )
                 reason, accepted = verdict["reason"], verdict["accepted"]
-                if (
-                    accepted
-                    and d_evg_before is not None
-                    and not await session_inputs_unchanged(self.session, snap, checked_files)
+                if accepted and not await session_inputs_unchanged(
+                    self.session, snap, checked_files, deadline=deadline,
                 ):
                     reason, accepted = "pre_existing_input_changed", False
-                if accepted and generation != await self.gate_bridge._workspace_inventory(
-                    self.session, roots=roots,
+                if accepted and after["workspace_generation"] != await self.gate_bridge._workspace_inventory(
+                    self.session, roots=roots, deadline=deadline,
                 ):
                     reason, accepted = "verdict_generation_mismatch", False
             except (taskbridge.Cancelled, asyncio.CancelledError):
@@ -707,7 +683,7 @@ class Agent:
                     checklist_count=len(frozen_checklist),
                     passed_count=before["passed_count"],
                     failed_count=before["failed_count"],
-                    failed_assertions=before["failed_assertions"],
+                    results=before["results"],
                     shadow=False,
                     repair_attempted=True,
                     accepted=False,
@@ -727,7 +703,7 @@ class Agent:
                 checklist_count=len(frozen_checklist),
                 passed_count=before["passed_count"],
                 failed_count=before["failed_count"],
-                failed_assertions=before["failed_assertions"],
+                results=before["results"],
                 shadow=False,
                 repair_attempted=True,
                 accepted=True,
@@ -900,7 +876,7 @@ class Agent:
                         ) from exc
                     await self.session.log(
                         "non-retryable model error (status=400)"
-                        if self.settings.enable_d_evg
+                        if self.settings.enable_d_evg or self.settings.enable_cc_evg
                         else f"non-retryable model error (status=400): {str(exc)[:200]}"
                     )
                     raise

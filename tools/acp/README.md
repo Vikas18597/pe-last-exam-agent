@@ -56,14 +56,17 @@ cancellation margin.
   using `harness/cc_evg.py` alongside `d_evg.py` and `snapshot.py`. After Turn 1
   completes, the driver collects a read-only workspace inventory and bounded text
   excerpts from the container (never passing Turn-1 solver replies or events) and
-  opens a **distinct cold ACP session** (`session/new`) to obtain a strict JSON
-  checklist and executable Python verification script. The script executes
-  read-only inside the task container with a bounded timeout and sanitized
-  environment. `--mode cc_evg_shadow` records the privacy-safe `cc_evg` receipt
+  starts a **separate ACP process** with a fresh Copilot home, no tools, and
+  permission requests denied. The driver admits its strict JSON checklist
+  and Python script only after shutdown confirms zero tool calls and CHK-2
+  checks the finalized model evidence. The script runs inside the task
+  container with a bounded timeout, sanitized environment, and snapshot guard.
+  `--mode cc_evg_shadow` records the privacy-safe `cc_evg` receipt
   and exits with zero repair. `--mode cc_evg` triggers at most one bounded
   Turn-2 repair on the original warm solver session when executable assertions
   fail, then re-runs the exact frozen verification script plus D-EVG regression,
-  pre-existing-input, and generation checks, rolling back byte-for-byte via
+  pre-existing-input, and generation checks within the shared deadline,
+  rolling back byte-for-byte via
   `harness/snapshot.py` on any rejection or error. Verifier session telemetry is
   recorded in `telemetry.verifier_telemetry`,
   `telemetry.episode_totals_including_verifier`, and `cc_evg.verifier_telemetry`,

@@ -200,12 +200,13 @@ def _with_directory_access(directory, operation, *args, **kwargs):
         return operation(*args, **kwargs)
 
 
-def _inventory_children(directory):
+def _inventory_children(directory, include_git=False):
     with _parent_directory(directory / ".inventory") as (_, fd):
         if fd is not None:
             os.stat(".", dir_fd=fd)
         names = os.listdir(directory if fd is None else fd)
-    return [directory / name for name in sorted(names) if os.path.normcase(name) != ".git"]
+    return [directory / name for name in sorted(names)
+            if include_git or os.path.normcase(name) != ".git"]
 
 
 def _is_directory_record(entry: str) -> bool:
@@ -393,6 +394,7 @@ def _match_root_and_check_regular(
 
 def _walk_inventory(
     root: Path, *, failures: list[str] | None = None, recover: bool = False,
+    include_git: bool = False,
 ) -> dict[str, tuple[str, tuple[int, ...]]]:
     """Returns the workspace inventory (excluding .git) without following links."""
     root_stat, root_kind = _entry_metadata(root)
@@ -404,8 +406,8 @@ def _walk_inventory(
             _check_parents(current)
             if _entry_kind(current) != "directory":
                 raise ValueError("workspace directory changed during inventory")
-            children = (_with_directory_access(current, _inventory_children, current)
-                        if recover else _inventory_children(current))
+            children = (_with_directory_access(current, _inventory_children, current, include_git)
+                        if recover else _inventory_children(current, include_git))
         except OSError:
             if failures is None:
                 raise
@@ -424,6 +426,31 @@ def _walk_inventory(
             if _is_directory_record(kind):
                 stack.append(child)
     return dict(sorted(records.items()))
+
+
+def restore_local_workspace(root: Path, entries, files) -> None:
+    root = _prepare_workspace_root(root)
+    current = _walk_inventory(root, recover=True, include_git=True)
+    for rel in sorted(current, key=lambda path: len(Path(path).parts), reverse=True):
+        kind = current[rel][0]
+        original = entries.get(rel)
+        if original is None or kind.partition(":")[0] != original[0].partition(":")[0]:
+            _with_directory_access((root / rel).parent, _remove_entry, root / rel, kind)
+    for rel, (kind, _) in entries.items():
+        leaf = root / rel
+        if _is_directory_record(kind):
+            if rel != ".":
+                _with_directory_access(leaf.parent, _ensure_directory, leaf)
+        elif kind == "file":
+            data, digest, mode = files[rel]
+            if not _regular_matches(leaf, digest, len(data), mode):
+                _with_directory_access(leaf.parent, _restore_regular, leaf, data, digest, mode)
+        elif current.get(rel, (None,))[0] != kind:
+            _with_directory_access(leaf.parent, _restore_link, leaf, kind)
+    for rel in reversed(entries):
+        kind = entries[rel][0]
+        if _is_directory_record(kind):
+            _set_directory_mode(root / rel, int(kind.split(":")[1], 8))
 
 
 def _sha256_regular(path: Path, limit: int = MAX_SNAPSHOT_FILE_BYTES, anchor_fd=None) -> tuple[str, int]:
@@ -662,19 +689,19 @@ async def _session_read(
             return bytes(data), tuple(current)
 
 
-async def session_inputs_unchanged(session, snapshot_record, deliverables) -> bool:
+async def session_inputs_unchanged(session, snapshot_record, deliverables, *, deadline=None) -> bool:
     try:
         for path in snapshot_record["files"].keys() - set(deliverables):
             record = snapshot_record["files"][path]
             match = await _session_file_command(session, {
                 "op": "matches", "path": path, "sha256": record["sha256"],
                 "size": record["size_bytes"], "mode": record["mode"],
-            })
+            }, deadline=deadline)
             if match["matches"] is not True:
                 return False
         for path, entry in snapshot_record["pre_repair_inventory"].items():
             if entry != "file" and (
-                await _session_file_command(session, {"op": "entry", "path": path})
+                await _session_file_command(session, {"op": "entry", "path": path}, deadline=deadline)
             )["entry"] != entry:
                 return False
     except Exception as exc:

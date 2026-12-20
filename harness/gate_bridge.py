@@ -15,9 +15,8 @@ from typing import Any
 import zlib
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness import cc_evg, d_evg, pre_exit_gate
+from harness import cc_evg, d_evg, pre_exit_gate, snapshot
 from harness.snapshot import (
-    MAX_SNAPSHOT_FILE_BYTES,
     RELAY_MAX_ARG_BYTES,
     _PATH_SCRIPT,
     _inventory_children,
@@ -435,160 +434,21 @@ except _GateGuardLostError as exc:
 
 
 _CC_EVG_EXEC = """
-import base64, hashlib, json, os, stat, subprocess, sys, tempfile, threading, zlib
-
+import base64, json, linecache, sys, time, types, zlib
 req = json.loads(sys.argv[1])
-roots = [os.path.realpath(r) for r in req["roots"] if os.path.isdir(r)]
-max_hash = int(req["max_hash_bytes"])
-max_out = int(req["max_stdout_bytes"])
-max_err = int(req["max_stderr_bytes"])
-timeout_s = max(0.1, float(req["timeout_s"]))
-safe_keys = tuple(req["safe_env_keys"])
-sensitive = tuple(req["sensitive_env_tokens"])
-
-def _fp(root_list):
-    entries = {}
-    hashes = {}
-    for root in root_list:
-        r_entries = {}
-        stack = [root]
-        while stack:
-            cur = stack.pop()
-            try:
-                it = os.scandir(cur)
-            except OSError:
-                return None
-            with it:
-                for ent in it:
-                    p = ent.path
-                    rel = os.path.relpath(p, root).replace(os.sep, "/")
-                    try:
-                        st = os.lstat(p)
-                    except OSError:
-                        return None
-                    mode = st.st_mode
-                    if stat.S_ISLNK(mode):
-                        try:
-                            tgt = os.readlink(p)
-                        except OSError:
-                            return None
-                        r_entries[rel] = ("symlink", tgt)
-                    elif stat.S_ISDIR(mode):
-                        r_entries[rel] = ("dir", None)
-                        stack.append(p)
-                    elif stat.S_ISREG(mode):
-                        r_entries[rel] = ("file", (st.st_size, st.st_mtime_ns))
-                        if st.st_size <= max_hash:
-                            h = hashlib.sha256()
-                            try:
-                                with open(p, "rb") as fh:
-                                    while True:
-                                        chunk = fh.read(65536)
-                                        if not chunk:
-                                            break
-                                        h.update(chunk)
-                            except OSError:
-                                return None
-                            hashes[root + "::" + rel] = h.hexdigest()
-                    else:
-                        r_entries[rel] = ("special", mode)
-        entries[root] = r_entries
-    return (entries, hashes)
-
-def _drain(stream, limit, box):
-    buf = bytearray()
-    trunc = False
-    try:
-        while True:
-            chunk = stream.read(8192)
-            if not chunk:
-                break
-            if len(buf) < limit:
-                take = min(len(chunk), limit - len(buf))
-                buf.extend(chunk[:take])
-                if take < len(chunk):
-                    trunc = True
-            else:
-                trunc = True
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-    box.append(bytes(buf))
-    box.append(trunc)
-
-before_fp = _fp(roots)
-if before_fp is None:
-    print(json.dumps({"fp_error": True}))
-    sys.exit(0)
-
+deadline = time.monotonic() + req["run_budget_s"]
+for name in ("snapshot", "cc_evg"):
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    filename = "<cc-evg-" + name + ">"
+    source = zlib.decompress(base64.b64decode(req[name])).decode("utf-8")
+    linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+    exec(compile(source, filename, "exec"), module.__dict__)
 script = zlib.decompress(base64.b64decode(req["script_zlib_b64"])).decode("utf-8")
-cwd = req.get("workdir")
-if not cwd or not os.path.isdir(cwd):
-    cwd = roots[0] if roots else os.getcwd()
-
-timed_out = False
-exit_code = None
-out_bytes = b""
-out_trunc = False
-err_bytes = b""
-
-with tempfile.TemporaryDirectory(prefix="cc_evg_") as td:
-    iso_tmp = os.path.join(td, "tmp")
-    os.makedirs(iso_tmp, mode=0o700, exist_ok=True)
-    sp = os.path.join(td, "verify_cc_evg.py")
-    with open(sp, "w", encoding="utf-8", newline="\\n") as fh:
-        fh.write(script)
-    env = {}
-    for k in safe_keys:
-        v = os.environ.get(k)
-        if v is not None and not any(tok in k.upper() for tok in sensitive):
-            env[k] = v
-    env["TMPDIR"] = iso_tmp
-    env["TMP"] = iso_tmp
-    env["TEMP"] = iso_tmp
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONNOUSERSITE"] = "1"
-    proc = subprocess.Popen(
-        [sys.executable, "-I", "-B", sp],
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    ob, eb = [], []
-    t1 = threading.Thread(target=_drain, args=(proc.stdout, max_out, ob), daemon=True)
-    t2 = threading.Thread(target=_drain, args=(proc.stderr, max_err, eb), daemon=True)
-    t1.start(); t2.start()
-    try:
-        exit_code = proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-    t1.join(timeout=2.0); t2.join(timeout=2.0)
-    if len(ob) >= 2:
-        out_bytes, out_trunc = ob[0], ob[1]
-    if len(eb) >= 1:
-        err_bytes = eb[0]
-
-after_fp = _fp(roots)
-mutated = after_fp is None or after_fp != before_fp
-err_text = err_bytes.decode("utf-8", errors="replace")
-print(json.dumps({
-    "fp_error": False,
-    "timed_out": timed_out,
-    "exit_code": exit_code,
-    "stdout": out_bytes.decode("utf-8", errors="replace"),
-    "stdout_truncated": out_trunc,
-    "stderr_has_traceback": "Traceback (most recent call last):" in err_text,
-    "workspace_mutated": mutated,
-}))
+print(json.dumps(module.run_verification_script(
+    script, req["checklist"], req["roots"], workdir=req["workdir"],
+    timeout_s=req["timeout_s"], deadline=deadline,
+)))
 """
 
 
@@ -1275,9 +1135,9 @@ class PreExitGateBridge:
                 })
 
             excerpts: dict[str, str] = {}
-            remaining_chars = cc_evg.MAX_TOTAL_EXCERPT_CHARS
+            remaining_bytes = cc_evg.MAX_TOTAL_EXCERPT_BYTES
             for fp, info, ext in candidates[: cc_evg.MAX_INVENTORY_ENTRIES]:
-                if len(excerpts) >= cc_evg.MAX_EXCERPT_FILES or remaining_chars <= 0:
+                if len(excerpts) >= cc_evg.MAX_EXCERPT_FILES or remaining_bytes <= 0:
                     break
                 size_bytes = int(info[0])
                 if (
@@ -1292,13 +1152,15 @@ class PreExitGateBridge:
                     )
                 except (taskbridge.Cancelled, asyncio.CancelledError):
                     raise
+                except TimeoutError:
+                    raise
                 except Exception:
                     continue
-                per_cap = min(cc_evg.MAX_EXCERPT_CHARS_PER_FILE, remaining_chars)
-                excerpt = cc_evg.extract_safe_text_excerpt(raw, max_chars=per_cap)
+                per_cap = min(cc_evg.MAX_EXCERPT_BYTES_PER_FILE, remaining_bytes)
+                excerpt = cc_evg.extract_safe_text_excerpt(raw, max_bytes=per_cap)
                 if excerpt is not None:
                     excerpts[fp] = excerpt
-                    remaining_chars -= len(excerpt)
+                    remaining_bytes -= len(excerpt.encode("utf-8"))
 
             return {
                 "ok": True,
@@ -1325,145 +1187,66 @@ class PreExitGateBridge:
         checklist: list[dict[str, str]],
         roots: list[str],
         *,
-        timeout_sec: float = cc_evg.DEFAULT_SCRIPT_TIMEOUT_S,
+        timeout_sec: float | None = None,
         deadline: float | None = None,
     ) -> dict[str, Any]:
         """Runs a frozen CC-EVG verification script read-only inside the task container."""
         script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
         canonical_roots = _canonical_workspace_roots(list(roots))
-        # Leave headroom for before/after inventory checks alongside script timeout.
+        timeout_sec = cc_evg.DEFAULT_SCRIPT_TIMEOUT_S if timeout_sec is None else timeout_sec
         gate_deadline = asyncio.get_running_loop().time() + timeout_sec + 15.0
         deadline = gate_deadline if deadline is None else min(deadline, gate_deadline)
-        try:
-            before_inv = await self._workspace_inventory(
-                session,
-                roots=canonical_roots,
-                timeout_sec=timeout_sec,
-                deadline=deadline,
-            )
-            rem = self._remaining(deadline, timeout_sec)
-            effective_timeout = max(0.5, min(float(timeout_sec), rem))
-            max_out = min(
-                cc_evg.MAX_SCRIPT_STDOUT_BYTES,
-                max(8192, (protocol.MAX_OUTPUT_BYTES - 4096) // 2),
-            )
-            compressed = base64.b64encode(
-                zlib.compress(script.encode("utf-8"), 9)
-            ).decode("ascii")
-            request = {
-                "script_zlib_b64": compressed,
-                "roots": canonical_roots,
-                "workdir": getattr(session, "workdir", None) or canonical_roots[0],
-                "timeout_s": effective_timeout,
-                "max_stdout_bytes": max_out,
-                "max_stderr_bytes": cc_evg.MAX_SCRIPT_STDERR_BYTES,
-                "max_hash_bytes": MAX_SNAPSHOT_FILE_BYTES,
-                "safe_env_keys": list(cc_evg._SAFE_ENV_KEYS),
-                "sensitive_env_tokens": list(cc_evg._SENSITIVE_ENV_TOKENS),
-            }
-            try:
-                cmd = _build_python_cmd(_CC_EVG_EXEC, request)
-            except RuntimeError:
-                return cc_evg.evaluate_script_execution(
-                    checklist=checklist,
-                    script_sha256=script_sha,
-                    timed_out=False,
-                    exit_code=None,
-                    stdout_text="",
-                    stdout_truncated=False,
-                    stderr_has_traceback=False,
-                    workspace_mutated=False,
-                )
 
-            exec_budget = max(1.0, effective_timeout + 5.0)
-            async with asyncio.timeout(min(self._remaining(deadline, timeout_sec), exec_budget)):
-                res = await session.exec(cmd, timeout_sec=max(1, int(exec_budget)))
-            if res.get("timed_out"):
-                return cc_evg.evaluate_script_execution(
-                    checklist=checklist,
-                    script_sha256=script_sha,
-                    timed_out=True,
-                    exit_code=None,
-                    stdout_text="",
-                    stdout_truncated=False,
-                    stderr_has_traceback=False,
-                    workspace_mutated=False,
-                )
-            if res.get("truncated"):
-                return cc_evg.evaluate_script_execution(
-                    checklist=checklist,
-                    script_sha256=script_sha,
-                    timed_out=False,
-                    exit_code=res.get("exit_code"),
-                    stdout_text="",
-                    stdout_truncated=True,
-                    stderr_has_traceback=False,
-                    workspace_mutated=False,
-                )
-            if res.get("exit_code") != 0:
-                return cc_evg.evaluate_script_execution(
-                    checklist=checklist,
-                    script_sha256=script_sha,
-                    timed_out=False,
-                    exit_code=None,
-                    stdout_text="",
-                    stdout_truncated=False,
-                    stderr_has_traceback=False,
-                    workspace_mutated=False,
-                )
-            payload = _extract_json(str(res.get("output", "")))
-            if payload.get("fp_error"):
-                return {
-                    "status": "INCONCLUSIVE",
-                    "reason": "workspace_fingerprint_failed",
-                    "checklist_count": len(checklist),
-                    "results": [],
-                    "passed_assertions": [],
-                    "failed_assertions": [],
-                    "passed_count": 0,
-                    "failed_count": 0,
-                    "workspace_mutated": False,
-                    "exit_code": None,
-                    "script_sha256": script_sha,
-                }
-            after_inv = await self._workspace_inventory(
-                session,
-                roots=canonical_roots,
-                timeout_sec=timeout_sec,
-                deadline=deadline,
-            )
-            mutated = bool(payload.get("workspace_mutated")) or (after_inv != before_inv)
+        def inconclusive(reason):
             return cc_evg.evaluate_script_execution(
-                checklist=checklist,
-                script_sha256=script_sha,
-                timed_out=bool(payload.get("timed_out")),
-                exit_code=payload.get("exit_code"),
-                stdout_text=str(payload.get("stdout") or ""),
-                stdout_truncated=bool(payload.get("stdout_truncated")),
-                stderr_has_traceback=bool(payload.get("stderr_has_traceback")),
-                workspace_mutated=mutated,
+                checklist=checklist, script_sha256=script_sha, timed_out=False,
+                exit_code=None, stdout_text="", stdout_truncated=False,
+                workspace_mutated=False, failure_reason=reason,
             )
+
+        try:
+            modules = {
+                module.__name__.rsplit(".", 1)[-1]: base64.b64encode(
+                    zlib.compress(Path(module.__file__).read_bytes(), 9)
+                ).decode("ascii")
+                for module in (snapshot, cc_evg)
+            }
+            before_inv = await self._workspace_inventory(
+                session, roots=canonical_roots, deadline=deadline,
+            )
+            exec_budget = self._remaining(deadline, timeout_sec)
+            run_budget = exec_budget - cc_evg.SCRIPT_CLEANUP_S - 1
+            if run_budget <= 0:
+                return inconclusive("script_timeout")
+            request = {
+                **modules,
+                "script_zlib_b64": base64.b64encode(zlib.compress(script.encode("utf-8"), 9)).decode("ascii"),
+                "checklist": checklist,
+                "roots": canonical_roots,
+                "workdir": getattr(session, "workdir", None),
+                "timeout_s": timeout_sec,
+                "run_budget_s": run_budget,
+            }
+            cmd = _build_python_cmd(_CC_EVG_EXEC, request)
+            async with asyncio.timeout(self._remaining(deadline, timeout_sec)):
+                res = await session.exec(cmd, timeout_sec=int(exec_budget))
+            if res.get("timed_out"):
+                return inconclusive("script_timeout")
+            if res.get("truncated"):
+                return inconclusive("script_stdout_truncated")
+            if res.get("exit_code") != 0:
+                return inconclusive("script_execution_failed")
+            payload = _extract_json(str(res.get("output", "")))
+            if payload["status"] in ("PASS", "FAIL"):
+                if payload["script_sha256"] != script_sha or before_inv != await self._workspace_inventory(
+                    session, roots=canonical_roots, deadline=deadline,
+                ):
+                    return inconclusive("verdict_generation_mismatch")
+                payload["workspace_generation"] = before_inv
+            return payload
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except TimeoutError:
-            return cc_evg.evaluate_script_execution(
-                checklist=checklist,
-                script_sha256=script_sha,
-                timed_out=True,
-                exit_code=None,
-                stdout_text="",
-                stdout_truncated=False,
-                stderr_has_traceback=False,
-                workspace_mutated=False,
-            )
+            return inconclusive("script_timeout")
         except Exception:
-            return cc_evg.evaluate_script_execution(
-                checklist=checklist,
-                script_sha256=script_sha,
-                timed_out=False,
-                exit_code=None,
-                stdout_text="",
-                stdout_truncated=False,
-                stderr_has_traceback=False,
-                workspace_mutated=False,
-            )
+            return inconclusive("script_execution_failed")

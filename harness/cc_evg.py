@@ -15,7 +15,7 @@ Hard invariants:
   same frozen ``verification_script`` with strict monotonic reduction in failed
   assertions, zero assertion regressions, and optional D-EVG regression guard.
 - Privacy-safe receipts: logs and receipts emit only status, reason, counts,
-  sanitized IDs/codes, and boolean flags — zero prompt text, zero transcripts,
+  positional references, and boolean flags — zero prompt text, zero transcripts,
   and zero deliverable file contents.
 """
 
@@ -28,37 +28,33 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 try:
-    from harness import d_evg
-    from harness import pre_exit_gate
     from harness import snapshot
 except ImportError:  # standalone container helper alongside sibling modules
-    import d_evg  # type: ignore[no-redef]
-    import pre_exit_gate  # type: ignore[no-redef]
     import snapshot  # type: ignore[no-redef]
 
 MAX_CHECKLIST_ITEMS = 25
 MAX_SCRIPT_CHARS = 32_768
 MAX_INVENTORY_ENTRIES = 200
 MAX_EXCERPT_FILE_BYTES = 16_384
-MAX_EXCERPT_CHARS_PER_FILE = 4_000
-MAX_TOTAL_EXCERPT_CHARS = 24_000
+MAX_EXCERPT_BYTES_PER_FILE = 4_000
+MAX_TOTAL_EXCERPT_BYTES = 24_000
 MAX_EXCERPT_FILES = 16
-MAX_INSTRUCTION_CHARS = 48_000
 DEFAULT_SCRIPT_TIMEOUT_S = 30.0
+SCRIPT_CLEANUP_S = 10.0
 MAX_SCRIPT_STDOUT_BYTES = 256 * 1024
 MAX_SCRIPT_STDERR_BYTES = 32 * 1024
 MAX_FAILED_ASSERTIONS = 25
 MAX_DETAIL_CHARS = 400
 MAX_REQUIREMENT_CHARS = 300
-MAX_CODE_CHARS = 64
-MAX_ID_CHARS = 64
 
 TEXT_EXCERPT_EXTS = frozenset({
     ".txt", ".md", ".json", ".csv", ".tsv", ".yaml", ".yml",
@@ -66,10 +62,9 @@ TEXT_EXCERPT_EXTS = frozenset({
     ".tex", ".log", ".dat", ".out", ".in",
 })
 
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FENCED_JSON_RE = re.compile(
-    r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$",
+    r"^```json[ \t]*\r?\n(.*?)\r?\n```[ \t]*$",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -117,6 +112,15 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant rejected: {token}")
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def _clean_single_line(text: str, limit: int) -> str:
     collapsed = " ".join(text.replace("\x00", "").split())
     if len(collapsed) <= limit:
@@ -124,29 +128,17 @@ def _clean_single_line(text: str, limit: int) -> str:
     return collapsed[: max(0, limit - 3)] + "..."
 
 
-def _sanitize_code(raw: Any, default: str) -> str:
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if _CODE_RE.match(cleaned):
-            return cleaned
-    return default
-
-
 def _sanitize_id(raw: Any) -> str | None:
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if _ID_RE.match(cleaned):
-            return cleaned
-    return None
+    return raw if isinstance(raw, str) and _SLUG_RE.fullmatch(raw) else None
 
 
 def extract_safe_text_excerpt(
     raw_bytes: bytes,
     *,
-    max_chars: int = MAX_EXCERPT_CHARS_PER_FILE,
+    max_bytes: int = MAX_EXCERPT_BYTES_PER_FILE,
 ) -> str | None:
     """Returns a bounded UTF-8 text excerpt or None for binary/opaque content."""
-    if not raw_bytes or b"\x00" in raw_bytes:
+    if max_bytes <= 0 or not raw_bytes or b"\x00" in raw_bytes:
         return None
     try:
         text = raw_bytes.decode("utf-8")
@@ -159,12 +151,14 @@ def extract_safe_text_excerpt(
     )
     if non_printable > max(2, len(text) // 10):
         return None
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if len(normalized) > max_chars:
-        marker = "\n...[truncated]"
-        keep = max(0, max_chars - len(marker))
-        return normalized[:keep] + marker
-    return normalized
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    if len(normalized) <= max_bytes:
+        return normalized.decode("utf-8")
+    marker = b"\n...[truncated]"
+    if len(marker) >= max_bytes:
+        marker = b""
+    prefix = normalized[:max_bytes - len(marker)].decode("utf-8", errors="ignore")
+    return prefix + marker.decode("ascii") if prefix.strip() else None
 
 
 def collect_cold_workspace_context(
@@ -173,10 +167,16 @@ def collect_cold_workspace_context(
     max_entries: int = MAX_INVENTORY_ENTRIES,
     max_excerpt_files: int = MAX_EXCERPT_FILES,
     max_file_bytes: int = MAX_EXCERPT_FILE_BYTES,
-    max_excerpt_chars_per_file: int = MAX_EXCERPT_CHARS_PER_FILE,
-    max_total_excerpt_chars: int = MAX_TOTAL_EXCERPT_CHARS,
+    max_excerpt_bytes_per_file: int = MAX_EXCERPT_BYTES_PER_FILE,
+    max_total_excerpt_bytes: int = MAX_TOTAL_EXCERPT_BYTES,
 ) -> dict[str, Any]:
     """Collects deterministic, symlink-safe inventory and bounded text excerpts."""
+    if __package__:
+        from harness import d_evg, pre_exit_gate
+    else:
+        import d_evg
+        import pre_exit_gate
+
     try:
         allowed = snapshot._normalize_roots(roots)
         if not allowed:
@@ -209,10 +209,7 @@ def collect_cold_workspace_context(
 
         file_paths.sort(key=lambda item: item[0])
         for full_str, leaf, size_bytes, ext in file_paths[:max_entries]:
-            matched_root = next(
-                (r for r in allowed if r in leaf.parents),
-                allowed[0],
-            )
+            matched_root = next(r for r in allowed if r in leaf.parents)
             relpath = leaf.relative_to(matched_root).as_posix()
             inventory.append({
                 "path": full_str,
@@ -222,9 +219,9 @@ def collect_cold_workspace_context(
             })
 
         excerpts: dict[str, str] = {}
-        remaining_chars = max_total_excerpt_chars
+        remaining_bytes = max_total_excerpt_bytes
         for full_str, leaf, size_bytes, ext in file_paths[:max_entries]:
-            if len(excerpts) >= max_excerpt_files or remaining_chars <= 0:
+            if len(excerpts) >= max_excerpt_files or remaining_bytes <= 0:
                 break
             if ext not in TEXT_EXCERPT_EXTS or size_bytes <= 0 or size_bytes > max_file_bytes:
                 continue
@@ -232,11 +229,11 @@ def collect_cold_workspace_context(
                 raw, _ = snapshot._capture_regular(leaf, max_file_bytes)
             except (OSError, ValueError):
                 continue
-            per_file_cap = min(max_excerpt_chars_per_file, remaining_chars)
-            excerpt = extract_safe_text_excerpt(raw, max_chars=per_file_cap)
+            per_file_cap = min(max_excerpt_bytes_per_file, remaining_bytes)
+            excerpt = extract_safe_text_excerpt(raw, max_bytes=per_file_cap)
             if excerpt is not None:
                 excerpts[full_str] = excerpt
-                remaining_chars -= len(excerpt)
+                remaining_bytes -= len(excerpt.encode("utf-8"))
 
         return {
             "ok": True,
@@ -269,8 +266,8 @@ def _normalize_inventory(
         size_bytes = item.get("size_bytes")
         ext = item.get("ext")
         entry: dict[str, Any] = {
-            "path": path.strip(),
-            "relpath": relpath.strip() if isinstance(relpath, str) and relpath.strip() else path.strip(),
+            "path": path,
+            "relpath": relpath if isinstance(relpath, str) and relpath else path,
             "size_bytes": int(size_bytes) if type(size_bytes) is int and size_bytes >= 0 else 0,
             "ext": ext.strip().lower() if isinstance(ext, str) else os.path.splitext(path)[1].lower(),
         }
@@ -280,59 +277,44 @@ def _normalize_inventory(
 
 
 def _normalize_excerpts(
-    excerpts: Mapping[str, str] | Sequence[Mapping[str, Any]] | None,
+    excerpts: Mapping[str, str] | None,
 ) -> dict[str, str]:
     pairs: list[tuple[str, str]] = []
     if isinstance(excerpts, Mapping):
         for path, text in excerpts.items():
             if isinstance(path, str) and isinstance(text, str):
-                pairs.append((path.strip(), text))
-    elif isinstance(excerpts, Sequence) and not isinstance(excerpts, (str, bytes)):
-        for item in excerpts:
-            if isinstance(item, Mapping):
-                path = item.get("path")
-                text = item.get("excerpt", item.get("content"))
-                if isinstance(path, str) and isinstance(text, str):
-                    pairs.append((path.strip(), text))
+                pairs.append((path, text))
 
     pairs.sort(key=lambda item: item[0])
     bounded: dict[str, str] = {}
-    remaining = MAX_TOTAL_EXCERPT_CHARS
+    remaining = MAX_TOTAL_EXCERPT_BYTES
     for path, text in pairs:
         if len(bounded) >= MAX_EXCERPT_FILES or remaining <= 0:
             break
-        if not path or "\x00" in path or "\x00" in text:
+        if not path or "\x00" in path:
             continue
-        per_cap = min(MAX_EXCERPT_CHARS_PER_FILE, remaining)
-        cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-        if len(cleaned) > per_cap:
-            marker = "\n...[truncated]"
-            cleaned = cleaned[: max(0, per_cap - len(marker))] + marker
-        if not cleaned.strip():
+        per_cap = min(MAX_EXCERPT_BYTES_PER_FILE, remaining)
+        cleaned = extract_safe_text_excerpt(text.encode("utf-8"), max_bytes=per_cap)
+        if cleaned is None:
             continue
         bounded[path] = cleaned
-        remaining -= len(cleaned)
+        remaining -= len(cleaned.encode("utf-8"))
     return bounded
 
 
 def build_cold_verifier_messages(
     raw_instruction: str,
     inventory: Sequence[Mapping[str, Any]],
-    excerpts: Mapping[str, str] | Sequence[Mapping[str, Any]] | None = None,
+    excerpts: Mapping[str, str] | None = None,
 ) -> list[dict[str, str]]:
     """Builds strictly cold-context verifier messages (zero solver history/summary)."""
     if not isinstance(raw_instruction, str):
         raise TypeError("raw_instruction must be a string")
-    bounded_instruction = raw_instruction.replace("\x00", "")
-    if len(bounded_instruction) > MAX_INSTRUCTION_CHARS:
-        bounded_instruction = (
-            bounded_instruction[: MAX_INSTRUCTION_CHARS - 16] + "\n...[truncated]"
-        )
     norm_inventory = _normalize_inventory(inventory)
     norm_excerpts = _normalize_excerpts(excerpts)
 
     payload = {
-        "task_instruction": bounded_instruction,
+        "task_instruction": raw_instruction,
         "workspace_inventory": norm_inventory,
         "readonly_excerpts": norm_excerpts,
     }
@@ -352,7 +334,7 @@ def build_cold_verifier_messages(
 def build_cold_verifier_prompt(
     raw_instruction: str,
     inventory: Sequence[Mapping[str, Any]],
-    excerpts: Mapping[str, str] | Sequence[Mapping[str, Any]] | None = None,
+    excerpts: Mapping[str, str] | None = None,
 ) -> str:
     """Composes a single-turn cold verifier prompt for fresh ACP sessions."""
     msgs = build_cold_verifier_messages(raw_instruction, inventory, excerpts)
@@ -390,8 +372,9 @@ def parse_verifier_response(raw_text: Any) -> dict[str, Any]:
             return _inconclusive_parse("malformed_or_prose_response")
 
     try:
-        parsed = json.loads(json_text, parse_constant=_reject_json_constant)
-    except ValueError:
+        parsed = json.loads(json_text, object_pairs_hook=_unique_json_object,
+                            parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
         return _inconclusive_parse("invalid_json")
     if not isinstance(parsed, dict):
         return _inconclusive_parse("invalid_json_root")
@@ -427,8 +410,9 @@ def parse_verifier_response(raw_text: Any) -> dict[str, Any]:
     if len(script) > MAX_SCRIPT_CHARS:
         return _inconclusive_parse("script_too_large")
     try:
-        tree = ast.parse(script)
-    except (SyntaxError, ValueError, TypeError):
+        tree = ast.parse(script, feature_version=(3, 12))
+        digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+    except (SyntaxError, ValueError, TypeError, RecursionError):
         return _inconclusive_parse("invalid_script_syntax")
     if not tree.body:
         return _inconclusive_parse("invalid_script_syntax")
@@ -438,7 +422,7 @@ def parse_verifier_response(raw_text: Any) -> dict[str, Any]:
         "reason": "ok",
         "checklist": checklist,
         "verification_script": script,
-        "script_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+        "script_sha256": digest,
     }
 
 
@@ -460,6 +444,7 @@ def sanitized_script_env(
         if any(tok in upper for tok in _SENSITIVE_ENV_TOKENS):
             env.pop(key, None)
     if temp_dir is not None:
+        env["HOME"] = temp_dir
         env["TMPDIR"] = temp_dir
         env["TMP"] = temp_dir
         env["TEMP"] = temp_dir
@@ -468,31 +453,44 @@ def sanitized_script_env(
     return env
 
 
-def workspace_fingerprint(roots: Sequence[str | Path]) -> dict[str, Any] | None:
-    """Computes symlink-safe workspace inventory + regular-file SHA-256 fingerprint."""
-    try:
-        allowed = snapshot._normalize_roots(roots)
-        if not allowed:
-            return None
-        entries: dict[str, Any] = {}
-        hashes: dict[str, str] = {}
-        for root in allowed:
-            root_key = str(root)
-            inv = snapshot._walk_inventory(root)
-            entries[root_key] = {
-                rel: (kind, version)
-                for rel, (kind, version) in inv.items()
-            }
-            for rel, (kind, version) in inv.items():
-                if rel == "." or kind != "file":
-                    continue
-                size_bytes = version[0]
-                if size_bytes <= snapshot.MAX_SNAPSHOT_FILE_BYTES:
-                    sha, _ = snapshot._sha256_regular(root / Path(rel))
-                    hashes[f"{root_key}::{rel}"] = sha
-        return {"entries": entries, "hashes": hashes}
-    except (OSError, ValueError):
-        return None
+def _scan_workspace(roots, *, capture=False, deadline=None):
+    remaining = snapshot.MAX_SNAPSHOT_TOTAL_BYTES
+    inventories, captured = {}, {}
+    hashes = []
+    for root in roots:
+        snapshot._workspace_root_path(root)
+        entries = snapshot._walk_inventory(root, include_git=True)
+        inventories[root] = entries
+        files = captured[root] = {}
+        for rel, (kind, version) in entries.items():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("workspace capture deadline expired")
+            if kind == "file":
+                limit = min(remaining, snapshot.MAX_SNAPSHOT_FILE_BYTES)
+                data, current = snapshot._capture_regular(root / rel, limit)
+                if current != version:
+                    raise ValueError("workspace changed during capture")
+                remaining -= len(data)
+                digest = hashlib.sha256(data).hexdigest()
+                hashes.append((str(root), rel, digest))
+                if capture:
+                    files[rel] = (data, digest, version[-1])
+            elif not snapshot._is_directory_record(kind) and not kind.startswith(("link:0:", "link:1:")):
+                raise ValueError("unsupported workspace entry")
+    if not inventories or any(
+        snapshot._walk_inventory(root, include_git=True) != entries
+        for root, entries in inventories.items()
+    ):
+        raise ValueError("workspace inventory changed during capture")
+    generation = hashlib.sha256(json.dumps(
+        ([(str(root), entries) for root, entries in inventories.items()], hashes),
+        sort_keys=True,
+    ).encode()).hexdigest()
+    return generation, inventories, captured
+
+
+def workspace_generation(roots: Sequence[str | Path]) -> str:
+    return _scan_workspace(snapshot._normalize_roots(roots))[0]
 
 
 def parse_script_results(
@@ -514,7 +512,7 @@ def parse_script_results(
                 "failed_count": 0,
             }
         expected_ids.append(cid)
-    if not expected_ids:
+    if not expected_ids or len(expected_ids) > MAX_CHECKLIST_ITEMS:
         return {
             "status": "INCONCLUSIVE",
             "reason": "invalid_checklist",
@@ -537,8 +535,9 @@ def parse_script_results(
             "failed_count": 0,
         }
     try:
-        parsed = json.loads(stripped, parse_constant=_reject_json_constant)
-    except ValueError:
+        parsed = json.loads(stripped, object_pairs_hook=_unique_json_object,
+                            parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
         return {
             "status": "INCONCLUSIVE",
             "reason": "malformed_script_output",
@@ -584,19 +583,23 @@ def parse_script_results(
                 "passed_count": 0,
                 "failed_count": 0,
             }
-        default_code = "PASS" if passed else "ASSERTION_FAILED"
-        code = _sanitize_code(row.get("code"), default_code)
+        code = row.get("code")
         raw_detail = row.get("detail")
-        detail = (
-            _clean_single_line(raw_detail, MAX_DETAIL_CHARS)
-            if isinstance(raw_detail, str)
-            else ""
-        )
+        if not isinstance(code, str) or not _SLUG_RE.fullmatch(code) or not isinstance(raw_detail, str):
+            return {
+                "status": "INCONCLUSIVE",
+                "reason": "malformed_script_output",
+                "results": [],
+                "passed_assertions": [],
+                "failed_assertions": [],
+                "passed_count": 0,
+                "failed_count": 0,
+            }
         by_id[cid] = {
             "id": cid,
             "passed": passed,
             "code": code,
-            "detail": detail,
+            "detail": _clean_single_line(raw_detail, MAX_DETAIL_CHARS),
         }
 
     if set(by_id) != expected_set:
@@ -613,12 +616,7 @@ def parse_script_results(
     ordered = [by_id[cid] for cid in expected_ids]
     passed_list = [r for r in ordered if r["passed"]]
     failed_list = [r for r in ordered if not r["passed"]]
-    if not failed_list and passed_list:
-        status, reason = "PASS", "all_assertions_passed"
-    elif failed_list:
-        status, reason = "FAIL", "assertions_failed"
-    else:
-        status, reason = "INCONCLUSIVE", "empty_results"
+    status, reason = ("FAIL", "assertions_failed") if failed_list else ("PASS", "all_assertions_passed")
     return {
         "status": status,
         "reason": reason,
@@ -638,8 +636,8 @@ def evaluate_script_execution(
     exit_code: int | None,
     stdout_text: str,
     stdout_truncated: bool,
-    stderr_has_traceback: bool,
     workspace_mutated: bool,
+    failure_reason: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed evaluator shared by local and Stage-2 container script runners."""
     checklist_count = len(checklist)
@@ -659,6 +657,8 @@ def evaluate_script_execution(
             "script_sha256": script_sha256,
         }
 
+    if failure_reason is not None:
+        return _inconclusive(failure_reason)
     if workspace_mutated:
         return _inconclusive("workspace_mutated_by_verifier")
     if timed_out:
@@ -669,18 +669,7 @@ def evaluate_script_execution(
         return _inconclusive("script_execution_failed")
 
     if exit_code != 0:
-        if stderr_has_traceback:
-            return _inconclusive("script_runtime_error")
-        parsed = parse_script_results(stdout_text, checklist)
-        if parsed["status"] != "FAIL":
-            return _inconclusive("script_runtime_error")
-        return {
-            **parsed,
-            "checklist_count": checklist_count,
-            "workspace_mutated": False,
-            "exit_code": exit_code,
-            "script_sha256": script_sha256,
-        }
+        return _inconclusive("script_runtime_error")
 
     parsed = parse_script_results(stdout_text, checklist)
     return {
@@ -716,128 +705,180 @@ def _read_stream_bounded(stream: Any, limit: int, out: list[Any]) -> None:
     out.append(truncated)
 
 
+def _attach_windows_job(proc):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not kernel.AssignProcessToJobObject(job, proc._handle):
+        error = ctypes.WinError(ctypes.get_last_error())
+        kernel.CloseHandle(job)
+        raise error
+
+    def terminate():
+        try:
+            if not kernel.TerminateJobObject(job, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(job)
+
+    return terminate
+
+
+def _execute_script(py, script_path, cwd, env, timeout_s):
+    windows = os.name == "nt"
+    args = [py, "-I", "-B", "-X", "utf8"]
+    if windows:
+        args += ["-c", "import runpy,sys; go=sys.stdin.buffer.read(1); "
+                 "sys.argv.pop(0); go == b'1' and runpy.run_path(sys.argv[0],run_name='__main__')"]
+    proc = subprocess.Popen(
+        [*args, str(script_path)], cwd=cwd, env=env,
+        stdin=subprocess.PIPE if windows else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=not windows,
+    )
+    out, err = [], []
+    readers = [
+        threading.Thread(target=_read_stream_bounded, args=(stream, limit, box), daemon=True)
+        for stream, limit, box in (
+            (proc.stdout, MAX_SCRIPT_STDOUT_BYTES, out),
+            (proc.stderr, MAX_SCRIPT_STDERR_BYTES, err),
+        )
+    ]
+    terminate_job = None
+    exit_code, timed_out = None, False
+    try:
+        for reader in readers:
+            reader.start()
+        if windows:
+            terminate_job = _attach_windows_job(proc)
+            proc.stdin.write(b"1")
+            proc.stdin.close()
+        exit_code = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        if windows:
+            if terminate_job is not None:
+                terminate_job()
+            elif proc.poll() is None:
+                proc.kill()
+            if not proc.stdin.closed:
+                proc.stdin.close()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait(timeout=2)
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join(timeout=1)
+        if any(reader.is_alive() for reader in readers):
+            raise OSError("verifier output streams did not close")
+    return exit_code, timed_out, out[0], out[1]
+
+
 def run_verification_script(
     script: str,
     checklist: Sequence[Mapping[str, Any]],
     roots: Sequence[str | Path],
     *,
     workdir: str | Path | None = None,
-    timeout_s: float = DEFAULT_SCRIPT_TIMEOUT_S,
+    timeout_s: float | None = None,
+    deadline: float | None = None,
     python_executable: str | None = None,
 ) -> dict[str, Any]:
     """Executes the frozen verification script read-only in a clean bounded subprocess."""
-    if not isinstance(script, str) or not script.strip() or "\x00" in script or len(script) > MAX_SCRIPT_CHARS:
+    script_sha = None
+    exit_code, timed_out, stdout, truncated, mutated = None, False, "", False, False
+
+    def result(failure_reason=None):
         return evaluate_script_execution(
-            checklist=checklist,
-            script_sha256=None,
-            timed_out=False,
-            exit_code=None,
-            stdout_text="",
-            stdout_truncated=False,
-            stderr_has_traceback=False,
-            workspace_mutated=False,
+            checklist=checklist, script_sha256=script_sha, timed_out=timed_out,
+            exit_code=exit_code, stdout_text=stdout, stdout_truncated=truncated,
+            workspace_mutated=mutated, failure_reason=failure_reason,
         )
+
     try:
-        tree = ast.parse(script)
-        if not tree.body:
+        if len(script) > MAX_SCRIPT_CHARS or not ast.parse(script, feature_version=(3, 12)).body:
             raise ValueError("empty script")
-    except (SyntaxError, ValueError, TypeError):
-        return evaluate_script_execution(
-            checklist=checklist,
-            script_sha256=None,
-            timed_out=False,
-            exit_code=None,
-            stdout_text="",
-            stdout_truncated=False,
-            stderr_has_traceback=False,
-            workspace_mutated=False,
-        )
+        script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return result("invalid_script_syntax")
+    try:
+        allowed = snapshot._normalize_roots(roots)
+        generation, inventories, captured = _scan_workspace(allowed, capture=True, deadline=deadline)
+        cwd = Path(os.path.abspath(workdir)) if workdir is not None else allowed[0]
+        snapshot._check_parents(cwd)
+        if not any(cwd.is_relative_to(root) for root in allowed) or snapshot._entry_kind(cwd) != "directory":
+            raise ValueError("verifier cwd is outside the workspace snapshot")
+    except TimeoutError:
+        return result("script_timeout")
+    except (OSError, ValueError):
+        return result("workspace_snapshot_unavailable")
 
-    script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
-    before_fp = workspace_fingerprint(roots)
-    if before_fp is None:
-        return {
-            "status": "INCONCLUSIVE",
-            "reason": "workspace_fingerprint_failed",
-            "checklist_count": len(checklist),
-            "results": [],
-            "passed_assertions": [],
-            "failed_assertions": [],
-            "passed_count": 0,
-            "failed_count": 0,
-            "workspace_mutated": False,
-            "exit_code": None,
-            "script_sha256": script_sha,
-        }
-
-    allowed = snapshot._normalize_roots(roots)
-    cwd = str(workdir) if workdir is not None else str(allowed[0])
-    py = python_executable or sys.executable
-    timed_out = False
-    exit_code: int | None = None
-    stdout_bytes = b""
-    stdout_truncated = False
-    stderr_bytes = b""
-
-    with tempfile.TemporaryDirectory(prefix="cc_evg_") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        script_path = tmp_path / "verify_cc_evg.py"
-        isolated_tmp = tmp_path / "tmp"
-        isolated_tmp.mkdir(mode=0o700, exist_ok=True)
-        script_path.write_text(script, encoding="utf-8", newline="\n")
-
-        env = sanitized_script_env(temp_dir=str(isolated_tmp))
-        proc = subprocess.Popen(
-            [py, "-I", "-B", str(script_path)],
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        stdout_box: list[Any] = []
-        stderr_box: list[Any] = []
-        t_out = threading.Thread(
-            target=_read_stream_bounded,
-            args=(proc.stdout, MAX_SCRIPT_STDOUT_BYTES, stdout_box),
-            daemon=True,
-        )
-        t_err = threading.Thread(
-            target=_read_stream_bounded,
-            args=(proc.stderr, MAX_SCRIPT_STDERR_BYTES, stderr_box),
-            daemon=True,
-        )
-        t_out.start()
-        t_err.start()
+    timeout_s = DEFAULT_SCRIPT_TIMEOUT_S if timeout_s is None else timeout_s
+    failure = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="cc_evg_") as tmp_dir:
+            script_path = Path(tmp_dir) / "verify_cc_evg.py"
+            script_path.write_text(script, encoding="utf-8", newline="\n")
+            if deadline is not None:
+                timeout_s = min(timeout_s, deadline - time.monotonic())
+            if timeout_s <= 0:
+                timed_out = True
+            else:
+                exit_code, timed_out, raw_stdout, truncated = _execute_script(
+                    python_executable or sys.executable, script_path, cwd,
+                    sanitized_script_env(temp_dir=tmp_dir), timeout_s,
+                )
+                if exit_code == 0 and not timed_out and not truncated:
+                    stdout = raw_stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        failure = "malformed_script_output"
+    except (OSError, subprocess.SubprocessError, IndexError):
+        failure = "script_execution_failed"
+    finally:
         try:
-            exit_code = proc.wait(timeout=max(0.1, float(timeout_s)))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            proc.kill()
+            mutated = _scan_workspace(allowed)[0] != generation
+        except (OSError, ValueError):
+            mutated = True
+        if mutated:
             try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if len(stdout_box) >= 2:
-            stdout_bytes, stdout_truncated = stdout_box[0], stdout_box[1]
-        if len(stderr_box) >= 1:
-            stderr_bytes = stderr_box[0]
+                for root in allowed:
+                    snapshot.restore_local_workspace(root, inventories[root], captured[root])
+                for root, entries in inventories.items():
+                    if {p: k for p, (k, _) in snapshot._walk_inventory(root, include_git=True).items()} != {
+                        p: k for p, (k, _) in entries.items()
+                    } or not all(
+                        snapshot._regular_matches(root / p, sha, len(data), mode)
+                        for p, (data, sha, mode) in captured[root].items()
+                    ):
+                        raise ValueError("workspace restore verification failed")
+            except (OSError, ValueError):
+                failure = "verifier_rollback_incomplete"
+    verdict = result(failure)
+    if verdict["status"] in ("PASS", "FAIL"):
+        verdict["workspace_generation"] = generation
+    return verdict
 
-    after_fp = workspace_fingerprint(roots)
-    workspace_mutated = after_fp is None or after_fp != before_fp
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-    return evaluate_script_execution(
-        checklist=checklist,
-        script_sha256=script_sha,
-        timed_out=timed_out,
-        exit_code=exit_code,
-        stdout_text=stdout_bytes.decode("utf-8", errors="replace"),
-        stdout_truncated=stdout_truncated,
-        stderr_has_traceback="Traceback (most recent call last):" in stderr_text,
-        workspace_mutated=workspace_mutated,
+
+def d_evg_available(result: Mapping[str, Any] | None) -> bool:
+    return bool(result) and not any(
+        result.get(key) for key in ("gate_error", "skipped", "inspection_incomplete")
     )
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
 def compare_cc_evg_repair(
@@ -879,7 +920,7 @@ def compare_cc_evg_repair(
 
     before_sha = before.get("script_sha256")
     after_sha = after.get("script_sha256")
-    if before_sha is not None and after_sha is not None and before_sha != after_sha:
+    if not _is_sha256(before_sha) or not _is_sha256(after_sha) or before_sha != after_sha:
         return _result(False, "script_hash_mismatch")
 
     if after.get("status") not in ("PASS", "FAIL"):
@@ -901,15 +942,13 @@ def compare_cc_evg_repair(
 
     d_evg_reason: str | None = None
     if d_evg_before is not None or d_evg_after is not None:
-        if (
-            d_evg_before is None
-            or d_evg_after is None
-            or d_evg_before.get("gate_error")
-            or d_evg_after.get("gate_error")
-            or d_evg_before.get("skipped")
-            or d_evg_after.get("skipped")
-        ):
+        if (d_evg_before is None or d_evg_after is None
+                or not d_evg_available(d_evg_before) or not d_evg_available(d_evg_after)):
             return _result(False, "d_evg_post_repair_error")
+        if __package__:
+            from harness import d_evg
+        else:
+            import d_evg
         d_verdict = d_evg.compare_repair_outcome(dict(d_evg_before), dict(d_evg_after))
         d_evg_reason = str(d_verdict["reason"])
         if not d_verdict["accepted"] and d_evg_reason != "zero_progress":
@@ -932,7 +971,8 @@ def build_cc_evg_repair_prompt(
         if not isinstance(item, Mapping):
             continue
         cid = _sanitize_id(item.get("id")) or "check"
-        code = _sanitize_code(item.get("code"), "ASSERTION_FAILED")
+        raw_code = item.get("code")
+        code = raw_code if isinstance(raw_code, str) and _SLUG_RE.fullmatch(raw_code) else "ASSERTION_FAILED"
         raw_detail = item.get("detail")
         detail = (
             _clean_single_line(raw_detail, MAX_DETAIL_CHARS)
@@ -955,6 +995,34 @@ def build_cc_evg_repair_prompt(
     )
 
 
+_RECEIPT_REASONS = frozenset({
+    "not_run", "repair_budget_exhausted", "repair_budget_unavailable",
+    "cold_context_unavailable", "cold_session_unavailable", "verifier_timeout",
+    "verifier_model_error", "verifier_incomplete_output", "verifier_model_unverified",
+    "verifier_tool_call", "verifier_shutdown_unconfirmed", "verifier_status_error",
+    "verifier_status_cancelled", "verifier_status_skipped",
+    "empty_verifier_response", "malformed_or_prose_response", "invalid_json",
+    "invalid_json_root", "invalid_checklist", "missing_verification_script",
+    "invalid_script_syntax", "script_too_large", "empty_script_output",
+    "malformed_script_output", "invalid_result_ids", "missing_checklist_results",
+    "workspace_snapshot_unavailable", "workspace_mutated_by_verifier",
+    "verifier_rollback_incomplete", "script_timeout", "script_stdout_truncated",
+    "script_execution_failed", "script_runtime_error", "all_assertions_passed", "assertions_failed",
+    "snapshot_unavailable", "d_evg_baseline_unavailable", "pre_existing_input_changed",
+    "verdict_generation_mismatch", "repair_error", "post_validation_error",
+    "acp_shutdown_unconfirmed", "turn1_model_unverified", "turn1_reply_changed",
+    "turn2_status_cancelled", "turn2_status_error", "turn2_model_unverified",
+    "cc_evg_shadow", "insufficient_time_left", "no_cc_evg_failures",
+    "insufficient_verification_budget", "invalid_before_state", "script_hash_mismatch",
+    "post_repair_inconclusive", "checklist_mismatch", "assertion_regression",
+    "zero_progress", "strict_improvement", "d_evg_post_repair_error",
+    "d_evg_post_repair_inspection_incomplete", "d_evg_missing_deliverables",
+    "d_evg_emptied_deliverables", "d_evg_regression_on_clean_file",
+    "d_evg_deliverable_integrity_regression", "d_evg_new_defects_introduced",
+    "turn2_reply_missing", "turn_attribution_unverified",
+})
+
+
 def format_cc_evg_receipt(
     *,
     status: str,
@@ -962,7 +1030,7 @@ def format_cc_evg_receipt(
     checklist_count: int = 0,
     passed_count: int = 0,
     failed_count: int = 0,
-    failed_assertions: Sequence[Mapping[str, Any]] = (),
+    results: Sequence[Mapping[str, Any]] = (),
     shadow: bool = False,
     repair_attempted: bool = False,
     repair_skipped: bool = False,
@@ -975,33 +1043,18 @@ def format_cc_evg_receipt(
     script_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Formats a strictly privacy-safe CC-EVG receipt (zero prompt/transcript/file contents)."""
-    safe_ids: list[str] = []
-    safe_codes: list[str] = []
-    for item in failed_assertions:
-        if len(safe_ids) >= MAX_FAILED_ASSERTIONS:
-            break
-        if not isinstance(item, Mapping):
-            continue
-        cid = _sanitize_id(item.get("id"))
-        if cid is not None:
-            safe_ids.append(cid)
-        code = _sanitize_code(item.get("code"), "ASSERTION_FAILED")
-        if code not in safe_codes:
-            safe_codes.append(code)
-    safe_codes.sort()
-
-    safe_reason = _sanitize_code(reason, "unknown")
+    safe_ids = [
+        f"item_{i}" for i, item in enumerate(results[:MAX_CHECKLIST_ITEMS], 1)
+        if item.get("passed") is False
+    ]
+    safe_reason = reason if isinstance(reason, str) and reason in _RECEIPT_REASONS else "unknown"
     safe_status = status if status in ("PASS", "FAIL", "INCONCLUSIVE", "SKIPPED") else "INCONCLUSIVE"
     safe_after_status = (
         after_status
         if after_status in ("PASS", "FAIL", "INCONCLUSIVE", None)
         else "INCONCLUSIVE"
     )
-    safe_sha = (
-        script_sha256[:16]
-        if isinstance(script_sha256, str) and len(script_sha256) >= 16
-        else None
-    )
+    safe_sha = script_sha256[:16] if script_sha256 is not None and _is_sha256(script_sha256) else None
 
     return {
         "status": safe_status,
@@ -1010,7 +1063,7 @@ def format_cc_evg_receipt(
         "passed_count": int(passed_count),
         "failed_count": int(failed_count),
         "failed_assertion_ids": safe_ids,
-        "failed_assertion_codes": safe_codes,
+        "failed_assertion_codes": ["ASSERTION_FAILED"] if safe_ids else [],
         "shadow": bool(shadow),
         "repair_attempted": bool(repair_attempted),
         "repair_skipped": bool(repair_skipped),

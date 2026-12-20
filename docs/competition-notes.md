@@ -377,7 +377,8 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   the [Stage-2 agent](../harness/agent.py) runs a fresh tool-free cold verifier
   turn given only the raw task instruction, workspace inventory, and bounded
   text excerpts (never solver messages, reasoning, or summaries), executes its
-  returned Python verification script read-only inside the task container, and
+  returned Python verification script inside the task container under a
+  workspace snapshot guard, and
   shares a single `<= 1` repair budget with `pre_exit_gate` / `D-EVG`. Setting
   `HARNESS_CC_EVG_SHADOW=true` alongside `HARNESS_CC_EVG=true` emits the
   privacy-safe receipt without triggering repair or mutating the workspace.
@@ -397,8 +398,13 @@ library and reuses [`harness/snapshot.py`](../harness/snapshot.py) and
    a syntactically valid Python 3.12 `verification_script` (`<= 32_768` chars).
    Empty, prose-only, malformed, invalid-syntax, timed-out, crashing, or
    workspace-mutating runs all yield `INCONCLUSIVE` and trigger zero repairs.
-   The script runs in a credential-stripped subprocess with a bounded timeout,
-   and workspace hashes are verified unchanged before and after execution.
+   The [script runner](../harness/cc_evg.py) requires a bounded workspace
+   snapshot before launch. It stops the credential-stripped subprocess group
+   (Windows: Job Object) before checking hashes and uses the
+   [snapshot restore primitives](../harness/snapshot.py) to undo detected
+   changes, even on timeout or crash. Incomplete restoration is reported
+   separately. The guard covers the captured workspace; it is not an OS
+   sandbox. A nonzero exit never certifies a verdict.
 3. **Frozen-script monotonic comparison & rollback:** When `status == "FAIL"`
    and the shared `<= 1` repair budget remains (and not in shadow mode), the
    runtime captures a byte-exact pre-repair snapshot via
@@ -408,11 +414,15 @@ library and reuses [`harness/snapshot.py`](../harness/snapshot.py) and
    the verifier). Repair is accepted only if `after["status"] in ("PASS", "FAIL")`,
    zero previously passing assertions regressed, failed assertions strictly
    decreased, no new D-EVG defects were introduced, pre-existing inputs remain
-   unchanged, and workspace generation stayed stable. Any rejection or error
-   rolls back byte-for-byte and restores the pre-repair summary.
+   unchanged, and the script, D-EVG inspection and snapshot or acceptance
+   agree on the workspace generation. Incomplete D-EVG evidence does not
+   qualify. Both runtimes reserve time for rollback before they dispatch the
+   cold verifier. A rejected repair restores the pre-repair summary and
+   attempts byte-exact rollback.
 4. **Privacy-safe receipts:** Logs and ACP receipts record only status, reason
-   code, counts, assertion IDs/codes, script hash, and shadow/repair/rollback
-   flags — never raw task prompts, solver text, or file content excerpts.
+   code, counts, checklist positions, script hash, and shadow/repair/rollback
+   flags — never verifier-generated labels, raw task prompts, solver text, or
+   file content excerpts.
 
 ### Deterministic extended verification (D-EVG)
 

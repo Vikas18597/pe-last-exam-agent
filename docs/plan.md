@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-20 (Wave 20 PR-4 shared CC-EVG cold-context executable verifier).**
+**Last updated: 2026-12-20 (Wave 20 PR-4 CC-EVG review fixes).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -338,6 +338,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   unit tests and local fake-model `kit check` ($0 paid spend). Root
   `LICENSE` remains held for owner decision; no readiness gate changed or
   scored evaluation run executed.
+- 2026-12-20: Wave 20 PR-4 review put both verifier launchers behind the
+  [shared workspace guard](competition-notes.md#cold-context-executable-verifier-cc-evg),
+  bound repairs to a workspace generation, and required strict JSON and
+  privacy-safe receipts. [Local ACP](../tools/acp/README.md#default-off-turn-2-posture)
+  now shuts down its tool-free verifier before checking the served model.
 - 2026-12-15: repo owner approved Apache-2.0 for root `LICENSE`; added
   root `LICENSE`, confirmed the `Licence: Apache-2.0 or MIT` gate in
   [`readiness.md`](readiness.md), and updated `README.md`. No scored
