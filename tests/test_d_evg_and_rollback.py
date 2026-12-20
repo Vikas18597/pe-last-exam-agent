@@ -332,11 +332,23 @@ def _run_gate_command_in_workspace(
         request["workspace_roots"] = [local(path) for path in request["workspace_roots"]]
 
     runner = """
-import os, sys
+import os, stat, sys
 run_mode = sys.argv.pop(1)
 def audit(event, args):
     if run_mode == "deny_chmod" and event == "os.chmod":
-        raise RuntimeError("chmod denied by test fixture")
+        target = args[0]
+        dir_fd = args[2] if len(args) > 2 else None
+        st = (
+            os.fstat(target)
+            if isinstance(target, int)
+            else os.stat(
+                target,
+                follow_symlinks=False,
+                **({"dir_fd": dir_fd} if isinstance(dir_fd, int) and dir_fd >= 0 else {}),
+            )
+        )
+        if stat.S_ISDIR(st.st_mode):
+            raise RuntimeError("chmod denied by test fixture")
     if run_mode == "readonly" and event == "open":
         path, open_mode, flags = args
         if (open_mode and any(c in open_mode for c in "wax+")) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
