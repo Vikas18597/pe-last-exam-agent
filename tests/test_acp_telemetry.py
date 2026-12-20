@@ -3111,6 +3111,165 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         turn2_status == "cancelled" and not shutdown_unconfirmed,
                     )
 
+    def test_attribute_late_turn1_usage_prompt_boundary_with_resetting_turn_ids(self) -> None:
+        model = "gemini-4-neon"
+        usage = {
+            "inputTokens": 100,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "outputTokens": 20,
+            "thoughtTokens": 0,
+            "totalTokens": 120,
+        }
+        turn1_events = [
+            {"type": "user.message", "data": {"content": "Solve task"}},
+            {"type": "assistant.turn_start", "data": {"turnId": "0", "model": model}},
+            {"type": "assistant.usage", "data": {"turnId": "0", "model": model, **usage}},
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            {"type": "assistant.turn_start", "data": {"turnId": "1", "model": model}},
+            {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+        ]
+        late_t1_a = {"type": "assistant.usage", "data": {"turnId": "0", "model": model, **usage}}
+        late_t1_b = {
+            "type": "session.usage_record",
+            "data": {"turnId": "1", "usage": {"turnId": "1", "model": "other-model"}},
+        }
+        boundary = {"type": "user.message", "data": {"content": "Repair task"}}
+        t2_events = [
+            {"type": "assistant.turn_start", "data": {"turnId": "0", "model": model}},
+            {"type": "assistant.usage", "data": {"turnId": "0", "model": model, **usage}},
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            {"type": "assistant.turn_start", "data": {"turnId": "1", "model": model}},
+            {"type": "assistant.usage", "data": {"turnId": "1", "model": model, **usage}},
+        ]
+
+        # 1. Prompt boundary cleanly splits pre-boundary late Turn-1 usage from resetting Turn-2 "0"/"1" usage
+        late, followup = driver._attribute_late_turn1_usage(
+            turn1_events, [late_t1_a, late_t1_b, boundary, *t2_events]
+        )
+        self.assertEqual(late, [late_t1_a, late_t1_b])
+        self.assertEqual(followup, [boundary, *t2_events])
+
+        # 2. Without user.message boundary, reused turnId "0" fails closed (drops ambiguous events)
+        late_no_b, followup_no_b = driver._attribute_late_turn1_usage(turn1_events, t2_events)
+        self.assertEqual(late_no_b, [])
+        self.assertEqual(followup_no_b, [])
+
+        # 3. Duplicate user.message or turn_start before user.message fails closed
+        self.assertEqual(
+            driver._attribute_late_turn1_usage(turn1_events, [boundary, boundary, *t2_events]),
+            ([], []),
+        )
+        self.assertEqual(
+            driver._attribute_late_turn1_usage(
+                turn1_events,
+                [{"type": "assistant.turn_start", "data": {"turnId": "2"}}, boundary, *t2_events],
+            ),
+            ([], []),
+        )
+
+    def test_cli_cancelled_turn2_with_resetting_turn_ids_and_late_turn1_usage(self) -> None:
+        model = "gemini-4-neon"
+        script = textwrap.dedent("""
+            import json, os, pathlib, sys
+            MODE, MODEL = sys.argv[1], sys.argv[2]
+            EVENTS = pathlib.Path(os.environ["COPILOT_HOME"]) / "session-state" / "s-reset" / "events.jsonl"
+            EVENTS.parent.mkdir(parents=True, exist_ok=True)
+            USAGE = {
+                "inputTokens": 1000, "cachedReadTokens": 0, "cachedWriteTokens": 0,
+                "outputTokens": 50, "thoughtTokens": 0, "totalTokens": 1050,
+            }
+            turn = 0
+            pending_id = None
+            for line in sys.stdin:
+                msg = json.loads(line)
+                mid, method = msg.get("id"), msg.get("method")
+                if method == "initialize":
+                    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"agentInfo": {"name": "fake"}}}), flush=True)
+                elif method == "session/new":
+                    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-reset"}}), flush=True)
+                elif method == "session/prompt":
+                    turn += 1
+                    with EVENTS.open("a", encoding="utf-8") as fh:
+                        if turn == 1:
+                            fh.write(json.dumps({"type": "user.message", "data": {"content": "Turn 1"}}) + "\\n")
+                            fh.write(json.dumps({"type": "assistant.turn_start", "data": {"turnId": "0", "model": MODEL}}) + "\\n")
+                            fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": MODEL, **USAGE}}) + "\\n")
+                            fh.write(json.dumps({"type": "assistant.turn_end", "data": {"turnId": "0"}}) + "\\n")
+                        else:
+                            if MODE in ("reset_late_same", "reset_late_foreign"):
+                                late_model = "other-model" if MODE == "reset_late_foreign" else MODEL
+                                fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": late_model, **USAGE}}) + "\\n")
+                            if MODE != "reset_no_boundary":
+                                fh.write(json.dumps({"type": "user.message", "data": {"content": "Turn 2"}}) + "\\n")
+                            fh.write(json.dumps({"type": "assistant.turn_start", "data": {"turnId": "0", "model": MODEL}}) + "\\n")
+                            fh.write(json.dumps({"type": "assistant.usage", "data": {"turnId": "0", "model": MODEL, **USAGE}}) + "\\n")
+                    if turn == 1:
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": USAGE}}), flush=True)
+                    else:
+                        pending_id = mid
+                elif method == "session/cancel" and pending_id is not None:
+                    print(json.dumps({"jsonrpc": "2.0", "id": pending_id, "result": {"stopReason": "cancelled", "usage": USAGE}}), flush=True)
+                    pending_id = None
+        """)
+        orig_acp_client = driver.ACPClient
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            server = root / "fake_reset_cancel_acp.py"
+            server.write_text(script, encoding="utf-8")
+            ws = root / "ws"
+            ws.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("synthetic", encoding="utf-8")
+            receipt_path = root / "receipt.json"
+            outputs = [{"relpath": "output/test.csv", "size_bytes": 100}]
+            manifest = {
+                "elapsed_ms": 1.0, "budget_exceeded": False, "inventory_complete": True,
+                "counts": {"outputs": 1}, "outputs": outputs, "structured_inputs": ["inputs/test.csv"],
+            }
+
+            for scenario, expected_chk2, expected_t1_models, expected_t2_models in (
+                ("reset_late_same", True, [model], [model]),
+                ("reset_late_foreign", False, [model, "other-model"], [model]),
+                ("reset_no_boundary", False, [model], []),
+            ):
+                with self.subTest(scenario=scenario):
+                    def _factory(_cmd, *, cwd, env, _scenario=scenario):
+                        return orig_acp_client([sys.executable, str(server), _scenario, model], cwd=cwd, env=env)
+
+                    with (
+                        mock.patch.object(driver, "find_copilot_exe", return_value=sys.executable),
+                        mock.patch.object(driver, "get_personal_token", return_value="fake-token"),
+                        mock.patch.object(driver, "_resolve_helper_file", return_value=server),
+                        mock.patch.object(
+                            driver, "inject_container_helpers",
+                            return_value={"ok": True, "_host_backup": dict.fromkeys(driver._BACKUP_NAMES, "")},
+                        ),
+                        mock.patch.object(driver, "run_container_readiness", return_value={"passed": True, "telemetry": {"check_wall_ms": 1.0}}),
+                        mock.patch.object(driver, "run_container_manifest", return_value=manifest),
+                        mock.patch.object(driver, "run_container_snapshot", return_value={"snapshotted_outputs": outputs}),
+                        mock.patch.object(driver, "run_container_rollback", return_value={
+                            "rollback_complete": True, "restored_files": [], "deleted_new_files": [], "failures": [],
+                        }),
+                        mock.patch.object(driver, "cleanup_container_snapshot", return_value=True),
+                        mock.patch.object(driver, "ACPClient", side_effect=_factory),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        exit_code = driver.main([
+                            "--task-container", "offline", "--workdir", str(ws), "--prompt-file", str(prompt),
+                            "--out-receipt", str(receipt_path), "--model", model,
+                            "--mode", "verify", "--sub-deadline-cap-s", "1",
+                        ])
+
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    self.assertEqual(exit_code, 1)
+                    self.assertEqual(receipt["turn1"]["status"], "ok")
+                    self.assertEqual(receipt["turn2"]["status"], "cancelled")
+                    self.assertEqual(receipt["served_model_verified_chk2"], expected_chk2)
+                    self.assertEqual(receipt["turn1"]["summary"]["served_models"], expected_t1_models)
+                    self.assertEqual(receipt["turn2"]["summary"]["served_models"], expected_t2_models)
+                    self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+
 
 if __name__ == "__main__":
     unittest.main()

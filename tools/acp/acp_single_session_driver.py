@@ -1604,15 +1604,53 @@ def _d_evg_followup_reply(
     ambiguous = "turn_attribution_unverified"
     if not route_events or None in turn1_events:
         return "", ambiguous
-    turn1_ids = _turn_start_ids(turn1_events)
-    roots = [workspace]
-    citations = d_evg._citations(turn1_reply, roots)
-    active = None
-    reply = ""
-    for event in route_events:
-        if event is None:
+    turn1_active: str | None = None
+    turn1_ids: set[str] = set()
+    for event in turn1_events:
+        if not isinstance(event, dict):
             return "", ambiguous
         kind = event.get("type")
+        if kind not in ("assistant.turn_start", "assistant.turn_end"):
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return "", ambiguous
+        turn_id = data.get("turnId")
+        if kind == "assistant.turn_start":
+            if turn1_active is not None or not isinstance(turn_id, str) or not turn_id:
+                return "", ambiguous
+            turn1_active = turn_id
+            turn1_ids.add(turn_id)
+        else:
+            if turn1_active is None or turn_id != turn1_active:
+                return "", ambiguous
+            turn1_active = None
+    if turn1_active is not None:
+        return "", ambiguous
+
+    roots = [workspace]
+    citations = d_evg._citations(turn1_reply, roots)
+    in_turn2_prompt = False
+    saw_pre_boundary_turn = False
+    turn2_ids: set[str] = set()
+    active: str | None = None
+    reply = ""
+    for event in route_events:
+        if not isinstance(event, dict):
+            return "", ambiguous
+        kind = event.get("type")
+        if kind == "user.message":
+            data = event.get("data")
+            if (
+                not isinstance(data, dict)
+                or active is not None
+                or in_turn2_prompt
+                or saw_pre_boundary_turn
+            ):
+                return "", ambiguous
+            in_turn2_prompt = True
+            reply = ""
+            continue
         if kind not in ("assistant.turn_start", "assistant.turn_end", "assistant.message"):
             continue
         data = event.get("data")
@@ -1620,9 +1658,18 @@ def _d_evg_followup_reply(
             return "", ambiguous
         turn_id = data.get("turnId")
         if kind == "assistant.turn_start":
-            if active is not None or not isinstance(turn_id, str) or not turn_id or turn_id in turn1_ids:
+            if (
+                active is not None
+                or not isinstance(turn_id, str)
+                or not turn_id
+                or turn_id in turn2_ids
+                or (not in_turn2_prompt and turn_id in turn1_ids)
+            ):
                 return "", ambiguous
             active = turn_id
+            turn2_ids.add(turn_id)
+            if not in_turn2_prompt:
+                saw_pre_boundary_turn = True
             reply = ""
         elif kind == "assistant.turn_end":
             if active is None or turn_id != active:
@@ -1632,7 +1679,7 @@ def _d_evg_followup_reply(
             content = data.get("content", "")
             if not isinstance(content, str):
                 return "", ambiguous
-            if turn_id in turn1_ids:
+            if not in_turn2_prompt and turn_id in turn1_ids:
                 if content.strip() and d_evg._citations(content, roots) != citations:
                     return "", "turn1_reply_changed"
             elif active is None or turn_id not in (None, active):
@@ -1651,6 +1698,35 @@ def _attribute_late_turn1_usage(
     route_events: list[dict[str, Any] | None],
 ) -> tuple[list[dict[str, Any] | None], list[dict[str, Any] | None]]:
     turn1_ids = _turn_start_ids(turn1_events)
+    boundary_indices = [
+        idx
+        for idx, ev in enumerate(route_events)
+        if isinstance(ev, dict) and ev.get("type") == "user.message"
+    ]
+    if boundary_indices:
+        boundary = boundary_indices[0]
+        boundary_ev = route_events[boundary]
+        if (
+            len(boundary_indices) > 1
+            or not isinstance(boundary_ev, dict)
+            or not isinstance(boundary_ev.get("data"), dict)
+            or any(
+                isinstance(ev, dict)
+                and ev.get("type") in ("assistant.turn_start", "assistant.turn_end")
+                for ev in route_events[:boundary]
+            )
+        ):
+            return [], []
+        late_usage: list[dict[str, Any] | None] = []
+        followup_events: list[dict[str, Any] | None] = []
+        for ev in route_events[:boundary]:
+            if _is_late_turn1_usage(ev, turn1_ids):
+                late_usage.append(ev)
+            else:
+                followup_events.append(ev)
+        followup_events.extend(route_events[boundary:])
+        return late_usage, followup_events
+
     followup_ids = _turn_start_ids(route_events)
     distinct_turn1_ids = [turn_id for turn_id in turn1_ids if turn_id not in followup_ids]
     reused_id = len(distinct_turn1_ids) != len(turn1_ids)
@@ -2113,6 +2189,7 @@ def run_acp_episode(
     gh_config_dir: str | None = None,
     out_receipt_path: Path | None = None,
     export_t1_archive: str | None = None,
+    export_t2_candidate_archive: str | None = None,
 ) -> dict[str, Any]:
     """Run one complete single-session ACP episode (default-OFF Turn-2 control baseline)."""
     receipt, _ = _run_acp_episode(
@@ -2132,6 +2209,7 @@ def run_acp_episode(
         gh_config_dir=gh_config_dir,
         out_receipt_path=out_receipt_path,
         export_t1_archive=export_t1_archive,
+        export_t2_candidate_archive=export_t2_candidate_archive,
     )
     return receipt
 
@@ -2237,6 +2315,7 @@ def _run_acp_episode(
     gh_config_dir: str | None,
     out_receipt_path: Path | None,
     export_t1_archive: str | None = None,
+    export_t2_candidate_archive: str | None = None,
     verifier_effort: str = DEFAULT_VERIFIER_EFFORT,
     task_instruction: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
@@ -2258,6 +2337,18 @@ def _run_acp_episode(
         if export_t1_archive is not None
         else None
     )
+    validated_t2_export_path = (
+        validate_t1_export_path(export_t2_candidate_archive)
+        if export_t2_candidate_archive is not None
+        else None
+    )
+    if (
+        validated_export_path is not None
+        and validated_t2_export_path == validated_export_path
+    ):
+        raise ValueError(
+            "Turn-1 and Turn-2 candidate export archive paths must be distinct"
+        )
     verify_opt_in = mode != DEFAULT_MODE
     d_evg_mode = mode == "d_evg"
     cc_evg_mode = mode in ("cc_evg", "cc_evg_shadow")
@@ -2272,7 +2363,8 @@ def _run_acp_episode(
     episode_t0 = time.monotonic()
     export_workspace_id = (
         _identify_t1_export_workspace(toolbox, task_container, workdir)
-        if validated_export_path is not None else None
+        if (validated_export_path is not None or validated_t2_export_path is not None)
+        else None
     )
     t_end = time.monotonic() + float(wall_clock_cap_s)
     episode_started_epoch = time.time()
@@ -2380,6 +2472,17 @@ def _run_acp_episode(
             "bytes": None,
             "error": None,
         }
+        t2_candidate_export: dict[str, Any] | None = (
+            {
+                "ok": False,
+                "path": validated_t2_export_path,
+                "sha256": None,
+                "bytes": None,
+                "error": None,
+            }
+            if validated_t2_export_path is not None
+            else None
+        )
 
         interlude_readiness: dict[str, Any] = {}
         interlude_manifest: dict[str, Any] = {}
@@ -2833,6 +2936,47 @@ def _run_acp_episode(
                     client.close(timeout_s=min(5, t_end - time.monotonic()))
                     if cc_evg_mode else client.close()
                 )
+                if validated_t2_export_path is not None:
+                    if not turn2_executed:
+                        t2_candidate_export = {
+                            "ok": False,
+                            "path": validated_t2_export_path,
+                            "sha256": None,
+                            "bytes": None,
+                            "error": "turn2_not_executed",
+                        }
+                    elif acp_exit_code is None:
+                        t2_candidate_export = {
+                            "ok": False,
+                            "path": validated_t2_export_path,
+                            "sha256": None,
+                            "bytes": None,
+                            "error": "acp_shutdown_unconfirmed",
+                        }
+                    else:
+                        try:
+                            exported_t2 = export_turn1_workspace_archive(
+                                toolbox,
+                                task_container,
+                                workdir,
+                                validated_t2_export_path,
+                                workspace_id=export_workspace_id,
+                            )
+                            t2_candidate_export = {
+                                "ok": bool(exported_t2["ok"]),
+                                "path": exported_t2["toolbox_path"],
+                                "sha256": exported_t2["sha256"],
+                                "bytes": exported_t2["bytes"],
+                                "error": exported_t2["error"],
+                            }
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                            t2_candidate_export = {
+                                "ok": False,
+                                "path": validated_t2_export_path,
+                                "sha256": None,
+                                "bytes": None,
+                                "error": "t2_export_unexpected_error",
+                            }
                 if turn2_executed and not post_valid and acp_exit_code is not None:
                     rollback_attempted = True
                     try:
@@ -3031,6 +3175,7 @@ def _run_acp_episode(
                 "telemetry": turn1_tel,
             },
             "t1_export": t1_export,
+            "t2_candidate_export": t2_candidate_export,
             "interlude": {
                 "host_roundtrip_ms": interlude_elapsed_ms,
                 "trigger_fired": trigger_bool,
@@ -3168,6 +3313,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--gh-config-dir", default=None)
     ap.add_argument("--out-receipt", default=None)
     ap.add_argument("--export-t1-archive", default=None)
+    ap.add_argument("--export-t2-candidate-archive", default=None)
     return ap.parse_args(argv)
 
 
@@ -3196,11 +3342,13 @@ def main(argv: list[str] | None = None) -> int:
         gh_config_dir=args.gh_config_dir,
         out_receipt_path=Path(args.out_receipt) if args.out_receipt else None,
         export_t1_archive=args.export_t1_archive,
+        export_t2_candidate_archive=args.export_t2_candidate_archive,
     )
     turn1, turn2 = receipt["turn1"], receipt["turn2"]
     post = receipt["post_turn2"]
     t1_export = receipt["t1_export"]
-    print(json.dumps({
+    t2_candidate_export = receipt.get("t2_candidate_export")
+    cli_summary: dict[str, Any] = {
         "session_id": receipt["session_id"],
         "mode": receipt["mode"],
         "usage_accounting_mode": receipt["usage_accounting_mode"],
@@ -3215,7 +3363,10 @@ def main(argv: list[str] | None = None) -> int:
         "rollback_attempted": post["rollback_attempted"],
         "rollback_applied": post["rollback_applied"],
         "t1_export": t1_export,
-    }, indent=2))
+    }
+    if t2_candidate_export is not None:
+        cli_summary["t2_candidate_export"] = t2_candidate_export
+    print(json.dumps(cli_summary, indent=2))
     ok = legacy_route_verified and turn1["status"] == "ok"
     export_ok = not t1_export["requested"] or t1_export["ok"]
     return 0 if ok and export_ok and (post["validated"] or post["rollback_applied"]) else 1

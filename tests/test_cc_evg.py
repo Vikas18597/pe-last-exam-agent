@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from functools import partial
 import hashlib
 import io
@@ -1532,11 +1532,14 @@ exec(compile(script, '<container-check>', 'exec'),
         on_snapshot=None,
         wall_clock_cap_s: float = 3600.0,
         export_t1_archive: str | None = None,
+        export_t2_candidate_archive: str | None = None,
+        reset_turn_ids: bool = False,
         toolbox_exec=None,
         turn1_route_records: tuple[str | None, str | None] | None = None,
         route_record_during_export: str | None = None,
         turn1_timeouts: list[float] | None = None,
         call_log: list[str] | None = None,
+        detailed_call_log: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
         sent_prompts: list[tuple[str, str]] = []
         created_sessions: list[str] = []
@@ -1612,25 +1615,71 @@ exec(compile(script, '<container-check>', 'exec'),
                 ev_dir = Path(self._cop_home) / "session-state" / session_id
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 ev_path = ev_dir / "events.jsonl"
-                turn_id = f"t{self._turn_counter}"
-                rows = [
-                    {"type": "assistant.turn_start", "data": {"turnId": turn_id, "model": "m1"}},
-                    {
-                        "type": "assistant.usage",
-                        "data": {
-                            "turnId": turn_id,
-                            "model": "m1",
-                            "inputTokens": in_tok,
-                            "cachedReadTokens": 0,
-                            "cachedWriteTokens": 0,
-                            "outputTokens": out_tok,
-                            "thoughtTokens": 0,
-                            "totalTokens": in_tok + out_tok,
+                if reset_turn_ids and not self._cold:
+                    # Simulate real Copilot CLI v1.0.128/1.0.129 resetting turnId to "0", "1"
+                    # after every user.message prompt boundary.
+                    rows = [
+                        {"type": "user.message", "data": {"content": text}},
+                        {"type": "assistant.turn_start", "data": {"turnId": "0", "model": "m1"}},
+                        {
+                            "type": "assistant.usage",
+                            "data": {
+                                "turnId": "0",
+                                "model": "m1",
+                                "inputTokens": in_tok // 2,
+                                "cachedReadTokens": 0,
+                                "cachedWriteTokens": 0,
+                                "outputTokens": out_tok // 2,
+                                "thoughtTokens": 0,
+                                "totalTokens": (in_tok // 2) + (out_tok // 2),
+                            },
                         },
-                    },
-                    {"type": "assistant.message", "data": {"turnId": turn_id, "content": reply}},
-                    {"type": "assistant.turn_end", "data": {"turnId": turn_id, "model": "m1"}},
-                ]
+                        {
+                            "type": "assistant.message",
+                            "data": {
+                                "turnId": "0",
+                                "content": "Inspecting workspace...",
+                                "toolRequests": [{"name": "bash"}],
+                            },
+                        },
+                        {"type": "assistant.turn_end", "data": {"turnId": "0", "model": "m1"}},
+                        {"type": "assistant.turn_start", "data": {"turnId": "1", "model": "m1"}},
+                        {
+                            "type": "assistant.usage",
+                            "data": {
+                                "turnId": "1",
+                                "model": "m1",
+                                "inputTokens": in_tok - (in_tok // 2),
+                                "cachedReadTokens": 0,
+                                "cachedWriteTokens": 0,
+                                "outputTokens": out_tok - (out_tok // 2),
+                                "thoughtTokens": 0,
+                                "totalTokens": (in_tok - (in_tok // 2)) + (out_tok - (out_tok // 2)),
+                            },
+                        },
+                        {"type": "assistant.message", "data": {"turnId": "1", "content": reply}},
+                        {"type": "assistant.turn_end", "data": {"turnId": "1", "model": "m1"}},
+                    ]
+                else:
+                    turn_id = f"t{self._turn_counter}"
+                    rows = [
+                        {"type": "assistant.turn_start", "data": {"turnId": turn_id, "model": "m1"}},
+                        {
+                            "type": "assistant.usage",
+                            "data": {
+                                "turnId": turn_id,
+                                "model": "m1",
+                                "inputTokens": in_tok,
+                                "cachedReadTokens": 0,
+                                "cachedWriteTokens": 0,
+                                "outputTokens": out_tok,
+                                "thoughtTokens": 0,
+                                "totalTokens": in_tok + out_tok,
+                            },
+                        },
+                        {"type": "assistant.message", "data": {"turnId": turn_id, "content": reply}},
+                        {"type": "assistant.turn_end", "data": {"turnId": turn_id, "model": "m1"}},
+                    ]
                 if not self._cold and self._turn_counter == 1:
                     turn1_log = ev_path
                     if turn1_route_records is not None:
@@ -1683,10 +1732,15 @@ exec(compile(script, '<container-check>', 'exec'),
         def log_call(name):
             if call_log is not None and (not call_log or call_log[-1] != name):
                 call_log.append(name)
+            if detailed_call_log is not None:
+                detailed_call_log.append(name)
 
         def execute(toolbox, container, workdir, argv, **kwargs):
             if call_log:
-                log_call("interlude")
+                if not call_log or call_log[-1] != "interlude":
+                    call_log.append("interlude")
+            if detailed_call_log is not None and len(argv) >= 5:
+                detailed_call_log.append(f"exec:{argv[4]}")
             result = container_exec(toolbox, container, workdir, argv, **kwargs)
             if after_verification is not None and argv[4:5] == ["cc_evg_run"]:
                 after_verification()
@@ -1695,7 +1749,11 @@ exec(compile(script, '<container-check>', 'exec'),
             return result
 
         def export(*args, **kwargs):
-            log_call("export")
+            if call_log is not None and (not call_log or call_log[-1] != "export"):
+                call_log.append("export")
+            if detailed_call_log is not None:
+                payload = json.loads(kwargs.get("stdin_text") or "{}")
+                detailed_call_log.append(f"export:{payload.get('archive_path')}")
             result = toolbox_exec(*args, **kwargs)
             if route_record_during_export is not None:
                 append_model_record(turn1_log, route_record_during_export)
@@ -1729,6 +1787,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 usage_accounting_mode="auto",
                 out_receipt_path=target.parent / f"receipt_{mode}.json",
                 export_t1_archive=export_t1_archive,
+                export_t2_candidate_archive=export_t2_candidate_archive,
             )
         return receipt, sent_prompts, created_sessions
 
@@ -2681,6 +2740,525 @@ exec(source)
                     )
                     self.assertIn(b"inventory blocked\n", result.stderr)
                     self.assertNotEqual(result.returncode, 0)
+
+    def test_pr7_d_evg_followup_reply_resetting_turn_ids_and_fail_closed(self) -> None:
+        ws = "/app"
+        t1_events = [
+            {"type": "user.message", "data": {"content": "Solve the task."}},
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {"type": "assistant.message", "data": {"turnId": "0", "content": "Checking...", "toolRequests": [{"name": "bash"}]}},
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            {"type": "assistant.turn_start", "data": {"turnId": "1"}},
+            {"type": "assistant.message", "data": {"turnId": "1", "content": "Wrote output/result.json"}},
+            {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+        ]
+        t1_reply = "Wrote `/app/output/result.json`"
+
+        # 1. Real Copilot CLI layout: Turn 2 emits user.message then resets turnId to "0", "1"
+        t2_reset_events = [
+            {"type": "user.message", "data": {"content": "Repair failed assertion."}},
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {"type": "assistant.message", "data": {"turnId": "0", "content": "Inspecting...", "toolRequests": [{"name": "bash"}]}},
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            {"type": "assistant.turn_start", "data": {"turnId": "1"}},
+            {"type": "assistant.message", "data": {"turnId": "1", "content": "Fixed output/result.json to 42."}},
+            {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+        ]
+        self.assertEqual(
+            acp_driver._d_evg_followup_reply(t1_events, t2_reset_events, t1_reply, ws),
+            ("Fixed output/result.json to 42.", None),
+        )
+
+        # 1b. Unlabelled assistant.message inside resetting Turn-2 frame also succeeds
+        t2_unlabelled = [
+            {"type": "user.message", "data": {"content": "Repair."}},
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {"type": "assistant.message", "data": {"content": "Fixed without explicit turnId."}},
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+        ]
+        self.assertEqual(
+            acp_driver._d_evg_followup_reply(t1_events, t2_unlabelled, t1_reply, ws),
+            ("Fixed without explicit turnId.", None),
+        )
+
+        # 2. Backward compatibility: monotonic non-resetting turnId ("t2") with or without user.message
+        t1_mono = [
+            {"type": "assistant.turn_start", "data": {"turnId": "t1"}},
+            {"type": "assistant.message", "data": {"turnId": "t1", "content": t1_reply}},
+            {"type": "assistant.turn_end", "data": {"turnId": "t1"}},
+        ]
+        t2_mono_no_boundary = [
+            {"type": "assistant.turn_start", "data": {"turnId": "t2"}},
+            {"type": "assistant.message", "data": {"turnId": "t2", "content": "Monotonic fix."}},
+            {"type": "assistant.turn_end", "data": {"turnId": "t2"}},
+        ]
+        self.assertEqual(
+            acp_driver._d_evg_followup_reply(t1_mono, t2_mono_no_boundary, t1_reply, ws),
+            ("Monotonic fix.", None),
+        )
+        self.assertEqual(
+            acp_driver._d_evg_followup_reply(
+                t1_mono, [{"type": "user.message", "data": {"content": "Repair."}}, *t2_mono_no_boundary], t1_reply, ws
+            ),
+            ("Monotonic fix.", None),
+        )
+
+        # 3. Late Turn-1 assistant.message before user.message: unchanged citations allowed, drift rejected
+        late_t1_same = [
+            {"type": "assistant.message", "data": {"turnId": "1", "content": "Confirmed `/app/output/result.json`"}},
+            *t2_reset_events,
+        ]
+        self.assertEqual(
+            acp_driver._d_evg_followup_reply(t1_events, late_t1_same, t1_reply, ws),
+            ("Fixed output/result.json to 42.", None),
+        )
+        late_t1_drift = [
+            {"type": "assistant.message", "data": {"turnId": "1", "content": "Also wrote `/app/output/extra.json`"}},
+            *t2_reset_events,
+        ]
+        self.assertEqual(
+            acp_driver._d_evg_followup_reply(t1_events, late_t1_drift, t1_reply, ws),
+            ("", "turn1_reply_changed"),
+        )
+
+        # 4. Missing / blank / intermediate-only Turn-2 reply -> turn2_reply_missing
+        for label, route in (
+            ("no_message", [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            ]),
+            ("blank_reply", [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.message", "data": {"turnId": "0", "content": "   "}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            ]),
+            ("tool_request_empty_content", [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.message", "data": {"turnId": "0", "content": "", "toolRequests": [{"name": "bash"}]}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            ]),
+        ):
+            with self.subTest(missing=label):
+                self.assertEqual(
+                    acp_driver._d_evg_followup_reply(t1_events, route, t1_reply, ws),
+                    ("", "turn2_reply_missing"),
+                )
+
+        # 5. Strictly fail-closed ("turn_attribution_unverified") cases
+        t1_unclosed = [
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {"type": "assistant.message", "data": {"turnId": "0", "content": t1_reply}},
+        ]
+        t1_with_none = [*t1_events, None]
+        fail_closed_cases = (
+            ("turn1_unclosed", t1_unclosed, t2_reset_events),
+            ("turn1_none", t1_with_none, t2_reset_events),
+            ("route_none", t1_events, None),
+            ("route_empty", t1_events, []),
+            ("route_has_none_event", t1_events, [None, *t2_reset_events]),
+            ("route_non_dict_event", t1_events, ["bad", *t2_reset_events]),
+            ("route_non_dict_data", t1_events, [{"type": "user.message", "data": "bad"}, *t2_reset_events[1:]]),
+            ("route_empty_turn_id", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": ""}},
+                {"type": "assistant.turn_end", "data": {"turnId": ""}},
+            ]),
+            ("route_non_string_turn_id", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": 0}},
+                {"type": "assistant.turn_end", "data": {"turnId": 0}},
+            ]),
+            ("reused_zero_without_user_message", t1_events, t2_reset_events[1:]),
+            ("nested_turn_start", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.turn_start", "data": {"turnId": "1"}},
+                {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            ]),
+            ("mismatched_turn_end", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.message", "data": {"turnId": "0", "content": "Fixed."}},
+                {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+            ]),
+            ("unclosed_active_turn", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.message", "data": {"turnId": "0", "content": "Fixed."}},
+            ]),
+            ("mismatched_message_turn_id", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.message", "data": {"turnId": "1", "content": "Fixed."}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            ]),
+            ("duplicate_user_message", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "user.message", "data": {"content": "Repair again."}},
+                *t2_reset_events[1:],
+            ]),
+            ("duplicate_turn_id_within_turn2", t1_events, [
+                {"type": "user.message", "data": {"content": "Repair."}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+                {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+                {"type": "assistant.message", "data": {"turnId": "0", "content": "Fixed."}},
+                {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+            ]),
+        )
+        for label, t1_ev, route in fail_closed_cases:
+            with self.subTest(fail_closed=label):
+                self.assertEqual(
+                    acp_driver._d_evg_followup_reply(t1_ev, route, t1_reply, ws),
+                    ("", "turn_attribution_unverified"),
+                )
+
+    def test_pr7_cc_evg_resetting_turn_ids_runs_after_accepts_and_rolls_back(self) -> None:
+        # 1. Valid Turn-2 repair with resetting turnId ("0", "1" -> user.message -> "0", "1"):
+        #    cc_evg_after MUST run (not None), compare_cc_evg_repair accepts, no rollback.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_text('{"total": 10}\n', encoding="utf-8")
+
+            def _t2_fix():
+                (ws / "output" / "result.json").write_text('{"total": 42}\n', encoding="utf-8")
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Wrote output/result.json",
+                verifier_reply=_result_total_verifier_payload(42),
+                turn2_reply="Repaired output/result.json to 42.",
+                on_turn1=_t1,
+                on_turn2=_t2_fix,
+                reset_turn_ids=True,
+            )
+            self.assertTrue(receipt["served_model_verified_chk2"])
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertEqual(receipt["cc_evg"]["status"], "FAIL")
+            self.assertIsNotNone(receipt["cc_evg"]["after_status"])
+            self.assertEqual(receipt["cc_evg"]["after_status"], "PASS")
+            self.assertEqual(receipt["cc_evg"]["after_passed_count"], 1)
+            self.assertEqual(receipt["cc_evg"]["after_failed_count"], 0)
+            self.assertTrue(receipt["cc_evg"]["accepted"])
+            self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertFalse(receipt["post_turn2"]["rollback_applied"])
+            self.assertEqual(json.loads((ws / "output" / "result.json").read_text(encoding="utf-8")), {"total": 42})
+
+        # 2. No-improvement Turn-2 with resetting turnId: cc_evg_after MUST run (FAIL) and roll back cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_text('{"total": 10}\n', encoding="utf-8")
+
+            def _t2_no_improve():
+                (ws / "output" / "result.json").write_text('{"total": 11}\n', encoding="utf-8")
+                (ws / "output" / "candidate_only.txt").write_text("candidate\n", encoding="utf-8")
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Wrote output/result.json",
+                verifier_reply=_result_total_verifier_payload(42),
+                turn2_reply="Tried updating output/result.json.",
+                on_turn1=_t1,
+                on_turn2=_t2_no_improve,
+                reset_turn_ids=True,
+            )
+            self.assertTrue(receipt["served_model_verified_chk2"])
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertIsNotNone(receipt["cc_evg"]["after_status"])
+            self.assertEqual(receipt["cc_evg"]["after_status"], "FAIL")
+            self.assertEqual(receipt["cc_evg"]["after_passed_count"], 0)
+            self.assertEqual(receipt["cc_evg"]["after_failed_count"], 1)
+            self.assertFalse(receipt["cc_evg"]["accepted"])
+            self.assertFalse(receipt["post_turn2"]["validated"])
+            self.assertNotEqual(receipt["post_turn2"]["reason"], "turn_attribution_unverified")
+            self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+            self.assertEqual(json.loads((ws / "output" / "result.json").read_text(encoding="utf-8")), {"total": 10})
+            self.assertFalse((ws / "output" / "candidate_only.txt").exists())
+
+    def test_pr7_export_t2_candidate_archive_pre_rollback_cli_and_edge_cases(self) -> None:
+        # 1. CLI parsing & validation (including identical T1/T2 path rejection)
+        base_argv = ["--task-container", "tc-1", "--prompt-file", "p.txt"]
+        self.assertIsNone(acp_driver._parse_args(base_argv).export_t2_candidate_archive)
+        parsed = acp_driver._parse_args([
+            *base_argv, "--export-t2-candidate-archive", "/work/w20/t2_cand.tar.gz",
+        ])
+        self.assertEqual(parsed.export_t2_candidate_archive, "/work/w20/t2_cand.tar.gz")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            with self.assertRaises(ValueError):
+                acp_driver.run_acp_episode(
+                    task_container="tc-1", workdir=str(ws), turn1_prompt="x",
+                    mode="cc_evg", model="m1", effort="medium",
+                    export_t2_candidate_archive="/tmp/not_under_work.tar.gz",
+                )
+            with self.assertRaises(ValueError):
+                acp_driver.run_acp_episode(
+                    task_container="tc-1", workdir=str(ws), turn1_prompt="x",
+                    mode="cc_evg", model="m1", effort="medium",
+                    export_t1_archive="/work/w20/same.tar.gz",
+                    export_t2_candidate_archive="/work/w20/same.tar.gz",
+                )
+
+        # 2. Rollback case with resetting turnIds + BOTH T1 & T2 exports:
+        #    T2 candidate archive MUST capture post-Turn-2 state BEFORE rollback restores T1.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+            ws.mkdir()
+            target.mkdir()
+            fake_work.mkdir()
+            t1_posix = "/work/w20/exports/t1_state.tar.gz"
+            t2_posix = "/work/w20/exports/t2_candidate.tar.gz"
+            t1_bytes = b'{"total": 10}\n'
+            t2_bytes = b'{"total": 11}\n'
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(t1_bytes)
+
+            def _t2_candidate():
+                (ws / "output" / "result.json").write_bytes(t2_bytes)
+                (ws / "output" / "t2_only.txt").write_bytes(b"post-turn2-artifact\n")
+
+            detailed_log: list[str] = []
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Wrote output/result.json",
+                verifier_reply=_result_total_verifier_payload(42),
+                turn2_reply="Updated output/result.json.",
+                on_turn1=_t1,
+                on_turn2=_t2_candidate,
+                export_t1_archive=t1_posix,
+                export_t2_candidate_archive=t2_posix,
+                reset_turn_ids=True,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+                detailed_call_log=detailed_log,
+            )
+            # Ordering: turn2 -> cc_evg_run (after) -> export:t2_posix -> exec:rollback
+            t2_export_idx = detailed_log.index(f"export:{t2_posix}")
+            rollback_idx = detailed_log.index("exec:rollback")
+            turn2_idx = detailed_log.index("turn2")
+            self.assertLess(turn2_idx, t2_export_idx)
+            self.assertLess(t2_export_idx, rollback_idx)
+
+            self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+            self.assertEqual(receipt["cc_evg"]["after_status"], "FAIL")
+
+            t2_file = fake_work / "w20" / "exports" / "t2_candidate.tar.gz"
+            self.assertTrue(t2_file.is_file())
+            raw_t2 = t2_file.read_bytes()
+            self.assertEqual(receipt["t2_candidate_export"], {
+                "ok": True,
+                "path": t2_posix,
+                "sha256": hashlib.sha256(raw_t2).hexdigest(),
+                "bytes": len(raw_t2),
+                "error": None,
+            })
+            with tarfile.open(t2_file, "r:gz") as tf:
+                self.assertIn("output/t2_only.txt", set(tf.getnames()))
+                res_member = tf.extractfile("output/result.json")
+                assert res_member is not None
+                self.assertEqual(res_member.read(), t2_bytes)
+                extra_member = tf.extractfile("output/t2_only.txt")
+                assert extra_member is not None
+                self.assertEqual(extra_member.read(), b"post-turn2-artifact\n")
+
+            # Meanwhile T1 archive and rolled-back live workspace both have untouched T1 state
+            t1_file = fake_work / "w20" / "exports" / "t1_state.tar.gz"
+            with tarfile.open(t1_file, "r:gz") as tf:
+                self.assertNotIn("output/t2_only.txt", set(tf.getnames()))
+                t1_member = tf.extractfile("output/result.json")
+                assert t1_member is not None
+                self.assertEqual(t1_member.read(), t1_bytes)
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), t1_bytes)
+            self.assertFalse((ws / "output" / "t2_only.txt").exists())
+
+        # 3. Accepted Turn-2 with ONLY --export-t2-candidate-archive (no T1 export)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+            ws.mkdir()
+            target.mkdir()
+            fake_work.mkdir()
+            t2_posix = "/work/w20/exports/t2_accepted.tar.gz"
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+            def _t2_fix():
+                (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Wrote output/result.json",
+                verifier_reply=_result_total_verifier_payload(42),
+                turn2_reply="Fixed to 42.",
+                on_turn1=_t1,
+                on_turn2=_t2_fix,
+                export_t2_candidate_archive=t2_posix,
+                reset_turn_ids=True,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+            )
+            self.assertFalse(receipt["t1_export"]["requested"])
+            self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertTrue(receipt["t2_candidate_export"]["ok"])
+            t2_file = fake_work / "w20" / "exports" / "t2_accepted.tar.gz"
+            with tarfile.open(t2_file, "r:gz") as tf:
+                member = tf.extractfile("output/result.json")
+                assert member is not None
+                self.assertEqual(member.read(), b'{"total": 42}\n')
+
+        # 4. Turn 2 not executed (control mode) -> recorded as turn2_not_executed, no file written
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+            ws.mkdir()
+            target.mkdir()
+            fake_work.mkdir()
+            t2_posix = "/work/w20/exports/t2_control.tar.gz"
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="control",
+                prompt="Control run",
+                turn1_reply="Done.",
+                verifier_reply="",
+                export_t2_candidate_archive=t2_posix,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+            )
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertEqual(receipt["t2_candidate_export"], {
+                "ok": False,
+                "path": t2_posix,
+                "sha256": None,
+                "bytes": None,
+                "error": "turn2_not_executed",
+            })
+            self.assertFalse((fake_work / "w20" / "exports" / "t2_control.tar.gz").exists())
+
+        # 5. Omitted flag -> t2_candidate_export is None; export failure does NOT block rollback
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+            def _t2_bad():
+                (ws / "output" / "result.json").write_bytes(b'{"total": 11}\n')
+
+            def _failing_export(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    ["docker", "exec"], 1,
+                    stdout=json.dumps({"ok": False, "error": "t1_export_os_error"}) + "\n",
+                    stderr="",
+                )
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Wrote output/result.json",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_bad,
+                export_t2_candidate_archive="/work/w20/exports/t2_fail.tar.gz",
+                reset_turn_ids=True,
+                toolbox_exec=_failing_export,
+            )
+            self.assertFalse(receipt["t2_candidate_export"]["ok"])
+            self.assertEqual(receipt["t2_candidate_export"]["error"], "t1_export_os_error")
+            self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 10}\n')
+
+            receipt_no_flag, _, _ = self._run_fake_acp_episode(
+                ws, target,
+                mode="control",
+                prompt="No export flag",
+                turn1_reply="Done.",
+                verifier_reply="",
+            )
+            self.assertIsNone(receipt_no_flag["t2_candidate_export"])
+
+        # 6. main() forwards --export-t2-candidate-archive and includes t2_candidate_export in stdout JSON only when set
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt_file = Path(tmp) / "prompt.txt"
+            prompt_file.write_text("p", encoding="utf-8")
+            seen: dict[str, Any] = {}
+            fake_t2 = {"ok": True, "path": "/work/w20/t2.tar.gz", "sha256": "a" * 64, "bytes": 123, "error": None}
+
+            def fake_run(**kwargs):
+                seen.update(kwargs)
+                return ({
+                    "mode": kwargs["mode"],
+                    "session_id": "s1",
+                    "same_session_verified": True,
+                    "served_models": ["m1"],
+                    "served_model_verified_chk2": True,
+                    "total_elapsed_s": 1.0,
+                    "acp_exit_code": 0,
+                    "usage_accounting_mode": "auto",
+                    "telemetry": {
+                        "usage_source": "acp_response_usage",
+                        "reconciliation_verified": True,
+                        "session_total_stage2_usd": 0.01,
+                        "added_token_cost_pct": 12.5,
+                    },
+                    "turn1": {"status": "ok", "turn_incomplete": False, "cancel_reason": None},
+                    "interlude": {"trigger_fired": True, "trigger_reason": "cc_evg_fail"},
+                    "turn2": {"executed": True, "status": "ok", "turn_incomplete": False, "cancel_reason": None},
+                    "post_turn2": {"validated": False, "rollback_attempted": True, "rollback_applied": True},
+                    "t1_export": {"requested": False, "ok": False, "toolbox_path": None, "sha256": None, "bytes": None, "error": None},
+                    "t2_candidate_export": fake_t2 if kwargs["export_t2_candidate_archive"] else None,
+                }, True)
+
+            with patch.object(acp_driver, "_run_acp_episode", side_effect=fake_run):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = acp_driver.main([
+                        "--task-container", "tc-1", "--prompt-file", str(prompt_file),
+                        "--export-t2-candidate-archive", "/work/w20/t2.tar.gz",
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen["export_t2_candidate_archive"], "/work/w20/t2.tar.gz")
+                self.assertEqual(json.loads(buf.getvalue())["t2_candidate_export"], fake_t2)
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = acp_driver.main(["--task-container", "tc-1", "--prompt-file", str(prompt_file)])
+                self.assertEqual(rc2, 0)
+                self.assertNotIn("t2_candidate_export", json.loads(buf2.getvalue()))
 
 
 class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
