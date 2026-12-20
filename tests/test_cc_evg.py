@@ -33,6 +33,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from typing import Any
@@ -1526,7 +1527,10 @@ exec(compile(script, '<container-check>', 'exec'),
         late_verifier_model: str | None = None,
         verifier_tool_call: bool = False,
         after_verification=None,
+        on_snapshot=None,
         wall_clock_cap_s: float = 3600.0,
+        export_t1_archive: str | None = None,
+        toolbox_exec=None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
         sent_prompts: list[tuple[str, str]] = []
         created_sessions: list[str] = []
@@ -1649,8 +1653,15 @@ exec(compile(script, '<container-check>', 'exec'),
             result = container_exec(toolbox, container, workdir, argv, **kwargs)
             if after_verification is not None and argv[4:5] == ["cc_evg_run"]:
                 after_verification()
+            if on_snapshot is not None and argv[4:5] == ["snapshot"]:
+                on_snapshot()
             return result
 
+        toolbox_ctx = (
+            patch.object(acp_driver, "_docker_exec_in_toolbox", side_effect=toolbox_exec)
+            if toolbox_exec is not None
+            else nullcontext()
+        )
         with (
             patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
             patch.object(acp_driver, "_resolve_helper_file", side_effect=resolve),
@@ -1658,6 +1669,7 @@ exec(compile(script, '<container-check>', 'exec'),
             patch.object(acp_driver, "ACPClient", _FakeACPClient),
             patch.object(acp_driver, "_docker_exec_in_task", side_effect=execute),
             patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(target.parent / "rollback")),
+            toolbox_ctx,
         ):
             receipt = acp_driver.run_acp_episode(
                 task_container="tc-1",
@@ -1672,6 +1684,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 cancel_margin_s=10.0,
                 usage_accounting_mode="auto",
                 out_receipt_path=target.parent / f"receipt_{mode}.json",
+                export_t1_archive=export_t1_archive,
             )
         return receipt, sent_prompts, created_sessions
 
@@ -1745,7 +1758,6 @@ exec(compile(script, '<container-check>', 'exec'),
                 verifier_reply=_result_total_verifier_payload(42),
                 on_turn1=_t1,
                 on_turn2=_t2_fix,
-                wall_clock_cap_s=150.0,
             )
             self.assertEqual(sessions, ["sess-1", "sess-2"])
             # 3 prompts: Turn-1 (sess-1), Cold Verifier (sess-2), Turn-2 Repair (warm sess-1)
@@ -1921,6 +1933,389 @@ exec(compile(script, '<container-check>', 'exec'),
             self.assertEqual(len(prompts_ctrl), 1)
             self.assertFalse(receipt_ctrl["turn2"]["executed"])
             self.assertNotIn("cc_evg", receipt_ctrl)
+
+    def test_should_trigger_cc_evg_min_time_left_and_shadow_parity(self) -> None:
+        failing = {
+            "status": "FAIL",
+            "reason": "assertions_failed",
+            "workspace_generation": "gen-1",
+            "failed_assertions": [{"id": "c1", "description": "total=42"}],
+        }
+        baseline = {"gate_error": None, "skipped": None, "generation_matches": True}
+
+        self.assertEqual(
+            acp_driver.should_trigger_cc_evg(
+                failing, 10.0, shadow=True, d_evg_baseline=baseline,
+            ),
+            (False, "cc_evg_shadow"),
+        )
+        ok_low, reason_low = acp_driver.should_trigger_cc_evg(
+            failing, 179.9, d_evg_baseline=baseline,
+        )
+        self.assertFalse(ok_low)
+        self.assertEqual(reason_low, "insufficient_time_left:179.9s")
+
+        ok_nan, reason_nan = acp_driver.should_trigger_cc_evg(
+            failing, float("nan"), d_evg_baseline=baseline,
+        )
+        self.assertFalse(ok_nan)
+        self.assertTrue(reason_nan.startswith("insufficient_time_left:"))
+
+        self.assertEqual(
+            acp_driver.should_trigger_cc_evg(
+                failing, 180.0, d_evg_baseline=baseline,
+            ),
+            (True, "cc_evg_failures:1"),
+        )
+
+    def test_acp_cc_evg_enforces_180s_floor_at_initial_trigger_and_pre_turn2_recheck(self) -> None:
+        # 1. Initial trigger refused when remaining wall-clock budget < 180 s
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            orig_out = b'{"total": 10}\n'
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(orig_out)
+
+            receipt, prompts, sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=lambda: self.fail("Turn 2 must not run with < 180s left"),
+                wall_clock_cap_s=150.0,
+            )
+            self.assertEqual(sessions, ["sess-1", "sess-2"])
+            self.assertEqual(len(prompts), 2)
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertFalse(receipt["interlude"]["trigger_fired"])
+            self.assertTrue(receipt["interlude"]["trigger_reason"].startswith("insufficient_time_left:"))
+            self.assertEqual(receipt["cc_evg"]["status"], "FAIL")
+            self.assertTrue(receipt["cc_evg"]["repair_skipped"])
+            self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_time_left")
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+
+        # 2. Pre-Turn-2 re-check refuses Turn 2 when time drops below 180 s after snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            orig_out = b'{"total": 10}\n'
+            now = [1000.0]
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(orig_out)
+
+            def _advance_clock_on_snapshot():
+                # wall_clock_cap_s=300 -> t_end=1300; advance to 1150 so time_left=150 < 180
+                now[0] = 1150.0
+
+            clock = Mock(wraps=acp_driver.time)
+            clock.monotonic.side_effect = lambda: now[0]
+            with patch.object(acp_driver, "time", clock):
+                receipt, prompts, _sessions = self._run_fake_acp_episode(
+                    ws, target,
+                    mode="cc_evg",
+                    prompt="Write total=42 in output/result.json",
+                    turn1_reply="Done.",
+                    verifier_reply=_result_total_verifier_payload(42),
+                    on_turn1=_t1,
+                    on_turn2=lambda: self.fail("Pre-Turn-2 re-check must block Turn 2"),
+                    on_snapshot=_advance_clock_on_snapshot,
+                    wall_clock_cap_s=300.0,
+                )
+            self.assertEqual(len(prompts), 2)
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertFalse(receipt["interlude"]["trigger_fired"])
+            self.assertTrue(receipt["interlude"]["trigger_reason"].startswith("insufficient_time_left:"))
+            self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_time_left")
+            self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
+
+    def test_export_t1_archive_path_validation_and_cli_parsing(self) -> None:
+        valid_paths = (
+            "/work/w20/t1_exports/task_1-run.01.tar.gz",
+            "/work/episode.tar.gz",
+        )
+        for path in valid_paths:
+            self.assertEqual(acp_driver.validate_t1_export_path(path), path)
+
+        invalid_paths = (
+            "",
+            "/work",
+            "/work/",
+            "/tmp/t1.tar.gz",
+            "/work2/t1.tar.gz",
+            "work/t1.tar.gz",
+            "t1.tar.gz",
+            r"C:\work\t1.tar.gz",
+            "C:/work/t1.tar.gz",
+            "/work/w20/../escape.tar.gz",
+            "/work/./t1.tar.gz",
+            "/work//t1.tar.gz",
+            "/work/a b.tar.gz",
+            "/work/a\x00.tar.gz",
+            "/work/a;rm.tar.gz",
+            "/work/$(id).tar.gz",
+            "/work/a.tar.gz\n",
+        )
+        for bad in invalid_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    acp_driver.validate_t1_export_path(bad)
+                with self.assertRaises(ValueError):
+                    acp_driver.run_acp_episode(
+                        task_container="tc-1",
+                        workdir="/app",
+                        turn1_prompt="p",
+                        export_t1_archive=bad,
+                    )
+
+        ns_default = acp_driver._parse_args([
+            "--task-container", "tc-1",
+            "--prompt-file", "p.txt",
+        ])
+        self.assertIsNone(ns_default.export_t1_archive)
+        ns_set = acp_driver._parse_args([
+            "--task-container", "tc-1",
+            "--prompt-file", "p.txt",
+            "--export-t1-archive", "/work/w20/t1_exports/a.tar.gz",
+        ])
+        self.assertEqual(ns_set.export_t1_archive, "/work/w20/t1_exports/a.tar.gz")
+
+    def _fake_toolbox_exporter(self, fake_work_root: Path):
+        def _exec(toolbox, argv, *, stdin_text=None, timeout_s=120.0):
+            self.assertEqual(toolbox, "tb")
+            self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+            payload = json.loads(stdin_text or "{}")
+            archive_path = payload["archive_path"]
+            rel = PurePosixPath(archive_path).relative_to("/work")
+            dest = fake_work_root.joinpath(*rel.parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dest = dest.with_name(dest.name + ".tmp")
+            with tarfile.open(tmp_dest, "w:gz") as tf:
+                src_root = Path(payload["workdir"])
+                for item in sorted(src_root.rglob("*")):
+                    if item.is_file():
+                        tf.add(item, arcname=item.relative_to(src_root).as_posix())
+            os.replace(tmp_dest, dest)
+            raw = dest.read_bytes()
+            return subprocess.CompletedProcess(
+                ["docker", "exec"],
+                0,
+                stdout=json.dumps({
+                    "ok": True,
+                    "toolbox_path": archive_path,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }) + "\n",
+                stderr="",
+            )
+        return _exec
+
+    def test_acp_t1_export_before_turn2_rollback_control_and_fail_closed(self) -> None:
+        # 1. Turn 2 triggers and rolls back -> archive has untouched T1 state & survives cleanup
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+            ws.mkdir()
+            target.mkdir()
+            fake_work.mkdir()
+            (ws / "inputs").mkdir()
+            orig_input = b"k,v\nx,42\n"
+            (ws / "inputs" / "in.csv").write_bytes(orig_input)
+            orig_out = b'{"total": 10}\n'
+            archive_posix = "/work/w20/t1_exports/rollback_case.tar.gz"
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(orig_out)
+
+            def _t2_bad():
+                (ws / "output" / "result.json").write_text('{"total": 42}', encoding="utf-8")
+                (ws / "inputs" / "in.csv").write_bytes(b"CORRUPTED")
+                (ws / "output" / "junk.bin").write_bytes(b"junk")
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_bad,
+                export_t1_archive=archive_posix,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+            )
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+            self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
+            exported = fake_work / "w20" / "t1_exports" / "rollback_case.tar.gz"
+            self.assertTrue(exported.is_file())
+            exp_bytes = exported.read_bytes()
+            self.assertEqual(receipt["t1_export"], {
+                "requested": True,
+                "ok": True,
+                "toolbox_path": archive_posix,
+                "sha256": hashlib.sha256(exp_bytes).hexdigest(),
+                "bytes": len(exp_bytes),
+                "error": None,
+            })
+            with tarfile.open(exported, "r:gz") as tf:
+                names = set(tf.getnames())
+                self.assertIn("output/result.json", names)
+                self.assertNotIn("output/junk.bin", names)
+                member = tf.extractfile("output/result.json")
+                assert member is not None
+                self.assertEqual(member.read(), orig_out)
+
+        # 2. Turn 2 triggers and accepts -> archive preserves pre-Turn-2 state while live ws updated
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+            ws.mkdir()
+            target.mkdir()
+            fake_work.mkdir()
+            archive_posix = "/work/w20/t1_exports/accept_case.tar.gz"
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+            def _t2_fix():
+                (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
+
+            receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_fix,
+                export_t1_archive=archive_posix,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+            )
+            self.assertTrue(receipt["turn2"]["executed"])
+            self.assertTrue(receipt["post_turn2"]["validated"])
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), b'{"total": 42}\n')
+            exported = fake_work / "w20" / "t1_exports" / "accept_case.tar.gz"
+            self.assertTrue(exported.is_file())
+            self.assertTrue(receipt["t1_export"]["ok"])
+            with tarfile.open(exported, "r:gz") as tf:
+                member = tf.extractfile("output/result.json")
+                assert member is not None
+                self.assertEqual(member.read(), b'{"total": 10}\n')
+
+        # 3. Turn 2 does NOT trigger (control mode) -> export still runs unconditionally
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+            ws.mkdir()
+            target.mkdir()
+            fake_work.mkdir()
+            archive_posix = "/work/w20/t1_exports/control_case.tar.gz"
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(b'{"total": 7}\n')
+
+            receipt, prompts, _sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="control",
+                prompt="Control task.",
+                turn1_reply="Done.",
+                verifier_reply="NEVER_CALLED",
+                on_turn1=_t1,
+                export_t1_archive=archive_posix,
+                toolbox_exec=self._fake_toolbox_exporter(fake_work),
+            )
+            self.assertEqual(len(prompts), 1)
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertTrue(receipt["t1_export"]["ok"])
+            self.assertTrue((fake_work / "w20" / "t1_exports" / "control_case.tar.gz").is_file())
+
+        # 4. Export fails -> fail closed (no interlude/Turn 2, trigger_reason=t1_export_failed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            orig_out = b'{"total": 10}\n'
+            archive_posix = "/work/w20/t1_exports/fail_case.tar.gz"
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(orig_out)
+
+            def _failing_export(_toolbox, _argv, *, stdin_text=None, timeout_s=120.0):
+                return subprocess.CompletedProcess(
+                    ["docker", "exec"],
+                    1,
+                    stdout=json.dumps({"ok": False, "error": "t1_export_docker_cp_failed"}) + "\n",
+                    stderr="sensitive stderr must not leak",
+                )
+
+            receipt, prompts, sessions = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=lambda: self.fail("Turn 2 must be skipped when T1 export fails"),
+                export_t1_archive=archive_posix,
+                toolbox_exec=_failing_export,
+            )
+            self.assertEqual(sessions, ["sess-1"])
+            self.assertEqual(len(prompts), 1)
+            self.assertFalse(receipt["turn2"]["executed"])
+            self.assertFalse(receipt["interlude"]["trigger_fired"])
+            self.assertEqual(receipt["interlude"]["trigger_reason"], "t1_export_failed")
+            self.assertEqual(receipt["t1_export"], {
+                "requested": True,
+                "ok": False,
+                "toolbox_path": archive_posix,
+                "sha256": None,
+                "bytes": None,
+                "error": "t1_export_docker_cp_failed",
+            })
+            self.assertNotIn("sensitive stderr", json.dumps(receipt))
+            self.assertEqual((ws / "output" / "result.json").read_bytes(), orig_out)
+
+    def test_export_turn1_workspace_archive_error_and_receipt_validation(self) -> None:
+        path = "/work/w20/t1_exports/edge.tar.gz"
+        with patch.object(
+            acp_driver,
+            "_docker_exec_in_toolbox",
+            side_effect=subprocess.TimeoutExpired(["docker", "exec"], 120.0),
+        ):
+            res = acp_driver.export_turn1_workspace_archive("tb", "tc-1", "/app", path)
+        self.assertEqual(res["error"], "t1_export_timeout")
+        self.assertFalse(res["ok"])
+
+        bad_payloads = (
+            {"ok": True, "toolbox_path": "/work/other.tar.gz", "sha256": "a" * 64, "bytes": 10},
+            {"ok": True, "toolbox_path": path, "sha256": "not-a-sha", "bytes": 10},
+            {"ok": True, "toolbox_path": path, "sha256": "a" * 64, "bytes": 0},
+            {"ok": True, "toolbox_path": path, "sha256": "a" * 64, "bytes": True},
+        )
+        for payload in bad_payloads:
+            with self.subTest(payload=payload), patch.object(
+                acp_driver,
+                "_docker_exec_in_toolbox",
+                return_value=subprocess.CompletedProcess(["docker"], 0, stdout=json.dumps(payload), stderr=""),
+            ):
+                res = acp_driver.export_turn1_workspace_archive("tb", "tc-1", "/app", path)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["error"], "t1_export_invalid_receipt")
 
 
 if __name__ == "__main__":

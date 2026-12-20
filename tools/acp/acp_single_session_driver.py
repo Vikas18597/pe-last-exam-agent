@@ -15,9 +15,11 @@ from collections.abc import Sequence
 import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -68,6 +70,9 @@ DEFAULT_SUB_DEADLINE_CAP_S = 300.0
 DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
 DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
+DEFAULT_T1_EXPORT_TIMEOUT_S = 120.0
+_T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
+_T1_EXPORT_ERROR_RE = re.compile(r"[a-z0-9_]{1,64}")
 
 FROZEN_PRE_EXIT_GATE_SHA256 = (
     "5df53d3958ecc6cf26c0940f35da91d2c672bf96b1f4a8fde0f3ad50d1e658a7"
@@ -175,6 +180,260 @@ def sanitized_copilot_env(
     env["COPILOT_AUTO_UPDATE"] = "false"
     env["COPILOT_DISABLE_DESKTOP_NOTIFICATIONS"] = "1"
     return env
+
+
+def _docker_exec_in_toolbox(
+    toolbox: str,
+    inner_argv: list[str],
+    *,
+    stdin_text: str | None = None,
+    timeout_s: float = DEFAULT_T1_EXPORT_TIMEOUT_S,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["docker", "exec"]
+    if stdin_text is not None:
+        cmd.append("-i")
+    cmd.extend([toolbox, *inner_argv])
+    return subprocess.run(
+        cmd,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        env=clean_docker_env(),
+    )
+
+
+def validate_t1_export_path(path: str) -> str:
+    """Validate that a Turn-1 archive path is a safe POSIX path strictly under /work/."""
+    if not isinstance(path, str) or not path:
+        raise ValueError("Turn-1 export archive path must be a non-empty POSIX path under /work/")
+    if not _T1_EXPORT_PATH_RE.fullmatch(path):
+        raise ValueError(
+            f"Invalid Turn-1 export archive path {path!r}: must be an absolute POSIX path "
+            "strictly under /work/ without traversal, whitespace, or shell metacharacters"
+        )
+    parts = path.split("/")[1:]
+    if parts[0] != "work" or len(parts) < 2 or any(part in (".", "..") for part in parts):
+        raise ValueError(
+            f"Invalid Turn-1 export archive path {path!r}: must be strictly under /work/ without traversal"
+        )
+    return path
+
+
+_EXPORT_T1_ARCHIVE_SCRIPT = r"""
+import gzip, hashlib, json, os, pathlib, stat, subprocess, sys, uuid
+
+d = json.load(sys.stdin)
+task_container = d['task_container']
+workdir = d['workdir']
+archive_path = d['archive_path']
+
+def fail(code):
+    print(json.dumps({'ok': False, 'error': code}))
+    sys.exit(1)
+
+if (not isinstance(task_container, str) or not task_container
+        or task_container.startswith('-')
+        or any(ch.isspace() or ord(ch) < 32 for ch in task_container)):
+    fail('t1_export_invalid_container')
+if not isinstance(workdir, str) or not workdir.startswith('/') or '\x00' in workdir:
+    fail('t1_export_invalid_workdir')
+
+parts = archive_path.split('/')[1:]
+if (not archive_path.startswith('/work/') or len(parts) < 2
+        or parts[0] != 'work' or any(not p or p in ('.', '..') for p in parts)):
+    fail('t1_export_invalid_path')
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+fd_cur = None
+tmp_leaf = None
+proc = None
+try:
+    work_real = os.path.realpath('/work')
+    fd_cur = os.open('/work', dir_flags)
+    cur = pathlib.Path('/work')
+    for part in parts[1:-1]:
+        try:
+            os.mkdir(part, 0o755, dir_fd=fd_cur)
+        except FileExistsError:
+            pass
+        fd_next = os.open(part, dir_flags, dir_fd=fd_cur)
+        os.close(fd_cur)
+        fd_cur = fd_next
+        cur = cur / part
+    parent_real = os.path.realpath(str(cur))
+    if parent_real != work_real and not parent_real.startswith(work_real + os.sep):
+        fail('t1_export_path_escape')
+    target_leaf = parts[-1]
+    try:
+        st_target = os.stat(target_leaf, dir_fd=fd_cur, follow_symlinks=False)
+    except FileNotFoundError:
+        st_target = None
+    if st_target is not None and not stat.S_ISREG(st_target.st_mode):
+        fail('t1_export_target_not_regular')
+
+    class _HashWriter:
+        def __init__(self, fh):
+            self.fh = fh
+            self.hasher = hashlib.sha256()
+            self.total = 0
+
+        def write(self, data):
+            written = self.fh.write(data)
+            self.hasher.update(memoryview(data)[:written])
+            self.total += written
+            return written
+
+        def flush(self):
+            self.fh.flush()
+
+    src_dir = workdir.rstrip('/') or '/'
+    cp_src = f'{task_container}:{src_dir}/.' if src_dir != '/' else f'{task_container}:/.'
+    tmp_leaf = f'.t1_export_{uuid.uuid4().hex}.tmp'
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    tmp_fd = os.open(tmp_leaf, open_flags, 0o644, dir_fd=fd_cur)
+    raw_bytes = 0
+    with os.fdopen(tmp_fd, 'wb') as raw_fh:
+        writer = _HashWriter(raw_fh)
+        proc = subprocess.Popen(
+            ['docker', 'cp', cp_src, '-'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        with gzip.GzipFile(filename='', mode='wb', fileobj=writer) as gz_fh:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                raw_bytes += len(chunk)
+                gz_fh.write(chunk)
+        proc.stdout.close()
+        rc = proc.wait()
+        if rc != 0:
+            fail('t1_export_docker_cp_failed')
+        if raw_bytes == 0 or writer.total == 0:
+            fail('t1_export_empty_archive')
+        raw_fh.flush()
+        os.fsync(raw_fh.fileno())
+        if os.fstat(raw_fh.fileno()).st_size != writer.total:
+            fail('t1_export_size_mismatch')
+        os.fchmod(raw_fh.fileno(), 0o644)
+    try:
+        st_target = os.stat(target_leaf, dir_fd=fd_cur, follow_symlinks=False)
+    except FileNotFoundError:
+        st_target = None
+    if st_target is not None and not stat.S_ISREG(st_target.st_mode):
+        fail('t1_export_target_not_regular')
+    os.replace(tmp_leaf, target_leaf, src_dir_fd=fd_cur, dst_dir_fd=fd_cur)
+    tmp_leaf = None
+    print(json.dumps({
+        'ok': True,
+        'toolbox_path': archive_path,
+        'sha256': writer.hasher.hexdigest(),
+        'bytes': writer.total,
+    }))
+except SystemExit:
+    raise
+except OSError:
+    fail('t1_export_os_error')
+except Exception:
+    fail('t1_export_unexpected_error')
+finally:
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    if tmp_leaf is not None and fd_cur is not None:
+        try:
+            os.unlink(tmp_leaf, dir_fd=fd_cur)
+        except OSError:
+            pass
+    if fd_cur is not None:
+        try:
+            os.close(fd_cur)
+        except OSError:
+            pass
+"""
+
+
+def export_turn1_workspace_archive(
+    toolbox: str,
+    task_container: str,
+    workdir: str,
+    archive_path: str,
+    *,
+    timeout_s: float = DEFAULT_T1_EXPORT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Atomically export the untouched Turn-1 task workspace to toolbox /work/*.tar.gz."""
+    validated_path = validate_t1_export_path(archive_path)
+    base_receipt: dict[str, Any] = {
+        "requested": True,
+        "ok": False,
+        "toolbox_path": validated_path,
+        "sha256": None,
+        "bytes": None,
+        "error": None,
+    }
+    try:
+        proc = _docker_exec_in_toolbox(
+            toolbox,
+            ["python3", "-I", "-c", _EXPORT_T1_ARCHIVE_SCRIPT],
+            stdin_text=json.dumps({
+                "task_container": task_container,
+                "workdir": workdir,
+                "archive_path": validated_path,
+            }),
+            timeout_s=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return {**base_receipt, "error": "t1_export_timeout"}
+    except (OSError, subprocess.SubprocessError):
+        return {**base_receipt, "error": "t1_export_exec_failed"}
+
+    out = proc.stdout.strip()
+    payload: dict[str, Any] | None = None
+    if out:
+        try:
+            candidate = json.loads(out.splitlines()[-1])
+            if isinstance(candidate, dict):
+                payload = candidate
+        except ValueError:
+            payload = None
+
+    if proc.returncode != 0 or payload is None or payload.get("ok") is not True:
+        raw_err = payload.get("error") if isinstance(payload, dict) else None
+        err = (
+            raw_err
+            if isinstance(raw_err, str) and _T1_EXPORT_ERROR_RE.fullmatch(raw_err)
+            else f"t1_export_rc_{proc.returncode}"
+        )
+        return {**base_receipt, "error": err}
+
+    sha256 = payload.get("sha256")
+    size_bytes = payload.get("bytes")
+    if (
+        payload.get("toolbox_path") != validated_path
+        or not isinstance(sha256, str)
+        or len(sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in sha256)
+        or type(size_bytes) is not int
+        or size_bytes <= 0
+    ):
+        return {**base_receipt, "error": "t1_export_invalid_receipt"}
+
+    return {
+        "requested": True,
+        "ok": True,
+        "toolbox_path": validated_path,
+        "sha256": sha256,
+        "bytes": size_bytes,
+        "error": None,
+    }
 
 
 def _docker_exec_in_task(
@@ -637,6 +896,7 @@ def run_container_cc_evg_script(
 
 def should_trigger_cc_evg(
     cc_evg_result: dict[str, Any],
+    time_left_s: float,
     *,
     shadow: bool = False,
     d_evg_baseline: dict[str, Any] | None = None,
@@ -644,6 +904,8 @@ def should_trigger_cc_evg(
     """Trigger the single bounded CC-EVG repair turn only on executable FAIL assertions."""
     if shadow:
         return False, "cc_evg_shadow"
+    if math.isnan(time_left_s) or time_left_s < wm.MIN_TIME_LEFT_FOR_TURN2_S:
+        return False, f"insufficient_time_left:{time_left_s:.1f}s"
     if cc_evg_result.get("status") != "FAIL":
         return False, str(cc_evg_result.get("reason") or "cc_evg_not_failed")
     if d_evg_baseline is None:
@@ -1607,6 +1869,7 @@ def run_acp_episode(
     usage_accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
     gh_config_dir: str | None = None,
     out_receipt_path: Path | None = None,
+    export_t1_archive: str | None = None,
 ) -> dict[str, Any]:
     """Run one complete single-session ACP episode (default-OFF Turn-2 control baseline)."""
     receipt, _ = _run_acp_episode(
@@ -1623,6 +1886,7 @@ def run_acp_episode(
         usage_accounting_mode=usage_accounting_mode,
         gh_config_dir=gh_config_dir,
         out_receipt_path=out_receipt_path,
+        export_t1_archive=export_t1_archive,
     )
     return receipt
 
@@ -1692,6 +1956,7 @@ def _run_acp_episode(
     usage_accounting_mode: str,
     gh_config_dir: str | None,
     out_receipt_path: Path | None,
+    export_t1_archive: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {mode!r} (expected one of {VALID_MODES})")
@@ -1700,6 +1965,11 @@ def _run_acp_episode(
             f"Unsupported usage_accounting_mode: {usage_accounting_mode!r} "
             f"(expected one of {telemetry.VALID_ACCOUNTING_MODES})"
         )
+    validated_export_path = (
+        validate_t1_export_path(export_t1_archive)
+        if export_t1_archive is not None
+        else None
+    )
     verify_opt_in = mode != DEFAULT_MODE
     d_evg_mode = mode == "d_evg"
     cc_evg_mode = mode in ("cc_evg", "cc_evg_shadow")
@@ -1804,6 +2074,14 @@ def _run_acp_episode(
         turn1_cancel_reason: str | None = None
         turn1_elapsed_s = 0.0
         turn1_summary: dict[str, Any] = {}
+        t1_export: dict[str, Any] = {
+            "requested": validated_export_path is not None,
+            "ok": False,
+            "toolbox_path": validated_export_path,
+            "sha256": None,
+            "bytes": None,
+            "error": None,
+        }
 
         interlude_readiness: dict[str, Any] = {}
         interlude_manifest: dict[str, Any] = {}
@@ -1903,7 +2181,21 @@ def _run_acp_episode(
                     requested_model=model,
                 )
 
+            t1_export_failed = False
             if turn1_status == "ok" and turn1_summary["served_models"] == [model]:
+                if validated_export_path is not None:
+                    t1_export = export_turn1_workspace_archive(
+                        toolbox,
+                        task_container,
+                        workdir,
+                        validated_export_path,
+                    )
+                    t1_export_failed = not t1_export["ok"]
+
+            if t1_export_failed:
+                trigger_bool = False
+                trigger_reason = "t1_export_failed"
+            elif turn1_status == "ok" and turn1_summary["served_models"] == [model]:
                 inter_t0 = time.monotonic()
                 if cc_evg_mode:
                     verifier_deadline = cc_deadline - cc_evg.SCRIPT_EXEC_RESERVE_S
@@ -1983,6 +2275,7 @@ def _run_acp_episode(
                             return False, cc_evg_reason
                         return should_trigger_cc_evg(
                             cc_evg_before,
+                            time_left_s,
                             shadow=cc_evg_shadow,
                             d_evg_baseline=interlude_d_evg,
                         )
@@ -2055,8 +2348,7 @@ def _run_acp_episode(
                         turn_status=turn1_status,
                         requested_model=model,
                     )
-                    if not cc_evg_mode:
-                        trigger_bool, trigger_reason = _check_turn2_trigger(t_end - time.monotonic())
+                    trigger_bool, trigger_reason = _check_turn2_trigger(t_end - time.monotonic())
                     if turn1_summary["served_models"] != [model]:
                         trigger_bool, trigger_reason = False, "turn1_model_unverified"
                     elif full_workspace_mode and _assistant_summary(turn1_events) != turn1_reply:
@@ -2069,8 +2361,7 @@ def _run_acp_episode(
                     )
                     t2_start = time.monotonic()
                     time_left = t_end - t2_start
-                    if not cc_evg_mode:
-                        trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
+                    trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
                     remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
                     if cc_evg_mode:
                         remaining = min(
@@ -2217,10 +2508,14 @@ def _run_acp_episode(
                                 post_valid_reason = reason.partition(":")[0]
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                         post_valid_reason = "post_validation_error"
-            elif verify_opt_in:
-                trigger_reason = (
+            else:
+                turn1_skip_reason = (
                     "turn1_model_unverified" if turn1_status == "ok" else f"turn1_status_{turn1_status}"
                 )
+                if validated_export_path is not None:
+                    t1_export["error"] = turn1_skip_reason
+                if verify_opt_in:
+                    trigger_reason = turn1_skip_reason
         finally:
             try:
                 acp_exit_code = (
@@ -2388,6 +2683,7 @@ def _run_acp_episode(
                 "summary": turn1_summary,
                 "telemetry": turn1_tel,
             },
+            "t1_export": t1_export,
             "interlude": {
                 "host_roundtrip_ms": interlude_elapsed_ms,
                 "trigger_fired": trigger_bool,
@@ -2516,6 +2812,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--gh-config-dir", default=None)
     ap.add_argument("--out-receipt", default=None)
+    ap.add_argument("--export-t1-archive", default=None)
     return ap.parse_args(argv)
 
 
@@ -2536,6 +2833,7 @@ def main(argv: list[str] | None = None) -> int:
         usage_accounting_mode=args.usage_accounting_mode,
         gh_config_dir=args.gh_config_dir,
         out_receipt_path=Path(args.out_receipt) if args.out_receipt else None,
+        export_t1_archive=args.export_t1_archive,
     )
     turn1, turn2 = receipt["turn1"], receipt["turn2"]
     post = receipt["post_turn2"]
@@ -2553,6 +2851,7 @@ def main(argv: list[str] | None = None) -> int:
         "added_token_cost_pct": receipt["telemetry"]["added_token_cost_pct"],
         "rollback_attempted": post["rollback_attempted"],
         "rollback_applied": post["rollback_applied"],
+        "t1_export": receipt["t1_export"],
     }, indent=2))
     ok = legacy_route_verified and turn1["status"] == "ok"
     return 0 if ok and (post["validated"] or post["rollback_applied"]) else 1

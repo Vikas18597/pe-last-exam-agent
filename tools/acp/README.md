@@ -38,8 +38,9 @@ The offline tests require no credentials, helpers, task data or spend.
 `--mode` defaults to **`control`** (single-turn baseline). A pre-repair
 rollback snapshot and Turn 2 require one of the opt-ins below. They allow at
 most one follow-up, require verified routing for Turn 1, and bound the follow-up
-by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, and
-`d_evg` also require at least 180 s remaining at dispatch.
+by the sub-deadline cap and cancellation margin. `verify`, `ic_w16_v`, `d_evg`,
+and `cc_evg` also require at least 180 s remaining at both initial trigger and
+pre-Turn-2 dispatch (`MIN_TIME_LEFT_FOR_TURN2_S`).
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
@@ -103,6 +104,23 @@ the same custom `--snapshot-dir` outside the workspace to `--action snapshot`
 and `--action rollback`. A refresh of a valid custom snapshot replaces only
 recorded outputs and metadata; it preserves caller files, including those
 under `files/`.
+
+### Immutable Turn-1 Workspace Export (`--export-t1-archive`)
+
+Pass `--export-t1-archive <toolbox-path>` (or `export_t1_archive=` to
+`run_acp_episode`) to archive the untouched Turn-1 task workspace atomically
+inside the `ple-practice` toolbox before any interlude check or Turn-2 repair
+runs. Paths must be absolute POSIX paths strictly under `/work/` with no `..`
+traversal, whitespace, NUL bytes, or shell metacharacters, so gated task data
+never leaves `/work/`.
+
+Export runs unconditionally after a clean, route-verified Turn 1 regardless of
+`--mode` or whether Turn 2 triggers, passes, or rolls back. Episode output JSON
+records `t1_export` (`requested`, `ok`, `toolbox_path`, `sha256`, `bytes`,
+`error`), and `cleanup_container_snapshot` never deletes the exported archive.
+If a requested export fails, the driver fails closed and skips Turn 2
+(`trigger_reason: "t1_export_failed"`) so the unexported Turn-1 workspace is
+never overwritten.
 
 ## Usage Accounting (`cumulative` vs `per_turn` vs `auto`)
 
