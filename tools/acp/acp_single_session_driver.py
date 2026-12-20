@@ -65,6 +65,9 @@ DEFAULT_GH_CONFIG_DIR = str(Path.home() / ".config" / "gh-personal")
 DEFAULT_TOOLBOX = "ple-practice"
 DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_EFFORT = "high"
+DEFAULT_VERIFIER_EFFORT = "low"
+VERIFIER_SESSION_CAP_S = 300.0
+VALID_VERIFIER_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_WALL_CLOCK_CAP_S = 5400.0
 DEFAULT_SUB_DEADLINE_CAP_S = 300.0
 DEFAULT_CANCEL_MARGIN_S = 60.0
@@ -1241,6 +1244,7 @@ class ACPClient:
         self.last_cancel_reason: str | None = None
         self._stdin_closed = False
         self._shutdown_exit_code: int | None = None
+        self.shutdown_clean = False
         self._transport_error: str | None = None
 
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
@@ -1429,14 +1433,17 @@ class ACPClient:
                 return self.proc.poll() if deadline is None else self._shutdown_exit_code
             self._stdin_closed = True
             self._fail_transport("ACP client closed")
+            stdin_closed = True
             try:
                 if self.proc.stdin and not self.proc.stdin.closed:
                     self.proc.stdin.close()
             except OSError:
-                pass
+                stdin_closed = False
         rc: int | None = None
+        graceful = False
         try:
             rc = self.proc.wait(timeout=remaining(8) if deadline is None else max(0, remaining(8) - 1))
+            graceful = stdin_closed and rc == 0
         except subprocess.TimeoutExpired:
             try:
                 self.proc.terminate()
@@ -1460,7 +1467,8 @@ class ACPClient:
             return None
         self._stdout_thread.join(timeout=remaining(2.0))
         self._stderr_thread.join(timeout=remaining(2.0))
-        if deadline is not None and (self._stdout_thread.is_alive() or self._stderr_thread.is_alive()):
+        drained = not (self._stdout_thread.is_alive() or self._stderr_thread.is_alive())
+        if deadline is not None and not drained:
             return None
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
@@ -1469,31 +1477,59 @@ class ACPClient:
             except OSError:
                 pass
         self._shutdown_exit_code = rc
+        self.shutdown_clean = graceful and drained
         return rc
 
 
-def _read_session_events(copilot_home: str, session_id: str) -> list[dict[str, Any] | None]:
+def _unique_event_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate event key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_event_constant(token: str) -> Any:
+    raise ValueError(f"Invalid event JSON constant: {token}")
+
+
+def _read_session_events(
+    copilot_home: str, session_id: str, *, strict: bool = False,
+) -> list[dict[str, Any] | None]:
     ev_path = Path(copilot_home) / "session-state" / session_id / "events.jsonl"
-    if not ev_path.is_file():
+    if not strict and not ev_path.is_file():
         return []
     events: list[dict[str, Any] | None] = []
-    with ev_path.open(encoding="utf-8", errors="replace", newline="\n") as event_file:
+    with ev_path.open("rb") as event_file:
         for raw in event_file:
-            raw = raw.strip()
-            if not raw:
-                continue
             try:
-                obj = json.loads(raw)
+                line = raw.decode("utf-8", errors="strict" if strict else "replace").strip()
+                if not line:
+                    continue
+                obj = (
+                    json.loads(
+                        line, object_pairs_hook=_unique_event_object,
+                        parse_constant=_reject_event_constant,
+                    )
+                    if strict else json.loads(line)
+                )
             except ValueError:
+                obj = None
+            except RecursionError:
+                if not strict:
+                    raise
                 obj = None
             events.append(obj if isinstance(obj, dict) else None)
     return events
 
 
 def _stop_reason(resp: dict[str, Any] | None) -> str | None:
-    result = (resp or {}).get("result")
+    if resp is None or "error" in resp:
+        return None
+    result = resp.get("result")
     reason = result.get("stopReason") if isinstance(result, dict) else None
-    return reason if reason in STOP_REASON_STATUS else None
+    return reason if isinstance(reason, str) and reason in STOP_REASON_STATUS else None
 
 
 def _split_followup_events(
@@ -1651,6 +1687,68 @@ def _inspect_event_models(data: dict[str, Any], *, strict: bool) -> tuple[set[st
     return models, malformed
 
 
+def _scan_raw_event_models(
+    events: Sequence[dict[str, Any] | None],
+) -> tuple[set[str], bool]:
+    """Scan every raw ACP event for model identifiers or malformed route evidence.
+
+    Runs independently of turn completion or ``route_attributed`` so partial or
+    cancelled cold-verifier sessions still fail closed on any foreign model or
+    corrupted route record (assistant frames, ``session.usage_record``,
+    ``modelMetrics``, ``session.tool_baseline``, ``session.start``, etc.).
+    """
+    observed: set[str] = set()
+    malformed = False
+    route_events = (
+        "assistant.turn_start", "assistant.usage", "assistant.turn_end",
+        "session.usage_record", "session.start", "session.tool_baseline",
+    )
+    for ev in events:
+        if not isinstance(ev, dict):
+            malformed = True
+            continue
+        kind = ev.get("type")
+        if not isinstance(kind, str) or not kind:
+            malformed = True
+        raw_data = ev.get("data")
+        if not isinstance(raw_data, dict) and (raw_data is not None or kind in route_events):
+            malformed = True
+        data = raw_data if isinstance(raw_data, dict) else {}
+        usage = data.get("usage")
+        nested = usage if isinstance(usage, dict) else {}
+        required_model = data if kind == "assistant.usage" else (
+            nested if kind == "session.usage_record" and isinstance(usage, dict) else None
+        )
+        for record in (ev, data, nested):
+            names, invalid = _inspect_event_models(record, strict=True)
+            observed.update(names)
+            malformed |= invalid or (record is required_model and not names)
+            for key in ("selectedModel", "newModel", "previousModel"):
+                if key not in record or (key == "previousModel" and record[key] is None):
+                    continue
+                name = record[key]
+                if _is_valid_model_name(name):
+                    observed.add(name)
+                else:
+                    malformed = True
+            if "modelMetrics" in record:
+                metrics = record["modelMetrics"]
+                if not isinstance(metrics, dict):
+                    malformed = True
+                else:
+                    for name, values in metrics.items():
+                        if _is_valid_model_name(name):
+                            observed.add(name)
+                        else:
+                            malformed = True
+                        malformed |= not isinstance(values, dict)
+        if "usage" in data and not isinstance(usage, dict):
+            malformed = True
+        if kind == "session.usage_record" and "usage" not in data:
+            malformed |= "modelMetrics" not in data
+    return observed, malformed
+
+
 def _normalize_session_usage_record(u_obj: dict[str, Any]) -> dict[str, int | None] | None:
     """Normalize a Copilot CLI >=1.0.127 session.usage_record data.usage payload."""
     usage = telemetry.normalize_usage_payload(u_obj)
@@ -1699,6 +1797,7 @@ def _summarize_events_slice(
     turn_status: str | None = None,
     requested_model: str | None = None,
     shutdown_confirmed: bool = True,
+    strict_route: bool = False,
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     is_cancelled = turn_status == "cancelled"
@@ -1727,7 +1826,19 @@ def _summarize_events_slice(
         etype = str(ev.get("type") or "")
         raw_data = ev.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
+        u_obj = data.get("usage")
 
+        if strict_route and etype in (
+            "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
+        ):
+            expected_turn_id = data.get("turnId") if etype == "assistant.turn_start" else turn_id
+            nested = u_obj if isinstance(u_obj, dict) else {}
+            for record in (ev, data, nested):
+                value = record.get("turnId")
+                if value is not None and (
+                    not isinstance(value, str) or not value.strip() or value != expected_turn_id
+                ):
+                    malformed_evidence_observed = True
         if is_cancelled and etype in (
             "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
         ) and not isinstance(raw_data, dict):
@@ -1737,6 +1848,7 @@ def _summarize_events_slice(
             models |= ev_models
             malformed_evidence_observed |= ev_malformed
         if etype == "assistant.turn_start":
+            malformed_evidence_observed |= strict_route and active
             complete = complete and not active
             route_complete = route_complete and not active
             active = True
@@ -1745,6 +1857,9 @@ def _summarize_events_slice(
             last_frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
+            malformed_evidence_observed |= strict_route and not active and (
+                etype == "assistant.turn_end" or not closed
+            )
             event_turn_id = data.get("turnId")
             conflicting_id = event_turn_id not in (None, turn_id)
             if (
@@ -1790,7 +1905,6 @@ def _summarize_events_slice(
                     malformed_evidence_observed = True
             elif is_cancelled and "modelMetrics" in data:
                 malformed_evidence_observed = True
-            u_obj = data.get("usage")
             if isinstance(u_obj, dict):
                 u_models, u_malformed = _inspect_event_models(u_obj, strict=is_cancelled)
                 models |= u_models
@@ -1850,6 +1964,7 @@ def _summarize_events_slice(
     result = (acp_resp or {}).get("result")
     response_usage = result.get("usage") if isinstance(result, dict) else None
     return {
+        **({"malformed_route": malformed_evidence_observed} if strict_route else {}),
         "served_models": served_models,
         "route_verified": served_models == [requested_model],
         "usage_event_count": len(per_call_usage),
@@ -1883,6 +1998,7 @@ def build_episode_telemetry(
     *,
     turn2_executed: bool,
     accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile Turn 1 and optional Turn 2 summaries into exact incremental session telemetry.
 
@@ -1917,7 +2033,10 @@ def build_episode_telemetry(
     for raw, derived, needs_total in zip(checkpoints, checkpoint_usage, needs_total_checkpoint):
         if needs_total and raw is not None and derived is not None and raw["total_tokens"] is None:
             derived["total_tokens"] = None
-    receipt = telemetry._reconcile_usage(checkpoints, checkpoint_usage, executed_flags, accounting_mode)
+    receipt = telemetry._reconcile_usage(
+        checkpoints, checkpoint_usage, executed_flags, accounting_mode, model=model,
+        allow_unpriced_model=True,
+    )
     receipt["usage_source"] = "acp_response_usage" if receipt["reconciliation_verified"] else "incomplete"
     if accounting_mode == "cumulative" or not all(s.get("event_frames_complete") for s in executed_summaries):
         return receipt
@@ -1967,7 +2086,10 @@ def build_episode_telemetry(
     if not turn2_executed:
         reported_events.append(None)
         event_usage.append(None)
-    receipt = telemetry._reconcile_usage(reported_events, event_usage, executed_flags, "per_turn")
+    receipt = telemetry._reconcile_usage(
+        reported_events, event_usage, executed_flags, "per_turn", model=model,
+        allow_unpriced_model=True,
+    )
     receipt["requested_usage_accounting_mode"] = accounting_mode
     receipt["usage_source"] = "events_slice" if receipt["reconciliation_verified"] else "incomplete"
     return receipt
@@ -1981,6 +2103,8 @@ def run_acp_episode(
     mode: str = DEFAULT_MODE,
     model: str = DEFAULT_MODEL,
     effort: str = DEFAULT_EFFORT,
+    verifier_effort: str = DEFAULT_VERIFIER_EFFORT,
+    task_instruction: str | None = None,
     toolbox: str = DEFAULT_TOOLBOX,
     wall_clock_cap_s: float = DEFAULT_WALL_CLOCK_CAP_S,
     sub_deadline_cap_s: float = DEFAULT_SUB_DEADLINE_CAP_S,
@@ -1998,6 +2122,8 @@ def run_acp_episode(
         mode=mode,
         model=model,
         effort=effort,
+        verifier_effort=verifier_effort,
+        task_instruction=task_instruction,
         toolbox=toolbox,
         wall_clock_cap_s=wall_clock_cap_s,
         sub_deadline_cap_s=sub_deadline_cap_s,
@@ -2014,6 +2140,7 @@ def _run_cold_verifier(
     cmd: list[str], cwd: str, env: dict[str, str], init: dict[str, Any],
     prompt: str, *, solver_session: str, model: str, deadline: float, prompt_cap: float,
 ) -> tuple[str, dict[str, Any], str, str]:
+    deadline = min(deadline, time.monotonic() + VERIFIER_SESSION_CAP_S)
     close_reserve = 5.0
     dispatch_deadline = deadline - close_reserve
     _time_budget(dispatch_deadline, 30)
@@ -2040,20 +2167,54 @@ def _run_cold_verifier(
     except (ConnectionError, OSError):
         status = "error"
     finally:
-        closed = client.close(timeout_s=min(close_reserve, deadline - time.monotonic())) is not None
+        client.close(timeout_s=min(close_reserve, deadline - time.monotonic()))
+        closed = client.shutdown_clean
     if not session_id:
         return "", {}, "cold_session_unavailable", ""
-    events = _read_session_events(env["COPILOT_HOME"], session_id) if closed else []
+    try:
+        events = _read_session_events(env["COPILOT_HOME"], session_id, strict=True)
+        log_readable = True
+    except OSError:
+        events, log_readable = [], False
     summary = _summarize_events_slice(
         events, resp, turn_status=status, requested_model=model, shutdown_confirmed=closed,
+        strict_route=True,
     )
+    raw_models, raw_malformed = _scan_raw_event_models(events)
+    malformed_route = summary.pop("malformed_route") or raw_malformed
+    stop_reason = _stop_reason(resp)
+    if not closed:
+        summary["verifier_route_status"] = "shutdown_unconfirmed"
+        summary["verifier_chk2_ok"] = False
+    elif status == "cancelled" and stop_reason not in ("cancelled", "end_turn"):
+        summary["verifier_route_status"] = "cancellation_unconfirmed"
+        summary["verifier_chk2_ok"] = False
+    elif not log_readable or not events:
+        summary["verifier_route_status"] = "log_unreadable"
+        summary["verifier_chk2_ok"] = False
+    elif malformed_route:
+        summary["verifier_route_status"] = "malformed"
+        summary["verifier_chk2_ok"] = False
+    elif raw_models - {model}:
+        summary["verifier_route_status"] = "foreign_model"
+        summary["verifier_chk2_ok"] = False
+    elif summary["served_models"] == [model]:
+        summary["verifier_route_status"] = "verified"
+        summary["verifier_chk2_ok"] = True
+    elif status == "cancelled" and stop_reason == "cancelled":
+        summary["verifier_route_status"] = "route_unobserved"
+        summary["verifier_chk2_ok"] = True
+    else:
+        summary["verifier_route_status"] = "unverified"
+        summary["verifier_chk2_ok"] = False
+
     if not closed:
         reason = "verifier_shutdown_unconfirmed"
     elif status != "ok":
         reason = f"verifier_status_{status}"
     elif summary["tool_call_count"] != 0 or client.permission_requests:
         reason = "verifier_tool_call"
-    elif None in events or summary["served_models"] != [model]:
+    elif not summary["verifier_chk2_ok"] or summary["served_models"] != [model]:
         reason = "verifier_model_unverified"
     else:
         return session_id, summary, "ok", _assistant_summary(events)
@@ -2076,6 +2237,8 @@ def _run_acp_episode(
     gh_config_dir: str | None,
     out_receipt_path: Path | None,
     export_t1_archive: str | None = None,
+    verifier_effort: str = DEFAULT_VERIFIER_EFFORT,
+    task_instruction: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {mode!r} (expected one of {VALID_MODES})")
@@ -2083,6 +2246,12 @@ def _run_acp_episode(
         raise ValueError(
             f"Unsupported usage_accounting_mode: {usage_accounting_mode!r} "
             f"(expected one of {telemetry.VALID_ACCOUNTING_MODES})"
+        )
+    resolved_verifier_effort = verifier_effort.strip().lower()
+    if resolved_verifier_effort not in VALID_VERIFIER_EFFORTS:
+        raise ValueError(
+            f"Unsupported verifier_effort: {verifier_effort!r} "
+            f"(expected one of {VALID_VERIFIER_EFFORTS})"
         )
     validated_export_path = (
         validate_t1_export_path(export_t1_archive)
@@ -2161,13 +2330,8 @@ def _run_acp_episode(
         }
         Path(mcp_cfg_path).write_text(json.dumps(mcp_cfg), encoding="utf-8")
 
-        common_cmd = [
-            copilot_exe,
-            "--acp",
-            "--model",
-            model,
-            "--reasoning-effort",
-            effort,
+        cmd_prefix = [copilot_exe, "--acp", "--model", model]
+        cmd_suffix = [
             "--disable-builtin-mcps",
             "--secret-env-vars",
             "COPILOT_GITHUB_TOKEN",
@@ -2178,8 +2342,19 @@ def _run_acp_episode(
             "--sync-session=off",
         ]
         cmd = [
-            *common_cmd, "--allow-all", "--available-tools", "taskbox",
+            *cmd_prefix,
+            "--reasoning-effort",
+            effort,
+            *cmd_suffix,
+            "--allow-all", "--available-tools", "taskbox",
             "--allow-tool", "taskbox", "--additional-mcp-config", f"@{mcp_cfg_path}",
+        ]
+        verifier_cmd = [
+            *cmd_prefix,
+            "--reasoning-effort",
+            resolved_verifier_effort,
+            *cmd_suffix,
+            "--available-tools=",
         ]
 
         client = ACPClient(
@@ -2349,12 +2524,14 @@ def _run_acp_episode(
                         os.makedirs(cold_home)
                         os.makedirs(cold_cwd)
                         cold_prompt = cc_evg.build_cold_verifier_prompt(
-                            turn1_prompt, cold_ctx["inventory"], cold_ctx["excerpts"],
+                            task_instruction if task_instruction is not None else turn1_prompt,
+                            cold_ctx["inventory"],
+                            cold_ctx["excerpts"],
                         )
                         try:
                             (cc_evg_verifier_session_id, cc_evg_verifier_summary,
                              cc_evg_reason, v_reply) = _run_cold_verifier(
-                                [*common_cmd, "--available-tools="], cold_cwd,
+                                verifier_cmd, cold_cwd,
                                 sanitized_copilot_env(token, cold_home, gh_config_dir),
                                 init_params, cold_prompt, solver_session=session_id, model=model,
                                 deadline=verifier_deadline, prompt_cap=sub_deadline_cap_s,
@@ -2733,6 +2910,7 @@ def _run_acp_episode(
             turn2_summary if turn2_executed else None,
             turn2_executed=turn2_executed,
             accounting_mode=usage_accounting_mode,
+            model=model,
         )
         turn1_tel = episode_telemetry["turns"][0]
         turn2_tel = episode_telemetry["turns"][1]
@@ -2748,11 +2926,13 @@ def _run_acp_episode(
                 None,
                 turn2_executed=False,
                 accounting_mode=usage_accounting_mode,
+                model=model,
             )
             verifier_turn_tel = verifier_ep_tel["turns"][0]
             _apply_turn_delta_to_summary(cc_evg_verifier_summary, verifier_turn_tel)
             episode_telemetry["verifier_telemetry"] = verifier_turn_tel
-            episode_totals_with_verifier: dict[str, int | None] = {}
+            verifier_usage_missing = verifier_turn_tel.get("raw_usage") is None
+            episode_totals_with_verifier: dict[str, Any] = {}
             for field in telemetry.COUNTERS:
                 s_key = (
                     "session_total_tokens"
@@ -2763,12 +2943,31 @@ def _run_acp_episode(
                 v_val = verifier_turn_tel.get(f"delta_{field}")
                 episode_totals_with_verifier[field] = (
                     s_val + v_val
-                    if type(s_val) is int and type(v_val) is int
+                    if (not verifier_usage_missing)
+                    and type(s_val) is int
+                    and type(v_val) is int
                     else None
                 )
+            s_usd = episode_telemetry.get("session_total_stage2_usd")
+            v_usd = verifier_turn_tel.get("delta_stage2_usd")
+            episode_totals_with_verifier["stage2_usd"] = (
+                s_usd + v_usd
+                if (not verifier_usage_missing)
+                and isinstance(s_usd, (int, float))
+                and isinstance(v_usd, (int, float))
+                else None
+            )
+            episode_totals_with_verifier["complete"] = all(
+                value is not None for value in episode_totals_with_verifier.values()
+            )
+            episode_totals_with_verifier["verifier_usage_missing"] = verifier_usage_missing
             episode_telemetry["episode_totals_including_verifier"] = episode_totals_with_verifier
 
         v_models = cc_evg_verifier_summary.get("served_models") or []
+        verifier_route_status = str(
+            cc_evg_verifier_summary.get("verifier_route_status")
+            or ("unverified" if cc_evg_verifier_session_id else "not_run")
+        )
         all_served_models = sorted(
             set(turn1_summary.get("served_models") or [])
             | set(turn2_summary.get("served_models") or [])
@@ -2776,12 +2975,26 @@ def _run_acp_episode(
         )
         t1_models = turn1_summary.get("served_models") or []
         t2_models = turn2_summary.get("served_models") or []
+        verifier_cancelled_unobserved_ok = (
+            verifier_route_status == "route_unobserved"
+            and bool(cc_evg_verifier_summary.get("verifier_chk2_ok"))
+            and cc_evg_status == "INCONCLUSIVE"
+            and not turn2_executed
+        )
+        verifier_chk2_ok = (
+            (not cc_evg_verifier_session_id)
+            or (
+                v_models == [model]
+                and bool(cc_evg_verifier_summary.get("verifier_chk2_ok"))
+            )
+            or verifier_cancelled_unobserved_ok
+        )
         chk2_ok = (
             (t1_models == [model])
             and ((not turn2_executed) or (t2_models == [model]))
-            and ((not cc_evg_verifier_session_id) or (v_models == [model]))
+            and verifier_chk2_ok
         )
-        if cc_evg_verifier_session_id and v_models != [model]:
+        if cc_evg_verifier_session_id and not verifier_chk2_ok:
             legacy_route_verified = False
 
         receipt: dict[str, Any] = {
@@ -2915,6 +3128,8 @@ def _run_acp_episode(
             cc_receipt["cold_session_distinct"] = bool(
                 cc_evg_verifier_session_id and cc_evg_verifier_session_id != session_id
             )
+            cc_receipt["verifier_reasoning_effort"] = resolved_verifier_effort
+            cc_receipt["verifier_route_status"] = verifier_route_status
             cc_receipt["verifier_telemetry"] = verifier_turn_tel
             receipt["cc_evg"] = cc_receipt
 
@@ -2935,7 +3150,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--toolbox", default=DEFAULT_TOOLBOX)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--effort", default=DEFAULT_EFFORT)
+    ap.add_argument(
+        "--verifier-reasoning-effort",
+        choices=VALID_VERIFIER_EFFORTS,
+        default=DEFAULT_VERIFIER_EFFORT,
+    )
     ap.add_argument("--prompt-file", required=True)
+    ap.add_argument("--task-instruction-file", default=None)
     ap.add_argument("--wall-clock-cap-s", type=float, default=DEFAULT_WALL_CLOCK_CAP_S)
     ap.add_argument("--sub-deadline-cap-s", type=float, default=DEFAULT_SUB_DEADLINE_CAP_S)
     ap.add_argument("--cancel-margin-s", type=float, default=DEFAULT_CANCEL_MARGIN_S)
@@ -2953,6 +3174,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
+    task_instruction = (
+        Path(args.task_instruction_file).read_text(encoding="utf-8")
+        if args.task_instruction_file
+        else None
+    )
     receipt, legacy_route_verified = _run_acp_episode(
         task_container=args.task_container,
         workdir=args.workdir,
@@ -2960,6 +3186,8 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         model=args.model,
         effort=args.effort,
+        verifier_effort=args.verifier_reasoning_effort,
+        task_instruction=task_instruction,
         toolbox=args.toolbox,
         wall_clock_cap_s=args.wall_clock_cap_s,
         sub_deadline_cap_s=args.sub_deadline_cap_s,

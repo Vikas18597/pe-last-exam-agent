@@ -9,6 +9,8 @@ from harness.model_rules import effort_for
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_EFFORT = "high"
+DEFAULT_CC_EVG_VERIFIER_EFFORT = "low"
+DEFAULT_CC_EVG_VERIFIER_MAX_OUTPUT_TOKENS = 16_000
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 DEFAULT_WRAP_UP_SEC = 240.0
 DEFAULT_EXEC_TIMEOUT_SEC = 120
@@ -46,12 +48,20 @@ class Settings:
     enable_d_evg: bool = False
     enable_cc_evg: bool = False
     cc_evg_shadow: bool = False
+    cc_evg_verifier_effort: str = DEFAULT_CC_EVG_VERIFIER_EFFORT
     context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
         model = (env.get("MODEL_NAME") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
         effort = effort_for(model, env.get("REASONING_EFFORT", DEFAULT_EFFORT))
+        cc_evg_verifier_effort = effort_for(
+            model,
+            env.get(
+                "HARNESS_CC_EVG_VERIFIER_EFFORT",
+                DEFAULT_CC_EVG_VERIFIER_EFFORT,
+            ),
+        )
 
         return cls(
             model=model,
@@ -62,6 +72,7 @@ class Settings:
             enable_d_evg=env.get("HARNESS_D_EVG") == "true",
             enable_cc_evg=env.get("HARNESS_CC_EVG") == "true",
             cc_evg_shadow=env.get("HARNESS_CC_EVG_SHADOW") == "true",
+            cc_evg_verifier_effort=cc_evg_verifier_effort,
             context_budget_tokens=_parse_context_budget(
                 env.get("HARNESS_CONTEXT_BUDGET_TOKENS")
             ),

@@ -144,9 +144,9 @@ def _with_derived_counters(
 def _stage2_usd(
     counters: dict[str, int | None] | None,
     *,
-    pricing: dict[str, float],
+    pricing: dict[str, float] | None,
 ) -> float | None:
-    if counters is None:
+    if counters is None or pricing is None:
         return None
     priced = (counters["uncached_input_tokens"], counters["cached_read_tokens"], counters["output_tokens"])
     if None in priced:
@@ -171,7 +171,7 @@ def _build_turn_record(
     executed: bool,
     raw_usage: dict[str, int | None] | None,
     delta: dict[str, int | None] | None,
-    pricing: dict[str, float],
+    pricing: dict[str, float] | None,
 ) -> dict[str, Any]:
     return {
         "turn_index": turn_index,
@@ -237,11 +237,21 @@ def _reconcile_usage(
     accounting_mode: str,
     *,
     model: str | None = None,
+    allow_unpriced_model: bool = False,
 ) -> dict[str, Any]:
-    pricing_model, pricing = resolve_stage2_pricing(model)
+    pricing_model: str | None
+    pricing: dict[str, float] | None
+    try:
+        pricing_model, pricing = resolve_stage2_pricing(model)
+    except ValueError:
+        if not allow_unpriced_model:
+            raise
+        pricing_model, pricing = None, None
     observed = [(i, raw) for i, raw in enumerate(reported) if raw is not None]
     missing = [i + 1 for i, flag in enumerate(flags) if flag and reported[i] is None]
     notes = [f"missing_usage_turn_{i}" for i in missing]
+    if pricing is None:
+        notes.append("unsupported_stage2_pricing_model")
     if missing:
         resolved_mode = "incomplete"
     elif not observed:

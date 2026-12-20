@@ -15,7 +15,7 @@ from typing import Any
 
 from harness import VENDOR_DIR  # noqa: F401
 from harness import cc_evg, d_evg
-from harness.config import Settings
+from harness.config import DEFAULT_CC_EVG_VERIFIER_MAX_OUTPUT_TOKENS, Settings
 from harness.context_elision import (
     ElisionState,
     elide_messages_in_place,
@@ -414,9 +414,10 @@ class Agent:
         )
         cold_request = build_request(
             model=self.settings.model,
-            effort=self.settings.effort,
+            effort=self.settings.cc_evg_verifier_effort,
             messages=cold_messages,
             tools=[],
+            max_output_tokens=DEFAULT_CC_EVG_VERIFIER_MAX_OUTPUT_TOKENS,
         )
         try:
             if verifier_deadline is not None and asyncio.get_running_loop().time() >= verifier_deadline:
