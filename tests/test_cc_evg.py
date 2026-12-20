@@ -1534,6 +1534,7 @@ exec(compile(script, '<container-check>', 'exec'),
         export_t1_archive: str | None = None,
         toolbox_exec=None,
         turn1_route_records: tuple[str | None, str | None] | None = None,
+        call_log: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
         sent_prompts: list[tuple[str, str]] = []
         created_sessions: list[str] = []
@@ -1586,15 +1587,18 @@ exec(compile(script, '<container-check>', 'exec'),
                 self._turn_counter += 1
                 sent_prompts.append((session_id, text))
                 if session_id == "sess-1" and len([s for s, _ in sent_prompts if s == "sess-1"]) == 1:
+                    log_call("turn1")
                     if on_turn1:
                         on_turn1()
                     reply = turn1_reply
                     in_tok, out_tok = 100, 25
                 elif session_id != "sess-1":
                     self_outer.assertTrue(self._cold)
+                    log_call("verifier")
                     reply = verifier_reply
                     in_tok, out_tok = 40, 15
                 else:
+                    log_call("turn2")
                     if on_turn2:
                         on_turn2()
                     reply = turn2_reply
@@ -1629,6 +1633,8 @@ exec(compile(script, '<container-check>', 'exec'),
                 with ev_path.open("a", encoding="utf-8") as fh:
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
+                if turn1_log == ev_path and self._turn_counter == 1:
+                    append_model_record(turn1_log, turn1_route_records[0])
                 if self._cold:
                     self._verifier_log = ev_path
                 return (
@@ -1667,7 +1673,13 @@ exec(compile(script, '<container-check>', 'exec'),
         warm_cwd = []
         container_exec = self._container_exec(target)
 
+        def log_call(name):
+            if call_log is not None and (not call_log or call_log[-1] != name):
+                call_log.append(name)
+
         def execute(toolbox, container, workdir, argv, **kwargs):
+            if call_log:
+                log_call("interlude")
             result = container_exec(toolbox, container, workdir, argv, **kwargs)
             if after_verification is not None and argv[4:5] == ["cc_evg_run"]:
                 after_verification()
@@ -1675,16 +1687,14 @@ exec(compile(script, '<container-check>', 'exec'),
                 on_snapshot()
             return result
 
+        def export(*args, **kwargs):
+            log_call("export")
+            return toolbox_exec(*args, **kwargs)
+
         toolbox_ctx = (
-            patch.object(acp_driver, "_docker_exec_in_toolbox", side_effect=toolbox_exec)
+            patch.object(acp_driver, "_docker_exec_in_toolbox", side_effect=export)
             if toolbox_exec is not None
             else nullcontext()
-        )
-        route_ctx = (
-            patch.object(acp_driver, "sleep", side_effect=lambda _: append_model_record(
-                turn1_log, turn1_route_records[0],
-            ))
-            if turn1_route_records is not None else nullcontext()
         )
         with (
             patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
@@ -1694,7 +1704,6 @@ exec(compile(script, '<container-check>', 'exec'),
             patch.object(acp_driver, "_docker_exec_in_task", side_effect=execute),
             patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(target.parent / "rollback")),
             toolbox_ctx,
-            route_ctx,
         ):
             receipt = acp_driver.run_acp_episode(
                 task_container="tc-1",
@@ -2177,6 +2186,7 @@ exec(compile(script, '<container-check>', 'exec'),
                 (ws / "inputs" / "in.csv").write_bytes(b"CORRUPTED")
                 (ws / "output" / "junk.bin").write_bytes(b"junk")
 
+            call_log: list[str] = []
             receipt, _prompts, _sessions = self._run_fake_acp_episode(
                 ws, target,
                 mode="cc_evg",
@@ -2187,7 +2197,10 @@ exec(compile(script, '<container-check>', 'exec'),
                 on_turn2=_t2_bad,
                 export_t1_archive=archive_posix,
                 toolbox_exec=self._fake_toolbox_exporter(fake_work),
+                call_log=call_log,
             )
+            self.assertEqual(call_log[:6], ["turn1", "export", "interlude", "verifier", "interlude", "turn2"])
+            self.assertEqual(call_log.count("export"), 1)
             self.assertTrue(receipt["turn2"]["executed"])
             self.assertTrue(receipt["post_turn2"]["rollback_applied"])
             self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
@@ -2334,9 +2347,9 @@ exec(compile(script, '<container-check>', 'exec'),
             self.assertEqual(rc, 1)
             self.assertEqual(json.loads(stdout.getvalue())["t1_export"], receipt["t1_export"])
 
-    def test_export_and_receipt_share_turn1_route_cutoff(self) -> None:
-        for records, exported in ((("m1", "m2"), True), ((None, "m1"), False),
-                                  (("m2", "m1"), False)):
+    def test_export_is_provisional_and_chk2_checks_records_through_shutdown(self) -> None:
+        for records, exported, chk2 in ((("m1", "m2"), True, False), ((None, "m1"), False, True),
+                                        (("m2", "m1"), False, False)):
             with self.subTest(records=records), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 ws, target = root / "work", root / "ctmp"
@@ -2351,8 +2364,8 @@ exec(compile(script, '<container-check>', 'exec'),
                     toolbox_exec=self._fake_toolbox_exporter(fake_work),
                     turn1_route_records=records,
                 )
-                self.assertEqual(receipt["served_model_verified_chk2"], exported)
-                self.assertEqual(receipt["turn1"]["summary"]["route_verified"], exported)
+                self.assertEqual(receipt["served_model_verified_chk2"], chk2)
+                self.assertEqual(receipt["turn1"]["summary"]["route_verified"], chk2)
                 self.assertEqual(receipt["t1_export"]["ok"], exported)
                 self.assertEqual((fake_work / "t1.tar.gz").exists(), exported)
                 self.assertEqual(receipt["t1_export"]["error"], None if exported else "turn1_model_unverified")
@@ -2373,7 +2386,7 @@ exec(compile(script, '<container-check>', 'exec'),
             side_effect=subprocess.TimeoutExpired(["docker", "exec"], 120.0),
         ):
             res = export()
-        self.assertEqual(res["error"], "t1_export_timeout")
+        self.assertEqual(res["error"], "t1_export_publication_unconfirmed")
         self.assertFalse(res["ok"])
 
         bad_payloads = (

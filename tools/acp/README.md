@@ -121,15 +121,25 @@ The task container streams tar from the workspace identified before Turn 1;
 source changes, tar warnings, and incomplete streams prevent publication.
 
 Export runs unconditionally after a clean, route-verified Turn 1 regardless of
-`--mode` or whether Turn 2 triggers, passes, or rolls back. Export and the final
-Turn-1 route verdict use the same event cutoff, up to 0.5 seconds after the
-prompt returns to allow delayed usage records to land. Later conflicting
-evidence can still block repair. Episode output JSON
+`--mode` or whether Turn 2 triggers, passes, or rolls back. Export eligibility
+is provisional: it uses the Turn-1 usage records present when the prompt
+returns. The finalized CHK-2 verdict (`served_model_verified_chk2`) still
+checks every usage record through ACP shutdown, so a later different-model
+record fails CHK-2 even when the archive was published. Episode output JSON
 records `t1_export` (`requested`, `ok`, `toolbox_path`, `sha256`, `bytes`,
 `error`), and `cleanup_container_snapshot` never deletes the exported archive.
 If a requested export fails, the CLI exits nonzero and the driver skips Turn 2
 (`trigger_reason: "t1_export_failed"`) so the unexported Turn-1 workspace is
 never overwritten.
+
+If the host-side `docker exec` for the export times out, the error is
+`t1_export_publication_unconfirmed`: the archive may or may not have been
+published, so inspect the destination before reusing the path. The episode
+still fails closed and skips Turn 2.
+
+The export is a local diagnostic and runs outside `wall_clock_cap_s`: its
+elapsed time extends the episode deadline, so it never shrinks the Turn-1,
+interlude, Turn-2, or CC-EVG shutdown budgets. `total_elapsed_s` includes it.
 
 ## Usage Accounting (`cumulative` vs `per_turn` vs `auto`)
 

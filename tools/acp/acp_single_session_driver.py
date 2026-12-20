@@ -26,7 +26,6 @@ import sys
 import tempfile
 import threading
 import time
-from time import sleep
 from typing import Any
 import uuid
 
@@ -72,7 +71,6 @@ DEFAULT_CANCEL_MARGIN_S = 60.0
 CANCEL_ACK_GRACE_S = 15.0
 DEFAULT_SNAPSHOT_DIR = wm.DEFAULT_SNAPSHOT_DIR
 _T1_EXPORT_TIMEOUT_S = 120.0
-_T1_EXPORT_ROUTE_GRACE_S = 0.5
 _T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
 _T1_EXPORT_PUBLISHER_ERRORS = frozenset({
     "t1_export_invalid_container", "t1_export_invalid_workdir",
@@ -514,7 +512,7 @@ def export_turn1_workspace_archive(
             timeout_s=_T1_EXPORT_TIMEOUT_S + 10,
         )
     except subprocess.TimeoutExpired:
-        return {**base_receipt, "error": "t1_export_timeout"}
+        return {**base_receipt, "error": "t1_export_publication_unconfirmed"}
     except (OSError, subprocess.SubprocessError):
         return {**base_receipt, "error": "t1_export_exec_failed"}
 
@@ -2196,7 +2194,6 @@ def _run_acp_episode(
         turn1_cancel_reason: str | None = None
         turn1_elapsed_s = 0.0
         turn1_summary: dict[str, Any] = {}
-        t1_export_route_frozen = False
         t1_export: dict[str, Any] = {
             "requested": validated_export_path is not None,
             "ok": False,
@@ -2296,9 +2293,6 @@ def _run_acp_episode(
                 turn1_cancel_reason = client.last_cancel_reason
 
             if turn1_status == "ok":
-                if validated_export_path is not None:
-                    sleep(min(_T1_EXPORT_ROUTE_GRACE_S, max(0.0, t_end - time.monotonic())))
-                    t1_export_route_frozen = True
                 turn1_events = _read_session_events(cop_home, session_id)
                 turn1_summary = _summarize_events_slice(
                     turn1_events,
@@ -2310,6 +2304,7 @@ def _run_acp_episode(
             t1_export_failed = False
             turn1_verified = turn1_status == "ok" and turn1_summary["route_verified"]
             if turn1_verified and validated_export_path is not None:
+                export_t0 = time.monotonic()
                 t1_export = export_turn1_workspace_archive(
                     toolbox,
                     task_container,
@@ -2317,6 +2312,9 @@ def _run_acp_episode(
                     validated_export_path,
                     workspace_id=export_workspace_id,
                 )
+                export_elapsed_s = time.monotonic() - export_t0
+                t_end += export_elapsed_s
+                cc_deadline += export_elapsed_s
                 t1_export_failed = not t1_export["ok"]
 
             if t1_export_failed:
@@ -2469,18 +2467,15 @@ def _run_acp_episode(
                         trigger_bool, trigger_reason = False, "snapshot_unavailable"
                 if trigger_bool:
                     turn1_events = _read_session_events(cop_home, session_id)
-                    latest_turn1 = _summarize_events_slice(
+                    turn1_summary = _summarize_events_slice(
                         turn1_events,
                         turn1_resp,
                         turn_status=turn1_status,
                         requested_model=model,
                     )
-                    if not t1_export_route_frozen:
-                        turn1_summary = latest_turn1
                     trigger_bool, trigger_reason = _check_turn2_trigger(t_end - time.monotonic())
-                    if not latest_turn1["route_verified"]:
-                        trigger_bool = False
-                        trigger_reason = "turn1_route_changed" if t1_export_route_frozen else "turn1_model_unverified"
+                    if not turn1_summary["route_verified"]:
+                        trigger_bool, trigger_reason = False, "turn1_model_unverified"
                     elif full_workspace_mode and _assistant_summary(turn1_events) != turn1_reply:
                         trigger_bool, trigger_reason = False, "turn1_reply_changed"
                 if trigger_bool:
@@ -2544,7 +2539,7 @@ def _run_acp_episode(
                             )
                             if turn2_status != "cancelled":
                                 turn2_summary = legacy_summary
-                                if legacy_events is None and not t1_export_route_frozen:
+                                if legacy_events is None:
                                     turn1_summary = _summarize_events_slice(
                                         [], turn1_resp, requested_model=model,
                                     )
@@ -2680,17 +2675,13 @@ def _run_acp_episode(
                             episode_error.add_note("Episode snapshot cleanup failed")
 
         if not turn2_executed:
-            finalized_turn1 = _summarize_events_slice(
+            turn1_summary = _summarize_events_slice(
                 _read_session_events(cop_home, session_id),
                 turn1_resp,
                 turn_status=turn1_status,
                 requested_model=model,
                 shutdown_confirmed=acp_exit_code is not None,
             )
-            if t1_export_route_frozen:
-                finalized_turn1["served_models"] = turn1_summary["served_models"]
-                finalized_turn1["route_verified"] = turn1_summary["route_verified"]
-            turn1_summary = finalized_turn1
             legacy_route_verified = turn1_summary["route_verified"]
         elif turn2_status == "cancelled":
             if followup_events is None:
@@ -2703,7 +2694,7 @@ def _run_acp_episode(
                 if followup_events is not None else ([], [])
             )
             late_usage, route_events = _attribute_late_turn1_usage(turn1_events, route_events)
-            if acp_exit_code is not None and not t1_export_route_frozen:
+            if acp_exit_code is not None:
                 if legacy_events is None:
                     turn1_summary = _summarize_events_slice([], turn1_resp, requested_model=model)
                 elif late_usage:
