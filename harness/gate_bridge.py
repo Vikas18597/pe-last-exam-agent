@@ -1204,7 +1204,7 @@ class PreExitGateBridge:
         timeout_sec: float | None = None,
         deadline: float | None = None,
     ) -> dict[str, Any]:
-        """Runs a frozen CC-EVG verification script read-only inside the task container."""
+        """Relays a frozen verifier to the task container under the CC-EVG workspace guard."""
         script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
         canonical_roots = _canonical_workspace_roots(list(roots))
         timeout_sec = cc_evg.DEFAULT_SCRIPT_TIMEOUT_S if timeout_sec is None else timeout_sec

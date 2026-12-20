@@ -1,22 +1,6 @@
-"""Shared Cold-Context Executable Verification Gate (CC-EVG), pure Python 3.12 stdlib.
+"""Shared Cold-Context Executable Verification Gate for Stage-2 and local ACP.
 
-Provides an independent, fresh-eyes executable Python verifier wired into both
-Stage-2 (``serve.py`` / ``harness/agent.py``) and ``tools/acp/``.
-
-Hard invariants:
-- Cold context ONLY: accepts solely the raw task instruction, a bounded
-  deterministic workspace deliverable inventory, and bounded read-only excerpts
-  of small text/structured files. Never accepts solver transcripts, CoT,
-  messages, summaries, or tool history.
-- Executable assertions ONLY: prose verdicts, malformed JSON, invalid Python,
-  timeouts, runtime crashes, missing/unknown checklist IDs, or any workspace
-  mutation during verification fail closed to ``INCONCLUSIVE`` (0 repairs).
-- Frozen post-repair re-check: repairs are evaluated by re-running the EXACT
-  same frozen ``verification_script`` with strict monotonic reduction in failed
-  assertions, zero assertion regressions, and optional D-EVG regression guard.
-- Privacy-safe receipts: logs and receipts emit only status, reason, counts,
-  positional references, and boolean flags — zero prompt text, zero transcripts,
-  and zero deliverable file contents.
+The verifier and rollback contract is in docs/competition-notes.md.
 """
 
 from __future__ import annotations
@@ -792,7 +776,7 @@ def run_verification_script(
     timeout_s: float | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Executes the frozen verification script read-only in a clean bounded subprocess."""
+    """Runs the frozen verifier and rejects detected changes to the captured workspace."""
     script_sha = None
     exit_code, timed_out, stdout, truncated, mutated = None, False, "", False, False
 
