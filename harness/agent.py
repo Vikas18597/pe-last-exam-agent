@@ -414,9 +414,10 @@ class Agent:
         )
         cold_request = build_request(
             model=self.settings.model,
-            effort=self.settings.effort,
+            effort=self.settings.cc_evg_verifier_effort,
             messages=cold_messages,
             tools=[],
+            max_output_tokens=self.settings.cc_evg_verifier_max_output_tokens,
         )
         try:
             if verifier_deadline is not None and asyncio.get_running_loop().time() >= verifier_deadline:

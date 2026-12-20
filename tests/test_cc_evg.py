@@ -2681,5 +2681,470 @@ exec(source)
                     self.assertNotEqual(result.returncode, 0)
 
 
+class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):
+    """Focused PR-6 tests: raw instruction, verifier effort, compact prompt, fail-closed CHK-2, Neon pricing."""
+
+    def test_pr6_compact_prompt_and_preserved_parser_ceilings(self) -> None:
+        self.assertEqual(cc_evg.MAX_CHECKLIST_ITEMS, 25)
+        self.assertEqual(cc_evg.MAX_SCRIPT_CHARS, 32_768)
+        prompt = cc_evg._COLD_SYSTEM_PROMPT
+        self.assertIn("6 to 12", prompt)
+        self.assertIn("12,000", prompt)
+        self.assertIn("150 lines", prompt)
+        self.assertIn("numerical", prompt.lower())
+        self.assertIn("runtime", prompt.lower())
+        self.assertIn("rely solely on the bounded text excerpts", prompt)
+
+        # Defensive parser ceilings remain untouched (no script truncation).
+        items = [{"id": f"chk_{i}", "requirement": f"Check {i}"} for i in range(20)]
+        script = "import json\n" + ("# " + "x" * 98 + "\n") * 200 + 'print(json.dumps({"results": []}))\n'
+        self.assertGreater(len(script), 12_000)
+        self.assertLessEqual(len(script), cc_evg.MAX_SCRIPT_CHARS)
+        parsed = cc_evg.parse_verifier_response(json.dumps({
+            "checklist": items,
+            "verification_script": script,
+        }))
+        self.assertEqual(parsed["status"], "READY")
+        self.assertEqual(len(parsed["checklist"]), 20)
+        self.assertEqual(parsed["verification_script"], script)
+
+    async def test_pr6_stage2_verifier_effort_config_and_request_bounds(self) -> None:
+        default_s = Settings.from_env({"MODEL_NAME": "gemini-4-neon"})
+        self.assertEqual(default_s.effort, "high")
+        self.assertEqual(default_s.cc_evg_verifier_effort, "low")
+        self.assertEqual(default_s.cc_evg_verifier_max_output_tokens, 16_000)
+
+        med_s = Settings.from_env({
+            "MODEL_NAME": "gemini-4-neon",
+            "HARNESS_CC_EVG_VERIFIER_EFFORT": "medium",
+        })
+        self.assertEqual(med_s.cc_evg_verifier_effort, "medium")
+
+        clamped_s = Settings.from_env({
+            "MODEL_NAME": "gemini-4-neon",
+            "HARNESS_CC_EVG_VERIFIER_EFFORT": "xhigh",
+        })
+        self.assertEqual(clamped_s.cc_evg_verifier_effort, "high")
+
+        claude_s = Settings.from_env({
+            "MODEL_NAME": "claude-opus-5.5",
+            "HARNESS_CC_EVG_VERIFIER_EFFORT": "max",
+        })
+        self.assertEqual(claude_s.cc_evg_verifier_effort, "max")
+
+        with self.assertRaises(ValueError):
+            Settings.from_env({
+                "MODEL_NAME": "gemini-4-neon",
+                "HARNESS_CC_EVG_VERIFIER_EFFORT": "bogus",
+            })
+
+        # End-to-end Stage-2 request check: Turn 1 stays high/32k, cold verifier uses low/16k.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            b64_good = base64.b64encode(b'{"total": 42}\n').decode()
+            client = ScriptedModelClient([
+                make_tool_reply([("c1", "bash", {"command": f"WRITE_B64 /app/output/result.json {b64_good}"})]),
+                make_text_reply("Turn 1 complete."),
+                make_text_reply(_result_total_verifier_payload(42)),
+            ])
+            await ServePyCCEvgEndToEndTests()._run_episode(
+                ws,
+                client,
+                env={"MODEL_NAME": "gemini-4-neon", "HARNESS_CC_EVG": "true"},
+                instruction="Produce total=42 in output/result.json",
+            )
+            self.assertEqual(len(client.requests), 3)
+            t1_req, t1_final_req, cold_req = client.requests
+            self.assertEqual(t1_req["reasoning_effort"], "high")
+            self.assertEqual(t1_req["max_completion_tokens"], 32_000)
+            self.assertEqual(t1_final_req["reasoning_effort"], "high")
+            self.assertEqual(t1_final_req["max_completion_tokens"], 32_000)
+            self.assertEqual(cold_req["reasoning_effort"], "low")
+            self.assertEqual(cold_req["max_completion_tokens"], 16_000)
+            self.assertNotIn("tools", cold_req)
+
+    def _run_custom_verifier_acp(
+        self,
+        ws: Path,
+        target: Path,
+        *,
+        model: str = "gemini-4-neon",
+        effort: str = "high",
+        verifier_effort: str = "low",
+        turn1_prompt: str = "SYSTEM_BASELINE_SENTINEL_99\n\nRAW_TASK_INSTR_88: produce total=42",
+        task_instruction: str | None = "RAW_TASK_INSTR_88: produce total=42",
+        verifier_status: str = "ok",
+        verifier_reply: str = "",
+        verifier_events: list[dict[str, Any] | str] | None = None,
+        write_verifier_log: bool = True,
+        verifier_close_rc: int | None = 0,
+        turn1_usage: tuple[int, int, int] = (1_000_000, 500_000, 100_000),
+        verifier_usage: tuple[int, int, int] | None = (200_000, 50_000, 20_000),
+    ) -> tuple[dict[str, Any], bool, list[list[str]], list[tuple[str, str]]]:
+        seen_cmds: list[list[str]] = []
+        sent_prompts: list[tuple[str, str]] = []
+        created_sessions: list[str] = []
+        helper_dummy = target.parent / "dummy_helper.py"
+        helper_dummy.write_text("# dummy\n", encoding="utf-8")
+        resolve_helper = acp_driver._resolve_helper_file
+
+        def resolve(name: str) -> Path:
+            if name in ("task_container_mcp_v5.py", "readiness_check_v15a.py"):
+                return helper_dummy
+            return resolve_helper(name)
+
+        class _CustomACPClient:
+            def __init__(self, cmd, *, cwd, env, allow_permissions=True):
+                seen_cmds.append(list(cmd))
+                self._cop_home = env["COPILOT_HOME"]
+                self._cold = not allow_permissions
+                self.stderr_lines: list[str] = []
+                self.permission_requests: list[dict[str, Any]] = []
+                self.last_cancel_reason: str | None = None
+
+            def request(self, method, _params, *, timeout_s):
+                if method == "initialize":
+                    return {"result": {"agentInfo": {"name": "fake-acp"}}}
+                if method == "session/new":
+                    sid = f"sess-{len(created_sessions) + 1}"
+                    created_sessions.append(sid)
+                    return {"result": {"sessionId": sid}}
+                raise AssertionError(method)
+
+            def send_prompt(self, session_id, text, *, timeout_s, cancel_grace_s=None):
+                sent_prompts.append((session_id, text))
+                ev_dir = Path(self._cop_home) / "session-state" / session_id
+                ev_dir.mkdir(parents=True, exist_ok=True)
+                ev_log = ev_dir / "events.jsonl"
+                if not self._cold:
+                    (ws / "output").mkdir(exist_ok=True)
+                    (ws / "output" / "result.json").write_text('{"total": 42}\n', encoding="utf-8")
+                    in_tok, cache_r, out_tok = turn1_usage
+                    rows = [
+                        {"type": "assistant.turn_start", "data": {"turnId": "0", "model": model}},
+                        {"type": "assistant.message", "data": {"content": "Turn 1 done."}},
+                        {"type": "assistant.usage", "data": {
+                            "turnId": "0", "model": model,
+                            "inputTokens": in_tok, "outputTokens": out_tok,
+                            "cachedReadTokens": cache_r, "cachedWriteTokens": 0,
+                        }},
+                        {"type": "assistant.turn_end", "data": {"turnId": "0", "model": model}},
+                    ]
+                    ev_log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                    return (
+                        {"result": {"stopReason": "end_turn", "usage": {
+                            "inputTokens": in_tok, "outputTokens": out_tok,
+                            "cachedReadTokens": cache_r, "cachedWriteTokens": 0,
+                            "totalTokens": in_tok + out_tok,
+                        }}},
+                        "ok",
+                        None,
+                    )
+
+                if write_verifier_log:
+                    if verifier_events is not None:
+                        lines = [
+                            item if isinstance(item, str) else json.dumps(item)
+                            for item in verifier_events
+                        ]
+                        ev_log.write_text(
+                            ("\n".join(lines) + "\n") if lines else "",
+                            encoding="utf-8",
+                        )
+                    else:
+                        v_in, v_cr, v_out = verifier_usage or (0, 0, 0)
+                        rows = [
+                            {"type": "assistant.turn_start", "data": {"turnId": "0", "model": model}},
+                            {"type": "assistant.message", "data": {"content": verifier_reply}},
+                            {"type": "assistant.usage", "data": {
+                                "turnId": "0", "model": model,
+                                "inputTokens": v_in, "outputTokens": v_out,
+                                "cachedReadTokens": v_cr, "cachedWriteTokens": 0,
+                            }},
+                            {"type": "assistant.turn_end", "data": {"turnId": "0", "model": model}},
+                        ]
+                        ev_log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+                if verifier_status != "ok":
+                    return {"result": {"stopReason": verifier_status}}, verifier_status, 0.2
+                v_in, v_cr, v_out = verifier_usage or (0, 0, 0)
+                return (
+                    {"result": {"stopReason": "end_turn", "usage": {
+                        "inputTokens": v_in, "outputTokens": v_out,
+                        "cachedReadTokens": v_cr, "cachedWriteTokens": 0,
+                        "totalTokens": v_in + v_out,
+                    }}},
+                    "ok",
+                    None,
+                )
+
+            def close(self, *, timeout_s=None):
+                return verifier_close_rc if self._cold else 0
+
+        container_exec = AcpDriverCCEvgTests()._container_exec(target)
+        with (
+            patch.object(acp_driver, "find_copilot_exe", return_value="copilot"),
+            patch.object(acp_driver, "_resolve_helper_file", side_effect=resolve),
+            patch.object(acp_driver, "get_personal_token", return_value="tok"),
+            patch.object(acp_driver, "ACPClient", _CustomACPClient),
+            patch.object(acp_driver, "_docker_exec_in_task", side_effect=container_exec),
+            patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(target.parent / "rollback")),
+        ):
+            receipt, legacy_ok = acp_driver._run_acp_episode(
+                task_container="tc-1",
+                workdir=str(ws),
+                turn1_prompt=turn1_prompt,
+                mode="cc_evg",
+                model=model,
+                effort=effort,
+                verifier_effort=verifier_effort,
+                task_instruction=task_instruction,
+                toolbox=acp_driver.DEFAULT_TOOLBOX,
+                wall_clock_cap_s=3600.0,
+                sub_deadline_cap_s=300.0,
+                cancel_margin_s=10.0,
+                usage_accounting_mode="auto",
+                gh_config_dir=None,
+                out_receipt_path=None,
+            )
+        return receipt, legacy_ok, seen_cmds, sent_prompts
+
+    def test_pr6_acp_raw_instruction_and_verifier_effort_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            receipt, legacy_ok, cmds, prompts = self._run_custom_verifier_acp(
+                ws, target,
+                effort="high",
+                verifier_effort="medium",
+                verifier_reply=_result_total_verifier_payload(42),
+            )
+            self.assertTrue(legacy_ok)
+            self.assertTrue(receipt["served_model_verified_chk2"])
+            self.assertEqual(len(cmds), 2)
+            solver_cmd, verifier_cmd = cmds
+            self.assertEqual(solver_cmd[solver_cmd.index("--reasoning-effort") + 1], "high")
+            self.assertEqual(verifier_cmd[verifier_cmd.index("--reasoning-effort") + 1], "medium")
+            self.assertIn("--available-tools=", verifier_cmd)
+            self.assertIn("SYSTEM_BASELINE_SENTINEL_99", prompts[0][1])
+            self.assertNotIn("SYSTEM_BASELINE_SENTINEL_99", prompts[1][1])
+            self.assertIn("RAW_TASK_INSTR_88", prompts[1][1])
+            self.assertEqual(receipt["cc_evg"]["verifier_reasoning_effort"], "medium")
+            self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "verified")
+
+            # CLI parser forwards --verifier-reasoning-effort (default low) and --task-instruction-file.
+            prompt_file = root / "p.txt"
+            instr_file = root / "i.txt"
+            prompt_file.write_text("SOLVER_PROMPT", encoding="utf-8")
+            instr_file.write_text("RAW_INSTR", encoding="utf-8")
+            parsed_default = acp_driver._parse_args([
+                "--task-container", "tc-1", "--prompt-file", str(prompt_file),
+            ])
+            self.assertEqual(parsed_default.verifier_reasoning_effort, "low")
+            self.assertIsNone(parsed_default.task_instruction_file)
+            with patch.object(acp_driver, "_run_acp_episode", return_value=(receipt, True)) as mocked, \
+                    patch.object(sys, "stdout", new_callable=io.StringIO):
+                rc = acp_driver.main([
+                    "--task-container", "tc-1",
+                    "--prompt-file", str(prompt_file),
+                    "--task-instruction-file", str(instr_file),
+                    "--verifier-reasoning-effort", "medium",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mocked.call_args.kwargs["verifier_effort"], "medium")
+            self.assertEqual(mocked.call_args.kwargs["task_instruction"], "RAW_INSTR")
+
+            # Invalid verifier_effort rejected fast.
+            with self.assertRaises(ValueError):
+                acp_driver.run_acp_episode(
+                    task_container="tc-1",
+                    workdir=str(ws),
+                    turn1_prompt="x",
+                    verifier_effort="bogus",
+                )
+
+    def test_pr6_chk2_fail_closed_on_cancelled_cold_verifier(self) -> None:
+        # 1. Clean cancellation with readable log and zero foreign models keeps Turn-1 CHK-2 valid.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
+                ws, target,
+                verifier_status="cancelled",
+                verifier_events=[
+                    {"type": "session.start", "data": {"selectedModel": "gemini-4-neon"}},
+                    {"type": "session.tool_baseline", "data": {"model": "gemini-4-neon"}},
+                    {"type": "assistant.turn_start", "data": {"turnId": "0", "model": "gemini-4-neon"}},
+                ],
+            )
+            self.assertTrue(legacy_ok)
+            self.assertTrue(receipt["served_model_verified_chk2"])
+            self.assertEqual(receipt["served_models"], ["gemini-4-neon"])
+            self.assertEqual(receipt["cc_evg"]["status"], "INCONCLUSIVE")
+            self.assertEqual(receipt["cc_evg"]["reason"], "verifier_status_cancelled")
+            self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "route_unobserved")
+            self.assertFalse(receipt["turn2"]["executed"])
+
+        # 2. Foreign model anywhere in cancelled raw verifier events MUST FAIL CHK-2.
+        foreign_cases = (
+            ("assistant_turn_start", [{"type": "assistant.turn_start", "data": {"turnId": "0", "model": "wrong-model"}}]),
+            ("tool_baseline", [{"type": "session.tool_baseline", "data": {"model": "wrong-model"}}]),
+            ("model_metrics", [{"type": "session.usage_record", "data": {"modelMetrics": {"wrong-model": {}}}}]),
+            ("selected_model", [{"type": "session.start", "data": {"selectedModel": "wrong-model"}}]),
+        )
+        for label, events in foreign_cases:
+            with self.subTest(foreign=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
+                    ws, target, verifier_status="cancelled", verifier_events=events,
+                )
+                self.assertFalse(legacy_ok)
+                self.assertFalse(receipt["served_model_verified_chk2"])
+                self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "foreign_model")
+                self.assertIn("wrong-model", receipt["served_models"])
+
+        # 3. Malformed route evidence MUST FAIL CHK-2.
+        malformed_cases = (
+            ("corrupt_json", ["{bad-json"]),
+            ("empty_model", [{"type": "assistant.turn_start", "data": {"turnId": "0", "model": ""}}]),
+            ("bad_metrics", [{"type": "session.usage_record", "data": {"modelMetrics": "not-a-dict"}}]),
+            ("bad_data", [{"type": "assistant.turn_start", "data": "not-a-dict"}]),
+        )
+        for label, events in malformed_cases:
+            with self.subTest(malformed=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
+                    ws, target, verifier_status="cancelled", verifier_events=events,
+                )
+                self.assertFalse(legacy_ok)
+                self.assertFalse(receipt["served_model_verified_chk2"])
+                self.assertEqual(receipt["cc_evg"]["verifier_route_status"], "malformed")
+
+        # 4. Missing/unreadable log, empty log, and unconfirmed shutdown MUST FAIL CHK-2.
+        infra_cases = (
+            ("missing_log", False, [], 0, "log_unreadable"),
+            ("empty_log", True, [], 0, "log_unreadable"),
+            ("failed_close", True, [{"type": "session.start", "data": {"selectedModel": "gemini-4-neon"}}], None, "shutdown_unconfirmed"),
+        )
+        for label, write_log, events, close_rc, expected_route in infra_cases:
+            with self.subTest(infra=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                receipt, legacy_ok, _, _ = self._run_custom_verifier_acp(
+                    ws, target,
+                    verifier_status="cancelled",
+                    write_verifier_log=write_log,
+                    verifier_events=events,
+                    verifier_close_rc=close_rc,
+                )
+                self.assertFalse(legacy_ok)
+                self.assertFalse(receipt["served_model_verified_chk2"])
+                self.assertEqual(receipt["cc_evg"]["verifier_route_status"], expected_route)
+
+    def test_pr6_neon_stage2_pricing_both_paths_and_incomplete_verifier_totals(self) -> None:
+        # 1. Both build_episode_telemetry return paths forward model= to resolve_stage2_pricing.
+        usage = {
+            "input_tokens": 1_000_000,
+            "cached_read_tokens": 500_000,
+            "cached_write_tokens": 0,
+            "output_tokens": 100_000,
+            "thought_tokens": 0,
+            "total_tokens": 1_100_000,
+        }
+        acp_only_summary = {
+            "acp_response_usage": usage,
+            "per_call_usage": [],
+            "event_frames_complete": False,
+        }
+        events_slice_summary = {
+            "acp_response_usage": usage,
+            "per_call_usage": [{"call_index": 1, **usage}],
+            "event_frames_complete": True,
+        }
+        for expected_source, summary in (
+            ("acp_response_usage", acp_only_summary),
+            ("events_slice", events_slice_summary),
+        ):
+            with self.subTest(usage_source=expected_source):
+                h_tel = acp_driver.build_episode_telemetry(
+                    summary, None, turn2_executed=False, accounting_mode="auto",
+                    model="gemini-4-hydrogen",
+                )
+                n_tel = acp_driver.build_episode_telemetry(
+                    summary, None, turn2_executed=False, accounting_mode="auto",
+                    model="gemini-4-neon",
+                )
+                self.assertEqual(h_tel["usage_source"], expected_source)
+                self.assertEqual(n_tel["usage_source"], expected_source)
+                self.assertEqual(n_tel["pricing_model"], "gemini-4-neon")
+                self.assertEqual(n_tel["pricing"]["uncached_input_per_m"], 3.0)
+                self.assertEqual(n_tel["pricing"]["cached_read_per_m"], 0.15)
+                self.assertEqual(n_tel["pricing"]["output_per_m"], 15.0)
+                # 0.5M uncached * $3 + 0.5M cached * $0.15 + 0.1M out * $15 = $3.075 (exact 2.0x Hydrogen)
+                self.assertAlmostEqual(n_tel["session_total_stage2_usd"], 3.075, places=6)
+                self.assertAlmostEqual(
+                    n_tel["session_total_stage2_usd"],
+                    2.0 * h_tel["session_total_stage2_usd"],
+                    places=6,
+                )
+
+        # 2. End-to-end Neon episode: solver + verifier + combined total all use Neon rates.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            receipt, _, _, _ = self._run_custom_verifier_acp(
+                ws, target,
+                model="gemini-4-neon",
+                verifier_reply=_result_total_verifier_payload(42),
+            )
+            tel = receipt["telemetry"]
+            self.assertEqual(tel["pricing_model"], "gemini-4-neon")
+            self.assertAlmostEqual(tel["session_total_stage2_usd"], 3.075, places=6)
+            # Verifier: 0.15M uncached * $3 + 0.05M cached * $0.15 + 0.02M out * $15 = $0.7575
+            self.assertAlmostEqual(tel["verifier_telemetry"]["delta_stage2_usd"], 0.7575, places=6)
+            totals = tel["episode_totals_including_verifier"]
+            self.assertTrue(totals["complete"])
+            self.assertFalse(totals["verifier_usage_missing"])
+            self.assertAlmostEqual(totals["stage2_usd"], 3.8325, places=6)
+
+        # 3. Cancelled verifier with missing raw_usage marks combined totals explicitly incomplete.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+            receipt, _, _, _ = self._run_custom_verifier_acp(
+                ws, target,
+                model="gemini-4-neon",
+                verifier_status="cancelled",
+                verifier_events=[
+                    {"type": "session.start", "data": {"selectedModel": "gemini-4-neon"}},
+                    {"type": "assistant.turn_start", "data": {"turnId": "0", "model": "gemini-4-neon"}},
+                ],
+            )
+            tel = receipt["telemetry"]
+            self.assertEqual(tel["pricing_model"], "gemini-4-neon")
+            self.assertIsNone(tel["verifier_telemetry"]["raw_usage"])
+            totals = tel["episode_totals_including_verifier"]
+            self.assertFalse(totals["complete"])
+            self.assertTrue(totals["verifier_usage_missing"])
+            self.assertIsNone(totals["input_tokens"])
+            self.assertIsNone(totals["stage2_usd"])
+
+
 if __name__ == "__main__":
     unittest.main()
