@@ -51,6 +51,23 @@ cancellation margin.
   driver requires a nonblank assistant reply in the last closed Turn 2
   frame, in addition to confirmed ACP shutdown and verified routing. An
   `end_turn` without that reply is rejected as `turn2_reply_missing`.
+- `--mode cc_evg` and `--mode cc_evg_shadow` — runs the
+  [shared Cold-Context Executable Verifier (`CC-EVG`)](../../docs/competition-notes.md#cold-context-executable-verifier-cc-evg)
+  using `harness/cc_evg.py` alongside `d_evg.py` and `snapshot.py`. After Turn 1
+  completes, the driver collects a read-only workspace inventory and bounded text
+  excerpts from the container (never passing Turn-1 solver replies or events) and
+  opens a **distinct cold ACP session** (`session/new`) to obtain a strict JSON
+  checklist and executable Python verification script. The script executes
+  read-only inside the task container with a bounded timeout and sanitized
+  environment. `--mode cc_evg_shadow` records the privacy-safe `cc_evg` receipt
+  and exits with zero repair. `--mode cc_evg` triggers at most one bounded
+  Turn-2 repair on the original warm solver session when executable assertions
+  fail, then re-runs the exact frozen verification script plus D-EVG regression,
+  pre-existing-input, and generation checks, rolling back byte-for-byte via
+  `harness/snapshot.py` on any rejection or error. Verifier session telemetry is
+  recorded in `telemetry.verifier_telemetry`,
+  `telemetry.episode_totals_including_verifier`, and `cc_evg.verifier_telemetry`,
+  and its served model is included in `CHK-2` route verification.
 
 In legacy modes, the driver keeps host-side copies of the injected helpers,
 the boot manifest, and the initial inventory. Legacy checks leave intact

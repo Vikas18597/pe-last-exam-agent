@@ -313,8 +313,8 @@ For tooling outside the submission, see the
 ### Opt-in harness features
 
 In addition to `MODEL_NAME` and `REASONING_EFFORT`,
-[`Settings.from_env`](../harness/config.py) reads the four independent
-switches below. Only the exact lowercase value `true` enables a switch.
+[`Settings.from_env`](../harness/config.py) reads the independent switches
+below. Only the exact lowercase value `true` enables a switch.
 The [submission manifest](../submission.yaml) sets none of them, so the
 default model requests preserve the frozen S0 wire format. Output-token,
 wrap-up and tool-timeout settings still use fixed defaults; legacy
@@ -371,6 +371,48 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   further file RPCs, the agent returns the pre-repair summary and distinguishes
   rollback not attempted, interrupted, or completed but unverified. It logs
   reason codes and counts, not artifact content.
+- **`HARNESS_CC_EVG` & `HARNESS_CC_EVG_SHADOW`:** Enables the shared
+  [Cold-Context Executable Verifier (`CC-EVG`)](#cold-context-executable-verifier-cc-evg)
+  in [`harness/cc_evg.py`](../harness/cc_evg.py). When `HARNESS_CC_EVG=true`,
+  the [Stage-2 agent](../harness/agent.py) runs a fresh tool-free cold verifier
+  turn given only the raw task instruction, workspace inventory, and bounded
+  text excerpts (never solver messages, reasoning, or summaries), executes its
+  returned Python verification script read-only inside the task container, and
+  shares a single `<= 1` repair budget with `pre_exit_gate` / `D-EVG`. Setting
+  `HARNESS_CC_EVG_SHADOW=true` alongside `HARNESS_CC_EVG=true` emits the
+  privacy-safe receipt without triggering repair or mutating the workspace.
+
+### Cold-Context Executable Verifier (CC-EVG)
+
+The [shared verifier](../harness/cc_evg.py) uses only the Python 3.12 standard
+library and reuses [`harness/snapshot.py`](../harness/snapshot.py) and
+[`harness/d_evg.py`](../harness/d_evg.py). It enforces four invariants:
+
+1. **Cold-context isolation:** The verifier prompt accepts only the raw task
+   instruction, a deterministic symlink-safe workspace inventory, and strictly
+   byte-bounded text excerpts. Solver transcripts, chain-of-thought, tool logs,
+   and final summaries are never passed.
+2. **Executable-only, fail-closed parsing & read-only execution:** The verifier
+   must return strict JSON containing a bounded `checklist` (`<= 25` items) and
+   a syntactically valid Python 3.12 `verification_script` (`<= 32_768` chars).
+   Empty, prose-only, malformed, invalid-syntax, timed-out, crashing, or
+   workspace-mutating runs all yield `INCONCLUSIVE` and trigger zero repairs.
+   The script runs in a credential-stripped subprocess with a bounded timeout,
+   and workspace hashes are verified unchanged before and after execution.
+3. **Frozen-script monotonic comparison & rollback:** When `status == "FAIL"`
+   and the shared `<= 1` repair budget remains (and not in shadow mode), the
+   runtime captures a byte-exact pre-repair snapshot via
+   [`harness/snapshot.py`](../harness/snapshot.py), runs one surgical repair
+   turn on the warm solver context listing only failed assertion IDs/codes/details,
+   and re-runs the **exact frozen `verification_script`** (never re-prompting
+   the verifier). Repair is accepted only if `after["status"] in ("PASS", "FAIL")`,
+   zero previously passing assertions regressed, failed assertions strictly
+   decreased, no new D-EVG defects were introduced, pre-existing inputs remain
+   unchanged, and workspace generation stayed stable. Any rejection or error
+   rolls back byte-for-byte and restores the pre-repair summary.
+4. **Privacy-safe receipts:** Logs and ACP receipts record only status, reason
+   code, counts, assertion IDs/codes, script hash, and shadow/repair/rollback
+   flags — never raw task prompts, solver text, or file content excerpts.
 
 ### Deterministic extended verification (D-EVG)
 
