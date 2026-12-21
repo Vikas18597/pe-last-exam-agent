@@ -1018,13 +1018,18 @@ def format_cc_evg_receipt(
     after_passed_count: int | None = None,
     after_failed_count: int | None = None,
     script_sha256: str | None = None,
+    before_reason: str | None = None,
+    after_reason: str | None = None,
 ) -> dict[str, Any]:
     """Formats a strictly privacy-safe CC-EVG receipt (zero prompt/transcript/file contents)."""
     safe_ids = [
         f"item_{i}" for i, item in enumerate(results[:MAX_CHECKLIST_ITEMS], 1)
         if item.get("passed") is False
     ]
-    safe_reason = reason if isinstance(reason, str) and reason in _RECEIPT_REASONS else "unknown"
+
+    def safe_reason(value: str) -> str:
+        return value if isinstance(value, str) and value in _RECEIPT_REASONS else "unknown"
+
     safe_status = status if status in ("PASS", "FAIL", "INCONCLUSIVE", "SKIPPED") else "INCONCLUSIVE"
     safe_after_status = (
         after_status
@@ -1035,7 +1040,9 @@ def format_cc_evg_receipt(
 
     return {
         "status": safe_status,
-        "reason": safe_reason,
+        "reason": safe_reason(reason),
+        "before_reason": safe_reason(before_reason) if before_reason is not None else None,
+        "after_reason": safe_reason(after_reason) if after_reason is not None else None,
         "checklist_count": int(checklist_count),
         "passed_count": int(passed_count),
         "failed_count": int(failed_count),
@@ -1072,6 +1079,8 @@ def format_cc_evg_log_line(receipt: Mapping[str, Any]) -> str:
         parts.append(f"accepted={str(bool(receipt['accepted'])).lower()}")
     if receipt.get("after_status") is not None:
         parts.append(f"after_status={receipt['after_status']}")
+    if receipt.get("after_reason") is not None:
+        parts.append(f"after_reason={receipt['after_reason']}")
     if receipt.get("after_failed_count") is not None:
         parts.append(f"after_failed={receipt['after_failed_count']}")
     parts.append(f"rollback={str(bool(receipt.get('rollback'))).lower()}")

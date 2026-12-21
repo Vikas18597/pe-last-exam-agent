@@ -439,12 +439,13 @@ library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off
    runtimes attempt byte-exact rollback when they can safely do so.
 4. **Privacy-safe verdicts:** The shared receipt uses status, allowed reason
    codes, counts, checklist positions, a script hash prefix, and outcome flags.
-   The Stage-2 log omits the hash. Neither includes verifier-generated labels,
-   task prompts, solver text, or file excerpts.
+   The [shared log formatter](../harness/cc_evg.py) omits the hash and includes
+   `after_reason` only when non-null. Neither output includes verifier-generated
+   labels, task prompts, solver text, or file excerpts.
 
-The [local ACP driver guide](../tools/acp/README.md#served-model-verification-chk-2)
-covers how resetting turn IDs are attributed and the optional pre-rollback
-Turn-2 candidate export.
+For local runs, see the ACP guide's
+[served-model evidence rules](../tools/acp/README.md#served-model-verification-chk-2)
+and [Turn-2 budget](../tools/acp/README.md#default-off-turn-2-posture).
 
 ### Deterministic extended verification (D-EVG)
 

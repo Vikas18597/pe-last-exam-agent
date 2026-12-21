@@ -38,10 +38,23 @@ The offline tests require no credentials, helpers, task data or spend.
 `--mode` defaults to **`control`** (single-turn baseline). A pre-repair
 rollback snapshot and Turn 2 require one of the opt-ins below. They allow at
 most one follow-up, require verified routing for Turn 1, and bound the follow-up
-by the sub-deadline cap (300 s by default) and cancellation margin. `verify`,
-`ic_w16_v`, `d_evg`, and `cc_evg` require at least 180 s of episode time left
-at initial repair admission, after snapshot capture, and just before Turn 2
-dispatch. This floor gates repair, not the cold verifier.
+by the cancellation margin and `--turn2-sub-deadline-cap-s` (Python:
+`turn2_sub_deadline_cap_s=`). When omitted, Turn 2 uses `--sub-deadline-cap-s`
+(300 s by default). The resolved cap must be finite and positive.
+
+In `cc_evg` mode, the driver also budgets for cancellation, ACP shutdown,
+log attribution, `cc_evg_after`, D-EVG reinspection, requested candidate
+export, and rollback/cleanup. It computes the cutoff after any
+[Turn-1 export extension](#immutable-turn-1-workspace-export---export-t1-archive).
+If the applicable limits leave less than 1 s for an otherwise eligible
+Turn 2, the driver skips it with
+`interlude.trigger_reason: "insufficient_verification_budget"`.
+The receipt's `turn2` block records the resolved `turn2_sub_deadline_cap_s`
+and the whole-second prompt timeout `sub_deadline_s` (`null` if skipped).
+
+`verify`, `ic_w16_v`, `d_evg`, and `cc_evg` require at least 180 s of episode
+time left at initial repair admission, after snapshot capture, and just
+before Turn 2 dispatch. This floor gates repair, not the cold verifier.
 
 - `--mode verify` (or the legacy alias `--mode ic_w16_v`) — frozen
   `pre_exit_gate.py` + `workspace_manifest.py` Turn-2 verification and rollback.
@@ -96,7 +109,13 @@ without changing the solver's `--effort`. The receipt records the setting as
 `cc_evg.verifier_reasoning_effort`. The cold session's timeout budgets use
 a 300 s deadline or the earlier episode verifier deadline. The
 `--sub-deadline-cap-s` option can shorten the cold prompt wait but cannot
-extend the cold session deadline.
+extend the cold session deadline; `--turn2-sub-deadline-cap-s` adjusts only
+Turn 2 without affecting the cold verifier prompt cap.
+
+The `cc_evg` receipt keeps allowlisted `before_reason` and `after_reason`
+codes alongside `reason`. An absent script result code is `null`; an
+unrecognized code becomes `"unknown"`. For example, `reason` can be
+`post_repair_inconclusive` while `after_reason` records `script_runtime_error`.
 
 ### Snapshot and rollback
 
@@ -178,8 +197,9 @@ and the two paths must differ.
 The driver exports once, after Turn 2 has run and ACP shutdown is confirmed,
 and before reinspection and any rollback. Unlike the Turn-1 export, it runs
 inside `wall_clock_cap_s`: it is skipped with `t2_export_insufficient_budget`
-unless time remains for the post-repair checks and rollback. Export failure
-never blocks rollback.
+unless time remains for rollback and cleanup and, on a completed turn, the
+pending post-repair checks. For a completed `cc_evg` turn, this also reserves
+time for final log attribution. Export failure never blocks rollback.
 
 When requested, the episode receipt includes `t2_candidate_export` (`ok`,
 `path`, `sha256`, `bytes`, `error`); otherwise it is `null`. The error is
@@ -249,29 +269,42 @@ For standalone reconciliation, pass `model=` to
 
 Each executed solver turn must resolve to the requested model only. A
 completed Turn 1 can use unframed `data.usage` model IDs or session-wide
-`data.modelMetrics` as route evidence. Turn 2 needs model evidence from its own
-closed assistant frames; session-wide metrics do not establish its route or
-supply per-call counters.
+`data.modelMetrics` as route evidence. A completed Turn 2 needs model evidence
+from its own closed assistant frames; session-wide metrics do not establish
+its route or supply per-call counters.
 
-After ACP shutdown is confirmed, a cancelled solver turn can still verify
-its route without `assistant.turn_end`. Its last frame must contain attributable
-`assistant.usage` or `session.usage_record` (`data.usage`) for the requested
-model, and all observed model names must be well-formed and match that model.
-If the frame closed during cancellation grace, the ACP response must report
-`end_turn`. For a cancelled Turn 2, the usage that proves the route must carry a
-matching turn ID. Untagged usage records may
-still count toward accounting but cannot prove that follow-up's route. Missing,
-ambiguous, malformed, or conflicting route evidence leaves the cancelled
-turn's `summary.served_models` empty.
+A cancelled solver turn can verify its route only after confirmed ACP
+shutdown. Its event slice must have no nested or ambiguous frames or
+conflicting turn IDs, and every closed frame needs attributable usage.
+All model evidence, including `modelMetrics` keys, must be well-formed and
+match the requested model. Three terminal shapes can verify:
+
+1. An open frame with attributable usage, if there is no ACP response or the
+   stop reason is `end_turn` or `cancelled`.
+2. One or more verified closed frames and no open frame, with stop reason
+   `end_turn` or `cancelled`.
+3. One or more verified closed frames followed by an open tail with no usage
+   events (not even metrics-only records), with stop reason `cancelled`.
+
+Usage that proves a cancelled Turn 2's route must carry a matching turn ID.
+An empty tail in an attributed slice need not carry one. An untagged token
+record in a tagged frame prevents the frame from counting as verified closed,
+even when the record counts toward accounting. Missing counters alone make
+event accounting incomplete without invalidating route evidence. For
+`session.usage_record` with a token payload, the call model comes from
+`data.usage`; metrics-only records also contribute their envelope model
+declarations. An unverifiable turn route leaves `summary.served_models` empty.
 
 Copilot CLI 1.0.128+ may restart turn IDs (`"0"`, `"1"`, ...) for Turn 2. The
 driver uses the Turn-2 `user.message` as the prompt boundary. Before it, usage
-tagged with a Turn-1 ID counts as late Turn-1 usage, a reused Turn-1
-`assistant.turn_start` fails attribution, and other usage stays out of Turn-2
-route and token evidence; a foreign or malformed model in that usage still
-fails CHK-2. From the boundary on, reset IDs belong to Turn 2. Without a
-boundary, only distinct IDs are attributed and reused-ID events are dropped.
-Malformed, conflicting, nested, or unclosed turn evidence fails attribution.
+and replies identifiable by a Turn-1 ID belong to Turn 1. A frame start or
+end before the boundary makes the split ambiguous. From the boundary on,
+reset IDs belong to Turn 2. Without a boundary, a Turn-1 ID not reused by
+Turn 2 still identifies late Turn-1 usage and replies, even inside a Turn-2
+frame. Reused-ID frames block cancelled Turn-2 proof without discarding
+separately attributed telemetry. Excluded events still fail episode CHK-2 if
+they contain foreign or malformed model evidence. D-EVG and CC-EVG still
+require closed frames to attribute the completed repair reply.
 
 The receipt keeps `status: "cancelled"` and sets `turn_incomplete: true` and
 `cancel_reason: "solver_timeout"` on the timed-out turn, even if its route
