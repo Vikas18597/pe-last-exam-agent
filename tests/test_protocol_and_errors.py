@@ -12,11 +12,7 @@ from typing import Any, Callable
 from unittest.mock import AsyncMock, patch
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness.agent import (
-    MAX_RETRY_WAIT_SEC,
-    RETRY_SAFETY_MARGIN_SEC,
-    make_handler,
-)
+from harness.agent import make_handler
 from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge
 from harness.model_client import ModelError, OpenAIModelClient, Usage
@@ -338,7 +334,11 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 with patch("harness.agent.RETRY_WAITS", (0.0,)):
                     result = await MockEvaluator().run_task(url, "Complete deliverables", limits=limits)
                 self.assertEqual(result["type"], "error")
-                self.assertIn(message, result["message"])
+                transient_wrap_up = phase == "wrap_up" and (status is None or status == 503)
+                self.assertIn(
+                    "no final model output before deadline" if transient_wrap_up else message,
+                    result["message"],
+                )
                 self.assertNotIn("final_message", result)
                 self.assertEqual(len(client.requests), len(steps))
                 self.assertEqual(gate.inspect.await_count, 1 if phase == "repair" else 0)
@@ -522,13 +522,19 @@ def _ok_completion_payload(
     }
 
 
+def _offline_openai_env(base_url: str) -> dict[str, str]:
+    env = {"OPENAI_BASE_URL": base_url, "OPENAI_API_KEY": "offline-test"}
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
+
+
 class _FakeHTTPUpstream:
     """Localhost HTTP/1.1 mock OpenAI upstream counting exact HTTP attempts."""
 
     def __init__(self, responder: Callable[[int, dict[str, Any]], Any]):
         self._responder = responder
         self.attempts = 0
-        self.requests: list[dict[str, Any]] = []
         self._server: asyncio.AbstractServer | None = None
         self._handlers: set[asyncio.Task[Any]] = set()
         self.base_url = ""
@@ -568,7 +574,6 @@ class _FakeHTTPUpstream:
 
             self.attempts += 1
             attempt_no = self.attempts
-            self.requests.append(body)
 
             outcome = self._responder(attempt_no, body)
             if asyncio.iscoroutine(outcome):
@@ -619,10 +624,7 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         gate: PreExitGateBridge | None = None,
     ) -> tuple[dict[str, Any], _FakeHTTPUpstream, MockEvaluator]:
         async with _FakeHTTPUpstream(responder) as upstream:
-            env = {
-                "OPENAI_BASE_URL": upstream.base_url,
-                "OPENAI_API_KEY": "offline-test",
-            }
+            env = _offline_openai_env(upstream.base_url)
             with patch.dict(os.environ, env, clear=True):
                 client = OpenAIModelClient(**(client_kwargs or {}))
                 if gate is None:
@@ -646,10 +648,7 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         async with _FakeHTTPUpstream(
             lambda _n, _body: (503, {"error": {"message": "high demand"}}, {})
         ) as upstream:
-            env = {
-                "OPENAI_BASE_URL": upstream.base_url,
-                "OPENAI_API_KEY": "offline-test",
-            }
+            env = _offline_openai_env(upstream.base_url)
             with patch.dict(os.environ, env, clear=True):
                 client = OpenAIModelClient()
                 try:
@@ -693,41 +692,52 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("retrying in 2.0s", retry_logs[0])
         self.assertIn("attempt=1", retry_logs[0])
 
-    async def test_persistent_503_retries_until_deadline_reserve_without_overrun(self) -> None:
+    async def test_persistent_503_exhausts_solver_budget_then_one_bounded_wrap_up(self) -> None:
+        # Spec: solver retries only while time_left > wrap_up_sec + 5 s; then one
+        # wrap-up phase of at most 1 + 6 scheduled retries = 7 HTTP attempts.
         settings = Settings()
-        reserve_threshold = settings.wrap_up_sec + RETRY_SAFETY_MARGIN_SEC
+        reserve_threshold = settings.wrap_up_sec + 5.0
         clock = {"remaining": reserve_threshold + 555.0}
         sleeps: list[float] = []
+        phases: list[str] = []
 
         async def fake_sleep(_session: Any, seconds: float) -> None:
             sleeps.append(seconds)
             clock["remaining"] -= seconds
 
+        def responder(_n: int, body: dict[str, Any]):
+            phases.append("wrap_up" if "Time is almost up" in json.dumps(body) else "solver")
+            return (503, {"error": {"message": "outage"}}, {})
+
         with (
             patch.object(taskbridge.Session, "time_left", lambda _: clock["remaining"]),
             patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
         ):
-            result, upstream, ev = await self._run_with_upstream(
-                lambda _n, _body: (503, {"error": {"message": "outage"}}, {}),
-                settings=settings,
-            )
+            result, upstream, ev = await self._run_with_upstream(responder, settings=settings)
 
         self.assertEqual(result["type"], "error")
         self.assertEqual(
             sleeps,
-            [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 13.0],
+            [2.0, 4.0, 8.0, 16.0, 32.0] + [60.0] * 8 + [13.0]
+            + [2.0, 4.0, 8.0, 16.0, 32.0, 60.0],
         )
-        # 14 retries -> 15 exact HTTP attempts (past the old fixed 7-attempt cap).
-        self.assertEqual(upstream.attempts, 15)
-        self.assertAlmostEqual(clock["remaining"], reserve_threshold, places=6)
-        self.assertGreaterEqual(clock["remaining"], reserve_threshold)
+        # The post-sleep dispatch at exactly wrap_up_sec + 5 s is refused, so the
+        # 14th solver retry never reaches the upstream.
+        self.assertEqual(phases, ["solver"] * 14 + ["wrap_up"] * 7)
+        self.assertEqual(upstream.attempts, 21)
+        self.assertEqual(phases.count("wrap_up"), 7)
+        self.assertAlmostEqual(clock["remaining"], reserve_threshold - 122.0, places=6)
+        self.assertGreater(clock["remaining"], 0.0)
         retry_logs = [line for line in ev.logs if "transient model error" in line]
-        self.assertEqual(len(retry_logs), 14)
-        self.assertIn("attempt=14", retry_logs[-1])
-        self.assertIn("retrying in 13.0s", retry_logs[-1])
+        self.assertEqual(len(retry_logs), 20)
+        self.assertEqual(
+            len([line for line in ev.logs if "retry budget exhausted" in line]), 2
+        )
+        self.assertFalse(any(line.startswith("turn ") for line in ev.logs), ev.logs)
 
-    async def test_persistent_503_in_wrap_up_clamps_sleeps_and_stops_within_deadline(self) -> None:
-        clock = {"remaining": RETRY_SAFETY_MARGIN_SEC + 7.0}
+    async def test_persistent_503_in_wrap_up_keeps_min_window_and_fails_without_final(self) -> None:
+        # Spec: a wrap-up retry is dispatched only if live time_left >= 15 s.
+        clock = {"remaining": 22.0}
         sleeps: list[float] = []
 
         async def fake_sleep(_session: Any, seconds: float) -> None:
@@ -742,12 +752,60 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 lambda _n, _body: (503, {"error": {"message": "wrap-up outage"}}, {}),
             )
 
+        # No prior assistant text exists, so the empty fallback is a failure.
         self.assertEqual(result["type"], "error")
         self.assertEqual(sleeps, [2.0, 4.0, 1.0])
         self.assertEqual(upstream.attempts, 4)
-        self.assertAlmostEqual(clock["remaining"], RETRY_SAFETY_MARGIN_SEC, places=6)
+        self.assertAlmostEqual(clock["remaining"], 15.0, places=6)
         retry_logs = [line for line in ev.logs if "transient model error" in line]
         self.assertEqual(len(retry_logs), 3)
+        self.assertFalse(any(line.startswith("turn ") for line in ev.logs), ev.logs)
+
+    async def test_retry_sleep_uses_live_deadline_after_delayed_retry_log(self) -> None:
+        settings = Settings()
+        cases = [
+            # (label, start remaining, log delay, expected sleeps, expected phases)
+            ("solver", settings.wrap_up_sec + 5.0 + 10.0, 9.0, [1.0], ["solver", "wrap_up"]),
+            ("wrap_up", 22.0, 6.0, [1.0], ["wrap_up", "wrap_up"]),
+        ]
+        real_log = taskbridge.Session.log
+        for label, start, delay, expected_sleeps, expected_phases in cases:
+            with self.subTest(case=label):
+                clock = {"remaining": start}
+                sleeps: list[float] = []
+                phases: list[str] = []
+
+                async def fake_sleep(_session: Any, seconds: float) -> None:
+                    sleeps.append(seconds)
+                    clock["remaining"] -= seconds
+
+                async def slow_log(session: Any, text: str, d: float = delay) -> None:
+                    if "transient model error" in text:
+                        clock["remaining"] -= d
+                    await real_log(session, text)
+
+                def responder(n: int, body: dict[str, Any]):
+                    phases.append(
+                        "wrap_up" if "Time is almost up" in json.dumps(body) else "solver"
+                    )
+                    if n == 1:
+                        return (503, {"error": {"message": "busy"}}, {})
+                    return (200, _ok_completion_payload("Wrapped up."), {})
+
+                with (
+                    patch.object(taskbridge.Session, "time_left", lambda _: clock["remaining"]),
+                    patch.object(taskbridge.Session, "log", slow_log),
+                    patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
+                ):
+                    result, upstream, _ev = await self._run_with_upstream(
+                        responder, settings=settings
+                    )
+
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "Wrapped up.")
+                self.assertEqual(sleeps, expected_sleeps)
+                self.assertEqual(phases, expected_phases)
+                self.assertEqual(upstream.attempts, 2)
 
     async def test_connection_error_and_timeout_retry_via_agent_loop(self) -> None:
         for mode in ("connection_drop", "read_timeout"):
@@ -790,24 +848,39 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any("transient model error" in line for line in ev.logs))
 
     async def test_429_honors_retry_after_within_cap_and_remaining_time(self) -> None:
+        # Spec: numeric Retry-After honored up to a 60 s cap; a solver retry
+        # dispatches only while time_left > wrap_up_sec + 5 s, and a pending
+        # Retry-After carries into the first wrap-up wait.
+        solver_floor = Settings().wrap_up_sec + 5.0
         cases = [
-            ("within_cap", "17", None, 17.0),
-            ("above_cap", "120", None, MAX_RETRY_WAIT_SEC),
+            ("within_cap", "17", None, [17.0], 17.0, ["solver", "solver"]),
+            ("above_cap", "120", None, [60.0], 60.0, ["solver", "solver"]),
             (
                 "clamped_by_deadline",
                 "45",
-                Settings().wrap_up_sec + RETRY_SAFETY_MARGIN_SEC + 12.0,
+                solver_floor + 12.0,
+                [12.0, 33.0],
                 12.0,
+                ["solver", "wrap_up"],
             ),
         ]
-        for label, header_val, remaining, expected_wait in cases:
+        for label, header_val, remaining, expected_sleeps, logged_wait, expected_phases in cases:
             with self.subTest(case=label):
+                clock = {"remaining": remaining}
                 sleeps: list[float] = []
+                phases: list[str] = []
+                attempt_clock: list[float | None] = []
 
                 async def fake_sleep(_session: Any, seconds: float) -> None:
                     sleeps.append(seconds)
+                    if clock["remaining"] is not None:
+                        clock["remaining"] -= seconds
 
-                def responder(n: int, _body: dict[str, Any], hdr: str = header_val):
+                def responder(n: int, body: dict[str, Any], hdr: str = header_val):
+                    phases.append(
+                        "wrap_up" if "Time is almost up" in json.dumps(body) else "solver"
+                    )
+                    attempt_clock.append(clock["remaining"])
                     if n == 1:
                         return (
                             429,
@@ -816,24 +889,24 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                         )
                     return (200, _ok_completion_payload("After 429."), {})
 
-                time_patch = (
-                    patch.object(taskbridge.Session, "time_left", lambda _, r=remaining: r)
-                    if remaining is not None
-                    else patch.object(taskbridge.Session, "time_left", lambda _: None)
-                )
                 with (
-                    time_patch,
+                    patch.object(taskbridge.Session, "time_left", lambda _: clock["remaining"]),
                     patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
                 ):
                     result, upstream, ev = await self._run_with_upstream(responder)
 
                 self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "After 429.")
                 self.assertEqual(upstream.attempts, 2)
-                self.assertEqual(sleeps, [expected_wait])
+                self.assertEqual(sleeps, expected_sleeps)
+                self.assertEqual(phases, expected_phases)
+                if remaining is not None:
+                    # The second request waits the full Retry-After (45 s).
+                    self.assertAlmostEqual(attempt_clock[0] - attempt_clock[1], 45.0, places=6)
                 retry_logs = [line for line in ev.logs if "transient model error" in line]
                 self.assertEqual(len(retry_logs), 1)
                 self.assertIn("status=429", retry_logs[0])
-                self.assertIn(f"retrying in {expected_wait:.1f}s", retry_logs[0])
+                self.assertIn(f"retrying in {logged_wait:.1f}s", retry_logs[0])
                 self.assertIn("attempt=1", retry_logs[0])
 
     async def test_wrap_up_call_is_bounded_by_remaining_episode_time(self) -> None:
@@ -872,18 +945,28 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
             turn_deadline["wrap_up_deadline"] = time.monotonic() + 0.35
             return real_exec(ev_self, msg)
 
-        t0 = time.monotonic()
+        real_log = taskbridge.Session.log
+        summary_at: list[float] = []
+
+        async def timed_log(session: Any, text: str) -> None:
+            if text.startswith("harness summary"):
+                summary_at.append(time.monotonic())
+            await real_log(session, text)
+
         with (
             patch.object(taskbridge.Session, "time_left", dynamic_time_left),
+            patch.object(taskbridge.Session, "log", timed_log),
             patch.object(MockEvaluator, "_handle_exec", exec_then_enter_wrap_up),
         ):
             result, upstream, _ev = await self._run_with_upstream(slow_wrap_up)
-        elapsed = time.monotonic() - t0
 
         self.assertEqual(result["type"], "done")
         self.assertEqual(result["final_message"], "Progress summary before wrap-up.")
         self.assertEqual(upstream.attempts, 2)
-        self.assertLess(elapsed, 2.0)
+        # The wrap-up call stops at the deadline set on wrap-up entry; 0.2 s covers
+        # event-loop scheduling, not a minimum per-call timeout.
+        self.assertEqual(len(summary_at), 1)
+        self.assertLessEqual(summary_at[0], turn_deadline["wrap_up_deadline"] + 0.2)
 
     async def test_optional_cold_verification_stays_single_attempt_and_fails_open(self) -> None:
         def responder(n: int, _body: dict[str, Any]):

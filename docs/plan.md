@@ -17,9 +17,11 @@ Issues; each work item below becomes one Issue when it starts.
 - **Entry:** Wave 20 PR-1 packages the Neon foundation; see
   [notes §6](competition-notes.md#6-the-harness-interface) for the runtime
   contract and safety limits. `W21-0-KitAudit` passed `kit check --cancel-test`
-  on the Neon revision across all three arms, and `W21-1` passed a live capped
-  `eval/run.py` + `kit artifacts` canary on `data-center-site-model` (`7712cca`);
-  final-commit `artifacts/` still await the official 29-task dev pass.
+  on the Neon revision across all three arms. `W21-1` ran a live capped
+  `eval/run.py` canary on `data-center-site-model` (`7712cca`) that stopped
+  at the relay spend cutoff with a nonzero harness exit; `kit artifacts`
+  separately accepted its canary artifacts. Final-commit `artifacts/` still
+  await the official 29-task dev pass.
   Licence approval is recorded in [readiness](readiness.md#submission-release).
 - **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0` remains
   the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
@@ -42,7 +44,7 @@ Issues; each work item below becomes one Issue when it starts.
   [live wire-format handshake](../runs.md#w21-1a-v2-live-wire-format-handshake)
   and [Gemini usage accounting fix](competition-notes.md#gemini-usage-accounting)
   were followed by the `W21-1` live paid canary on `data-center-site-model`
-  at commit `7712cca` (CAPPED at the `$4.50` relay cap: `$4.52` metered,
+  at commit `7712cca` (CAPPED at the `$4.50` relay cutoff: `$4.52` metered,
   `~$3.87` estimated actual; local practice score `1.000`, nonzero harness
   exit, `15` turns, zero `stop` turns; `kit artifacts` accepted with
   `harness=same`, `dev_set=same`, `edited=[]`; see [run log](../runs.md)).
@@ -490,6 +492,7 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 2 (`W21-2`) disabled hidden OpenAI SDK retries
   (`OpenAIModelClient` defaults to `max_retries=0`), made
   `Agent._call_with_recovery` the sole deadline-aware logged retry owner
+  (solver-budget exhaustion enters wrap-up; wrap-up retries need 15 s left)
   with deadline-bounded wrap-up calls and single-attempt fail-open optional
   `CC-EVG` verification, added offline mock-HTTP attempt-count tests, and
   synced [`runs.md`](../runs.md), [`readiness.md`](readiness.md), and

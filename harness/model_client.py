@@ -167,8 +167,6 @@ def _parse_retry_after(response: Any) -> float | None:
     if not headers:
         return None
     raw = headers.get("retry-after")
-    if raw is None:
-        raw = headers.get("Retry-After")
     if not raw:
         return None
     try:

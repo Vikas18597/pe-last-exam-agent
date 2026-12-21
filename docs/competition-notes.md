@@ -261,14 +261,24 @@ From the [Guide][guide], the [Agents][agents] page and the
   `OpenAIModelClient` defaults to `max_retries=0` so `Agent._call_with_recovery`
   is the sole retry owner ([model client](../harness/model_client.py);
   [agent](../harness/agent.py)). Transient errors (`None`, `408`, `409`, `429`,
-  `5xx`) retry while remaining episode time exceeds the wrap-up reserve plus
-  a safety margin, clamping each sleep to the remaining budget and the 60 s
-  cap while honoring numeric `Retry-After` headers within that cap, and
-  logging `transient model error` on every retry. Non-transient statuses (such
-  as `400` and `402`) fail fast; wrap-up model calls and wrap-up retry sleeps
-  are bounded by the remaining episode time so the harness cannot overrun the
-  deadline. Optional `CC-EVG` cold verification remains a single fail-open
-  attempt without retries.
+  `5xx`) log `transient model error` on every retry and back off with each
+  sleep capped at 60 s, honoring numeric `Retry-After` headers within that
+  cap. Remaining episode time is re-read after the retry log, before the
+  sleep and again just before dispatch. A solver retry is sent only while
+  more than the wrap-up reserve plus 5 s remains; when that budget runs out
+  the harness enters wrap-up (carrying any pending `Retry-After`) instead of
+  failing. A wrap-up retry is sent only if at least 15 s remain, with at
+  most six retries; when wrap-up retries run out the latest assistant
+  summary is returned, and an empty summary or a repair/verification turn
+  ends with an error. Without a
+  deadline the six-step schedule ends with an error. Non-transient statuses
+  (such as `400` and `402`) fail fast, with one exception: when the opt-in
+  `HARNESS_OVERFLOW_ELISION` is on, a context-overflow `400` that frees
+  history re-sends the request after a `context_elision` log line (stages 1-3
+  only), subject to the same deadline check. Each model call is bounded by
+  the remaining episode time, so the harness cannot overrun the deadline.
+  Optional `CC-EVG` cold verification remains a single fail-open attempt
+  without retries.
   By default, the frozen gate evaluates read-only workspace metadata and
   file bytes in a bounded server-side async worker subprocess without sending
   snapshots or final replies in container commands. Probes stay below the
