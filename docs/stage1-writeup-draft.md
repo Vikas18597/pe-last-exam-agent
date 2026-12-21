@@ -2,7 +2,7 @@
 
 - **Submission Commit SHA:** `[TBD: FINAL-40-CHAR-SUBMISSION-SHA]` *(audited Wave 21 baseline: `955103379ff73f980be9ae08121141f7a14b8f32`)*
 - **Repository:** `https://github.com/Vikas18597/pe-last-exam-agent` (Apache-2.0) | **Stage-2 Model:** `google-cloud/gemini-4-neon` (`REASONING_EFFORT="high"`)
-- **Draft Status:** Judge-ready Stage-1 draft (`2026-12-21`, `<2,000` words); `[TBD: W21-1]` and `[TBD: W21-2]` mark pending live Vertex canary, remaining dev coverage, and final figures before the 2027-01-03 freeze.
+- **Draft Status:** Stage-1 draft (`2026-12-21`); live Vertex canary, remaining dev coverage, and final figures are pending before the 2027-01-03 freeze.
 
 ---
 
@@ -10,7 +10,7 @@
 
 Our Stage-2 submission packages a deliberately minimal, prefix-cache-stable harness (`serve.py`, `harness/agent.py`) pinned to **`google-cloud/gemini-4-neon`** at **`REASONING_EFFORT="high"`**, with an 86-word frozen system prompt (`harness/prompts/system_baseline.txt`, SHA-256 `7e302627...`) and a bounded read-only mechanical pre-exit gate (`harness/pre_exit_gate.py`, SHA-256 `5df53d39...`). All optional extensions (`HARNESS_SURGICAL_TOOLS`, `HARNESS_OVERFLOW_ELISION`, `HARNESS_TIME_PACING`, `d_evg`, `cc_evg`) ship **OFF by default**.
 
-The local Copilot CLI ACP driver (`W18-N0`) measured the frozen **`N0` control**, not the packaged Stage-2 entry. Costs use Stage-2 reference rates, not live Vertex spend:
+The local Copilot CLI ACP driver (`W18-N0`) measured the frozen **`N0` control**, not the packaged Stage-2 entry. The [run log](../runs.md) records the empirical results; costs use Stage-2 reference rates, not live Vertex spend:
 - **10-task `checks` slice:** **`0.5392`** at **`$5.91/task`** (`1.91x` Wave 14 `gemini-4-hydrogen` `0.2823`; `90.2%` weighted cache hit; `0` OOMs).
 - **4-task multi-seed core slice (`DCSM`, `HRLCC`, `CWFP`, `MVCS`):** **`0.5817`** at **`$5.19/task`** (`1,879 s` mean wall time).
 
@@ -22,7 +22,7 @@ The local Copilot CLI ACP driver (`W18-N0`) measured the frozen **`N0` control**
 
 ### 2.1 Scoring Physics and Early `mean_p` Saturation
 
-Deterministic PLE `checks` tasks follow a steep binary-gated reward verified to `|err| <= 1e-6` (`CHK-6 == 0.0` across all 11 verified Wave 20 Run-4 `test.sh` grades):
+PLE `checks` tasks use a hard-gated reward. Wave 20 Run-4 reconstructed every grade with zero error under [`CHK-6`](experiment-architecture.md#51-sub-metric-extraction-and-score-reconstruction-chk-6):
 
 `reward = valid * (0.40 * mean_p + 0.30 * hard_pass_rate + 0.30 * mean_objective)`
 
@@ -37,9 +37,9 @@ Forensics across 21+ non-holdout runs isolate two regimes:
 
 `[TBD: Figure 2 — 29-Task Failure Breakdown Chart (after W21-2)]`
 
-### 2.2 Six Controlled Empirical KILLs
+### 2.2 Six Empirical Screens: Five KILLs and One PIVOT
 
-All six local ACP experiments enforced frozen `CHK-1` hashes, `CHK-2` model pinning, and exact 1-token reconciliation. Cost references use fixed Stage-2 Neon rates (`$3.00` uncached input / `$0.15` cached read / `$15.00` output per 1M).
+All six local ACP screens enforced frozen `CHK-1` hashes, `CHK-2` model pinning, and token reconciliation. Costs use [fixed Stage-2 Neon rates](competition-notes.md#5-sponsored-models-and-fixed-stage-2-prices).
 
 | # | Wave / Arm | Single Lever Tested | Slice (`n`) | Score vs `N0` (`Δ`) | Ref USD (`vs N0`) | Verdict | Mechanistic Root Cause |
 |---:|---|---|---|---:|---:|---|---|
@@ -48,11 +48,11 @@ All six local ACP experiments enforced frozen `CHK-1` hashes, `CHK-2` model pinn
 | 3 | `W18-C2` (`fc3`) | Warm-cache Turn-2 executable re-derivation (`paired`) | `HRLCC, DCSM, CWFP, MVCS` (4) | `0.4934 -> 0.4934` (`+0.0000`) | `$6.82` (`HRLCC` T2 `$1.32`) | **KILL** | **Warm-cache assumption echo:** Turn 2 encoded the same Turn-1 shortcuts in its self-checks without improving verifier outcomes. |
 | 4 | `W19-B-T1D` (`t1d`) | `+71`-word Turn-1 verification checklist prompt | `HRLCC, DCSM, CWFP, MVCS` (8) | `0.5538` vs `0.5817` (`-0.0279`) | `$6.76` (`+30.2%`) | **KILL** | No hard-gate breakthrough. Open-ended rework raised wall time `+55.8%` and timed out `MVCS s2` (`5401 s`, `$13.21`). |
 | 5 | `W19-C-Xhigh` (`xhigh`) | Native reasoning effort `high -> xhigh` | `HRLCC, DCSM, CWFP, MVCS` (4) | Seed 1 `0.5847` vs historical multi-seed `N0` `0.5817` (`+0.0030`, unpaired) | `$10.50` (`+102.2%`) | **KILL** | `582k` thought tokens did not clear the recurring cliff gates. Cost doubled (`CWFP $17.18`), latency rose `+81.2%`, and `CWFP` timed out (`5397 s`). |
-| 6 | `W20-R4` (`cc_evg`, `9551033`) | Cold `low` executable verifier + same-session Turn-2 repair (`600 s` cap, `paired`) | `HRLCC, DCSM, CWFP, MVCS` (4) | `0.5142 -> 0.5142` (`+0.0000`) | `$6.90` (`1.329x N0`) | **PIVOT** | **Dual failure:** (a) Turn 2 inspected `HRLCC` (`272 s`) and `CWFP` (`108 s`), made no edits, and exited voluntarily with `5–8 min` unused; (b) the cold `low` verifier flagged `DCSM` (`1.0000`, `+$0.74` overhead) and missed `MVCS` (`0.3349`). |
+| 6 | `W20-R4` (`cc_evg`, `9551033`) | Cold `low` executable verifier + same-session Turn-2 repair (`600 s` cap, `paired`) | `HRLCC, DCSM, CWFP, MVCS` (4) | `0.5142 -> 0.5142` (`+0.0000`) | `$6.90` (`1.329x` historical `N0`) | **PIVOT** | Turn 2 inspected `HRLCC` and `CWFP` but made no edits despite having time left. The cold `low` verifier flagged `DCSM` and missed `MVCS`. |
 
 **`W19-B-Dlite`**, a blind pairwise judge on `W19-A1` seeds, scored `6/12` (`50.0%`) and `0/4` on `HRLCC`. **`W20-R2 d_evg`** triggered on none of four runs overall and missed the observed failures on `HRLCC`, `CWFP`, and `MVCS`.
 
-**Restraint beats over-engineering under variance:** Single-seed noise on `n=4` is **`~0.07`** (`HRLCC` swung `0.6604` across `N0` seeds: `0.9818` vs `0.3214`). Only **blind paired `T1_snapshot` vs `T2_final` grading** (`W18-C2`, `W20`) prevented Turn-1 noise from falsely promoting zero-lift scaffolds.
+**Restraint beats over-engineering under variance:** Single-seed noise on `n=4` was **`~0.07`** (`HRLCC` swung `0.6604` across `N0` seeds: `0.9818` vs `0.3214`). **Paired `T1_snapshot` vs `T2_final` grading** (`W18-C2`, `W20-R4`) measured repair lift without conflating it with Turn-1 variance.
 
 ### 2.3 PE Workflow Walkthrough (`HRLCC`)
 
@@ -74,14 +74,14 @@ Egress Sidecar (1 host) ─> google-cloud/gemini-4-neon (OpenAI-compat HTTP)
 `[TBD: Figure 1 — Architecture Diagram & Cover Image]`
 
 - **Prefix-cache-stable loop (`harness/agent.py`, `model_rules.py`):** Append-only history, canonically sorted schemas/MCP lists, zero `cache_control` keys on Gemini, and `xhigh`/`max -> high` clamping. Local ACP cache hits: `W18-N0` weighted `90.2%`; `W20-R4 cc_evg` `90.7%` in Turn 1 and `94.8%` in Turn 2. Neither measured packaged Stage-2 caching.
-- **Lazy 144+ MCP pagination (`harness/tools.py`):** Two wrappers (`mcp_list_tools` sorted `offset`/`limit` pages `<30k` chars; `mcp_call_tool`) avoid inlining massive MCP catalogs.
+- **Lazy MCP discovery (`harness/tools.py`):** `mcp_list_tools` returns bounded, sorted pages; `mcp_call_tool` invokes discovered tools. The model never needs the full catalog upfront.
 - **Bounded gate & cancel:** `harness/gate_bridge.py` runs frozen `pre_exit_gate.py` read-only (`RLIMIT_AS` + ZIP caps, fail-open). On WebSocket `cancel`, `third_party/ple/taskbridge.py` gives the handler time to finish, cancels it if still active, and sends `done` with only `final_message` (handler reply, saved summary, or fallback). Token counts use separate `usage` frames. The evaluator allows `10 s`.
 
 ### `W21-0` Kit Conformance & Real-HTTP Wire Audit (`main @ 9551033`)
 
-Audited against `google-research/ple @ 5cf736f` in `plebench-serve` (`Python 3.12.13`, `openai==3.26.1`, `websockets==15.0.1`) at `₹0` (local mock HTTP + `--network none`):
-- **Official Kit (`kit validate`/`build`/`check --cancel-test`):** **PASS (`exit 0`)** across Arms **(D)** Default, **(S)** Surgical, and **(B)** All-3 PR-2 ON—`8/8` runnable stages (`submission.yaml`..`cancel`), egress sidecar (`15` allowed, `0` refused), `0` dirty files, `0` lingering containers.
-- **6/6 Real-HTTP Gemini Wire Checks PASS:** (1) verbatim `extra_content.google.thought_signature` replay on assistant messages and parallel `tool_calls` (Turns 1–3, `openai==3.26.1`); (2) schema sanitization; (3) `reasoning_effort="high"` with no `cache_control`; (4) `xhigh`/`max` clamped to `high`; (5) fault recovery (`429/500/503`, empty choices, malformed tool JSON); (6) WebSocket cancel: the mock audit observed `cancel -> done` in `0.002 s`, with partial `final_message` in `done` and usage reported separately. The audit also observed byte-stable prefixes, `tool_choice="none"` wrap-up, signature-preserving overflow elision, 144-tool MCP pagination, and fail-closed `length`/`content_filter`.
+The [mock-HTTP audit](../runs.md) used `google-research/ple @ 5cf736f` at `₹0`, without a live model:
+- **Official Kit (`kit validate`/`build`/`check --cancel-test`):** **PASS (`exit 0`)** in all three arms: **(D)** Default, **(S)** Surgical, **(B)** All-3 PR-2 ON.
+- **6/6 Gemini wire checks passed over real HTTP against the mock:** (1) verbatim `extra_content.google.thought_signature` replay for assistant messages and parallel `tool_calls` on `openai==3.26.1`; (2) schema sanitization; (3) `reasoning_effort="high"` without `cache_control`; (4) `xhigh`/`max` clamping; (5) fault recovery; (6) WebSocket cancellation: the mock observed `cancel -> done` in `0.002 s`, with partial `final_message` in `done` and usage reported separately.
 
 ---
 
@@ -92,10 +92,10 @@ The local Copilot CLI ACP driver compared `gemini-4-neon` (`W18-N0`) and `claude
 | Model | Scope | `DCSM` | `HRLCC` | `CWFP` | `MVCS` | 4-t Mean | 10-t Mean | Ref USD | Cache | Wall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`gemini-4-neon`** (`W18-N0`) | 10-t + 4-t | `1.0000` | `0.6654` | `0.3222` | `0.3392` | **`0.5817`** | **`0.5392`** | **`$5.19`** (`$5.91` 10-t) | `90.2%` | `1,879 s` |
-| **`claude-opus-5.5`** (`W19-A1`) | 4-t × 2 seeds | `1.0000` | `0.5393` | `0.3361` | `0.3645` | `0.5600` | `[TBD: W21-2, unmet]` | `$6.14` (`$6.57` CW) | `92.1%` | `1,812 s` |
+| **`claude-opus-5.5`** (`W19-A1`) | 4-t × 2 seeds | `1.0000` | `0.5393` | `0.3361` | `0.3645` | `0.5600` | — | `$6.14` | `92.1%` | `1,812 s` |
 | `gemini-4-hydrogen` (`W14`) | 10-t ref | `1.0000` | `0.3714` | `0.2444` | `0.3521` | `0.4920` | `0.2823` | `$2.95` eq. | — | — |
 
-Both models miss the same opaque gate IDs (`CWFP` `H03`/`H12`/`H17`, `MVCS` `H07`, `HRLCC` `H07`/`H14`), suggesting a shared bottleneck. Only on the four-task mean-score vs. reference-cost plane does Neon dominate Opus 5.5 (`+0.0217`, `-15.4%`); Opus was faster and scored higher on `CWFP` and `MVCS`. **`[TBD: W21-2]`** adds Neon `roof-deck-design` and `frame-extension-method` and targets full 29-task coverage; Opus 5.5 still lacks coverage for a full 29-task comparison.
+Shared misses included `CWFP` `H03`/`H12`/`H17`, `MVCS` `H07`, and `HRLCC` `H07`/`H14`, suggesting a shared bottleneck. Only on the four-task mean-score vs. reference-cost plane does Neon dominate Opus 5.5 (`+0.0217`, `-15.4%`); Opus was faster and scored higher on `CWFP` and `MVCS`. **`[TBD: W21-2]`** targets full 29-task coverage for both models.
 
 ---
 
@@ -109,10 +109,10 @@ Both models miss the same opaque gate IDs (`CWFP` `H03`/`H12`/`H17`, `MVCS` `H07
 | `W20-R2` (`d_evg`) | `gemini-4-neon` + det. gate | 4 core | `0.5780` | `$6.11` | `2,151 s` | Local ACP — **RETIRE** |
 | `W19-A1` (`Opus 5.5`) | `claude-opus-5.5` + `N0` | 4 core (8) | `0.5600` | `$6.14` | `1,812 s` | Local ACP — **KILL** |
 | `W19-B-T1D` / `W18-C2` (`fc3`) | `gemini-4-neon` + T1 / warm T2 | 4 core | `0.5538` / `0.4934` | `$6.76` / `$6.82` | `2,928` / `2,668 s` | Local ACP — **KILL** |
-| `W20-R4` (`cc_evg`) | `gemini-4-neon` + cold-`low` T2 | 4 core | `0.5142` | `$6.90` | `2,457 s` | Local ACP — **PIVOT** |
+| `W20-R4` (`cc_evg`) | `gemini-4-neon` + cold `low` verifier and T2 | 4 core | `0.5142` | `$6.90` | `2,457 s` | Local ACP — **PIVOT** |
 | `W19-C-Xhigh` (`xhigh`) | `gemini-4-neon` + `xhigh` | 4 core, Seed 1 | `0.5847` | `$10.50` | `3,406 s` | Local ACP — **KILL** |
-| *Public Ref (Dec 19, `ple-bench.com`)* | `Neon + hermes` | 29 dev / 85 | *`0.599` / `0.550`* | *`$13.01` / `$16.38`* | *`~71 min`* | *Organizer (not ours)* |
-| *Public Ref (Dec 19, `ple-bench.com`)* | `Neon + agy` / `claude-code` | 85 all | *`0.535` / `0.534`* | *`$9.69` / `$9.76`* | *`50 / 49 min`* | *Organizer (not ours)* |
+| *[BenchLM](https://ple-bench.com/leaderboard), Dec 19* | `Neon + hermes` | 29 dev / 85 all | *`0.599` / `0.550`* | *`$13.01` / `$16.38`* | *`~71 min`* | *Organizer (not ours)* |
+| *BenchLM, Dec 19* | `Neon + agy` / `claude-code` | 85 all | *`0.535` / `0.534`* | *`$9.69` / `$9.76`* | *`50 / 49 min`* | *Organizer (not ours)* |
 
 `[TBD: Figure 3 — Score-vs-Cost Pareto Frontier Plot]`
 
@@ -126,4 +126,4 @@ Output tokens drive **`53.3%`** of `W18-N0` cost, uncached input **`32.0%`**, ca
 2. **`artifacts/` Integrity (`W21-0`):** Historical `W18-N0` ACP deliverables were deleted post-grading; we **never** commit ACP outputs as Stage-1 `artifacts/` or forge `manifest.json` `harness.tree`. Our `W21-0` 1-task canary (`DCSM`) passed `kit artifacts` (`exit 0`, `accepted: true`); official final-commit `artifacts/` will be generated natively by `eval/run.py` running `serve.py`.
 3. **Pre-Freeze Milestones (by 2027-01-03):**
    - **`[TBD: W21-1 — Live Vertex Canary]`:** Verify live `thought_signature` replay, bare `{"type": "object"}` `mcp_call_tool.arguments` acceptance on a real MCP task, observed implicit cache rate, and `max_output_tokens=32_000` headroom.
-   - **`[TBD: W21-2 — Official 29/29 Dev Artifacts & Second-Model Coverage]`:** Run `eval/run.py` on all 29 dev tasks (`12 checks`, `3 checks-judge`, `14 rubric` with `final_message.md`) for our primary model (`gemini-4-neon`), complete the currently unmet remaining second-model coverage (`claude-opus-5-5`) needed for a full 29-task Criterion 3 comparison, pass `kit artifacts` (`<=512 MiB` / `10,000` files), watch Solar `nextcloud_browser` (`google-research/ple#14`), disclose `JUDGE_MODEL`, and freeze the final 40-char commit SHA.
+   - **`[TBD: W21-2 — Official 29/29 Dev Artifacts & Second-Model Coverage]`:** Run `eval/run.py` on all 29 dev tasks for `gemini-4-neon`, including confirmation-only `roof-deck-design` and `frame-extension-method`, and complete the currently unmet `claude-opus-5.5` coverage for Criterion 3. Pass `kit artifacts` within the [submission limits](competition-notes.md#2-what-we-must-submit), watch Solar `nextcloud_browser` ([google-research/ple#14](https://github.com/google-research/ple/issues/14)), disclose `JUDGE_MODEL`, and freeze the final 40-char commit SHA.
