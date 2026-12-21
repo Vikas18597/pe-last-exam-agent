@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 from typing import Any, Protocol
 
@@ -166,11 +167,13 @@ def _parse_retry_after(response: Any) -> float | None:
     if not headers:
         return None
     raw = headers.get("retry-after")
+    if raw is None:
+        raw = headers.get("Retry-After")
     if not raw:
         return None
     try:
         val = float(raw)
-        return val if val >= 0 else None
+        return val if math.isfinite(val) and val >= 0 else None
     except ValueError:
         return None
 
@@ -190,7 +193,7 @@ def _text_from_content(content: Any) -> str:
 class OpenAIModelClient:
     """Async OpenAI-compatible client talking through the PLE model proxy."""
 
-    def __init__(self, *, max_retries: int = 5, timeout: float = 1800.0):
+    def __init__(self, *, max_retries: int = 0, timeout: float = 1800.0):
         self._max_retries = max_retries
         self._timeout = timeout
         self._client: Any = None

@@ -258,6 +258,17 @@ From the [Guide][guide], the [Agents][agents] page and the
   [opt-in harness features](#opt-in-harness-features).
   Terminal model errors, incomplete output and blank final replies end with
   an explicit error.
+  `OpenAIModelClient` defaults to `max_retries=0` so `Agent._call_with_recovery`
+  is the sole retry owner ([model client](../harness/model_client.py);
+  [agent](../harness/agent.py)). Transient errors (`None`, `408`, `409`, `429`,
+  `5xx`) retry while remaining episode time exceeds the wrap-up reserve plus
+  a safety margin, clamping each sleep to the remaining budget and the 60 s
+  cap while honoring numeric `Retry-After` headers within that cap, and
+  logging `transient model error` on every retry. Non-transient statuses (such
+  as `400` and `402`) fail fast; wrap-up model calls and wrap-up retry sleeps
+  are bounded by the remaining episode time so the harness cannot overrun the
+  deadline. Optional `CC-EVG` cold verification remains a single fail-open
+  attempt without retries.
   By default, the frozen gate evaluates read-only workspace metadata and
   file bytes in a bounded server-side async worker subprocess without sending
   snapshots or final replies in container commands. Probes stay below the

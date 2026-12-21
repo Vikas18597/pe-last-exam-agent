@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-21 (Wave 21 Phase 1a v2).**
+**Last updated: 2026-12-21 (Wave 21 Phase 2 — W21-2 retry fix & W21-1 sync).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -16,9 +16,10 @@ Issues; each work item below becomes one Issue when it starts.
   shows `userHasEntered: true` (3 Dec).
 - **Entry:** Wave 20 PR-1 packages the Neon foundation; see
   [notes §6](competition-notes.md#6-the-harness-interface) for the runtime
-  contract and safety limits. The 14 Dec fake-model `kit check` covered
-  the earlier Hydrogen package, not this Neon revision. `artifacts/`
-  still await the first scored dev runs.
+  contract and safety limits. `W21-0-KitAudit` passed `kit check --cancel-test`
+  on the Neon revision across all three arms, and `W21-1` passed a live capped
+  `eval/run.py` + `kit artifacts` canary on `data-center-site-model` (`7712cca`);
+  final-commit `artifacts/` still await the official 29-task dev pass.
   Licence approval is recorded in [readiness](readiness.md#submission-release).
 - **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0` remains
   the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
@@ -37,22 +38,32 @@ Issues; each work item below becomes one Issue when it starts.
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
-- **Wave 21 Phase 1a v2:** The [live wire-format handshake](../runs.md#w21-1a-v2-live-wire-format-handshake)
-  supports keeping the existing wrap-up request. The
-  [Gemini usage accounting fix](competition-notes.md#gemini-usage-accounting)
-  is separate from the remaining scored-run gates.
+- **Wave 21 Phase 1 & Phase 2 (`W21-1` / `W21-2`):** The
+  [live wire-format handshake](../runs.md#w21-1a-v2-live-wire-format-handshake)
+  and [Gemini usage accounting fix](competition-notes.md#gemini-usage-accounting)
+  were followed by the `W21-1` live paid canary on `data-center-site-model`
+  at commit `7712cca` (CAPPED at the `$4.50` relay cap: `$4.52` metered,
+  `~$3.87` estimated actual; local practice score `1.000`, nonzero harness
+  exit, `15` turns, zero `stop` turns; `kit artifacts` accepted with
+  `harness=same`, `dev_set=same`, `edited=[]`; see [run log](../runs.md)).
+  `W21-1` exposed silent retries inside `openai.AsyncOpenAI` on two upstream
+  HTTP `503`s; **W21-2** disables SDK retries (`max_retries=0` default in
+  `OpenAIModelClient`) and makes `Agent._call_with_recovery` the single
+  deadline-aware, logged retry owner with deadline-bounded wrap-up calls and
+  single-attempt fail-open optional `CC-EVG` verification
+  ([notes §6](competition-notes.md#6-the-harness-interface)).
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
   [local ACP driver](../tools/acp/README.md). See also the
   [opt-in Stage-2 settings](competition-notes.md#opt-in-harness-features).
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
-  (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
-  about 2 GB memory by default; one dev slot needs 6 CPUs and 16.25 GB.
-  WSL 2 is not planned. The dev tools are being tested in a Linux toolbox
-  container on Docker Desktop, with nothing installed on Windows. Memory
-  and image storage still wait for `runtime-location`
-  ([readiness](readiness.md)).
+  (Hyper-V engine; `docker run hello-world` passed, 3 Dec). The `ple-practice`
+  Linux toolbox container on Docker Desktop (with `uv`, Harbor, and upstream
+  `ple` inside the container; nothing installed on Windows) ran
+  `W21-0-KitAudit` and the single-task `W21-1` canary. WSL 2 is not planned.
+  Full 6-CPU / 16.25 GB slot memory and 214-300 GB image storage still wait
+  for `runtime-location` ([readiness](readiness.md)).
 - **Open owner decisions:** `data-permission`, `runtime-location`,
   `model-access-budget`, `submission-release`. They block scored runs and
   the final submission, not the offline work below.
@@ -212,8 +223,12 @@ Section by section plan: [`writeup-outline.md`](writeup-outline.md).
 ## 7. Budget and resources
 
 **Default: $0 new spend.** No paid API calls without the repo owner's
-written approval (see [`AGENTS.md`](../AGENTS.md#non-negotiables)). No
-paid route is approved. Electricity and storage still have a cost.
+written approval (see [`AGENTS.md`](../AGENTS.md#non-negotiables)). A
+one-time prepaid Gemini API wallet of about USD 15.41 is used for serial
+capped verification canaries only (`W21-1` used about USD 3.87 estimated
+actual / USD 4.52 metered); about USD 11 remains and is held in reserve
+([readiness](readiness.md#model-access-budget)). Electricity and storage
+still have a cost.
 
 **Resource arithmetic (estimates, not promises).** One dev slot, run
 serially: 6 CPUs and 16.25 GB RAM. Images: about 10 GB of base images
@@ -472,3 +487,13 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-21: Wave 21 Phase 2 (`W21-2`) disabled hidden OpenAI SDK retries
+  (`OpenAIModelClient` defaults to `max_retries=0`), made
+  `Agent._call_with_recovery` the sole deadline-aware logged retry owner
+  with deadline-bounded wrap-up calls and single-attempt fail-open optional
+  `CC-EVG` verification, added offline mock-HTTP attempt-count tests, and
+  synced [`runs.md`](../runs.md), [`readiness.md`](readiness.md), and
+  [`competition-notes.md`](competition-notes.md) with the `W21-1` live
+  capped canary result (`7712cca`). Zero paid API calls; `submission.yaml`,
+  `REASONING_EFFORT`, request `timeout`, streaming mode, and frozen artifacts
+  remain unchanged.

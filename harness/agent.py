@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import hashlib
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -40,6 +41,8 @@ SYSTEM_PROMPT_SHA256 = (
 )
 
 RETRY_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
+MAX_RETRY_WAIT_SEC = 60.0
+RETRY_SAFETY_MARGIN_SEC = 5.0
 CONTEXT_FULL_RE = re.compile(
     r"context.{0,40}(length|limit|window|too long|exceed|overflow)"
     r"|prompt is too long"
@@ -422,6 +425,8 @@ class Agent:
         try:
             if verifier_deadline is not None and asyncio.get_running_loop().time() >= verifier_deadline:
                 raise TimeoutError()
+            # Optional cold verification stays single-attempt and fails open to
+            # INCONCLUSIVE so transient errors never burn solver budget or drop final.
             async with asyncio.timeout_at(verifier_deadline):
                 reply = await self._call_cancelable(cold_request, wrap_up=False)
         except (taskbridge.Cancelled, asyncio.CancelledError):
@@ -806,7 +811,7 @@ class Agent:
     async def _call_with_recovery(
         self, messages: list[dict[str, Any]], *, wrap_up: bool
     ) -> ModelReply:
-        waits = iter(RETRY_WAITS)
+        retry_count = 0
         applied_stage = 0
         first_attempt = True
         elision = self._elision
@@ -891,20 +896,53 @@ class Agent:
                     or status in (408, 409, 429)
                     or status >= 500
                 )
-                wait = next(waits, None)
-                if not retryable or wait is None:
+                if not retryable or not RETRY_WAITS:
                     await self.session.log(
                         f"model error (status={status}): stopping after retries"
                     )
                     raise
 
-                if exc.retry_after is not None:
-                    wait = min(max(wait, exc.retry_after), 60.0)
                 left = self.session.time_left()
-                if left is not None and left > self.settings.wrap_up_sec:
-                    wait = min(wait, max(0.5, left - self.settings.wrap_up_sec))
+                if left is None:
+                    if retry_count >= len(RETRY_WAITS):
+                        await self.session.log(
+                            f"model error (status={status}): stopping after retries"
+                        )
+                        raise
+                    base_wait = RETRY_WAITS[retry_count]
+                    retry_budget: float | None = None
+                elif wrap_up:
+                    retry_budget = left - RETRY_SAFETY_MARGIN_SEC
+                    if retry_count >= len(RETRY_WAITS) or retry_budget <= 0:
+                        await self.session.log(
+                            f"model error (status={status}): stopping after retries"
+                        )
+                        raise
+                    base_wait = RETRY_WAITS[retry_count]
+                else:
+                    retry_budget = left - (
+                        self.settings.wrap_up_sec + RETRY_SAFETY_MARGIN_SEC
+                    )
+                    if retry_budget <= 0:
+                        await self.session.log(
+                            f"model error (status={status}): stopping after retries"
+                        )
+                        raise
+                    base_wait = RETRY_WAITS[min(retry_count, len(RETRY_WAITS) - 1)]
+
+                wait = min(max(0.0, base_wait), MAX_RETRY_WAIT_SEC)
+                if (
+                    exc.retry_after is not None
+                    and math.isfinite(exc.retry_after)
+                    and exc.retry_after >= 0
+                ):
+                    wait = min(max(wait, exc.retry_after), MAX_RETRY_WAIT_SEC)
+                if retry_budget is not None:
+                    wait = min(wait, retry_budget)
+                retry_count += 1
                 await self.session.log(
-                    f"transient model error (status={status}); retrying in {wait:.1f}s"
+                    f"transient model error (status={status}); "
+                    f"retrying in {wait:.1f}s (attempt={retry_count})"
                 )
                 await _sleep_cancelable(self.session, wait)
 
@@ -914,14 +952,21 @@ class Agent:
         if self.session.cancelled.is_set():
             raise taskbridge.Cancelled()
 
+        left = self.session.time_left()
+        if left is None:
+            timeout: float | None = None
+        elif wrap_up:
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            timeout = left
+        else:
+            budget = left - self.settings.wrap_up_sec
+            if budget <= 0:
+                raise asyncio.TimeoutError()
+            timeout = budget
+
         call_task = asyncio.create_task(self.client.complete(request))
         cancel_task = asyncio.create_task(self.session.cancelled.wait())
-        left = self.session.time_left()
-        timeout = (
-            None
-            if left is None or wrap_up
-            else max(1.0, left - self.settings.wrap_up_sec)
-        )
         try:
             done, _ = await asyncio.wait(
                 {call_task, cancel_task},

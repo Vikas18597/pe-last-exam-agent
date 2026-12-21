@@ -5,16 +5,21 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 import unittest
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import AsyncMock, patch
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness.agent import make_handler
+from harness.agent import (
+    MAX_RETRY_WAIT_SEC,
+    RETRY_SAFETY_MARGIN_SEC,
+    make_handler,
+)
 from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge
-from harness.model_client import ModelError, Usage
+from harness.model_client import ModelError, OpenAIModelClient, Usage
 from harness.model_rules import build_request
 import taskbridge
 import websockets
@@ -485,6 +490,437 @@ class ProtocolAndErrorTests(unittest.TestCase):
             self.assertEqual(len(single.requests), 2)
 
         asyncio.run(scenario())
+
+
+def _ok_completion_payload(
+    content: str = "Done.",
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    finish_reason = "stop"
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
+    return {
+        "id": "offline-resp",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gemini-4-neon",
+        "choices": [
+            {
+                "index": 0,
+                "message": message,
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+        },
+    }
+
+
+class _FakeHTTPUpstream:
+    """Localhost HTTP/1.1 mock OpenAI upstream counting exact HTTP attempts."""
+
+    def __init__(self, responder: Callable[[int, dict[str, Any]], Any]):
+        self._responder = responder
+        self.attempts = 0
+        self.requests: list[dict[str, Any]] = []
+        self._server: asyncio.AbstractServer | None = None
+        self._handlers: set[asyncio.Task[Any]] = set()
+        self.base_url = ""
+
+    async def __aenter__(self) -> _FakeHTTPUpstream:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        self.base_url = f"http://127.0.0.1:{port}/v1"
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            self._server.close()
+            for task in list(self._handlers):
+                task.cancel()
+            if self._handlers:
+                await asyncio.gather(*self._handlers, return_exceptions=True)
+            await self._server.wait_closed()
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        current = asyncio.current_task()
+        if current is not None:
+            self._handlers.add(current)
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            header_lines = raw_head.decode("latin1").split("\r\n")
+            content_length = 0
+            for line in header_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        content_length = int(v.strip())
+            raw_body = await reader.readexactly(content_length) if content_length else b"{}"
+            body = json.loads(raw_body.decode("utf-8"))
+
+            self.attempts += 1
+            attempt_no = self.attempts
+            self.requests.append(body)
+
+            outcome = self._responder(attempt_no, body)
+            if asyncio.iscoroutine(outcome):
+                outcome = await outcome
+
+            if outcome == "drop":
+                return
+
+            status, payload, extra_headers = outcome
+            resp_bytes = (
+                payload.encode("utf-8")
+                if isinstance(payload, str)
+                else json.dumps(payload).encode("utf-8")
+            )
+            headers = {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(resp_bytes)),
+                "Connection": "close",
+            }
+            headers.update(extra_headers or {})
+            head = (
+                f"HTTP/1.1 {status} MOCK\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+                + "\r\n"
+            ).encode("latin1")
+            writer.write(head + resp_bytes)
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            pass
+        finally:
+            if current is not None:
+                self._handlers.discard(current)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_with_upstream(
+        self,
+        responder: Callable[[int, dict[str, Any]], Any],
+        *,
+        settings: Settings | None = None,
+        limits: dict[str, Any] | None = None,
+        client_kwargs: dict[str, Any] | None = None,
+        gate: PreExitGateBridge | None = None,
+    ) -> tuple[dict[str, Any], _FakeHTTPUpstream, MockEvaluator]:
+        async with _FakeHTTPUpstream(responder) as upstream:
+            env = {
+                "OPENAI_BASE_URL": upstream.base_url,
+                "OPENAI_API_KEY": "offline-test",
+            }
+            with patch.dict(os.environ, env, clear=True):
+                client = OpenAIModelClient(**(client_kwargs or {}))
+                if gate is None:
+                    gate = PreExitGateBridge()
+                    gate.snapshot = AsyncMock(return_value={})
+                    gate.inspect = AsyncMock(return_value=(True, [], "", {}))
+                server, ws_url = await _run_server(
+                    make_handler(client, settings or Settings(), gate_bridge=gate)
+                )
+                ev = MockEvaluator()
+                try:
+                    result = await ev.run_task(ws_url, "Complete task", limits=limits)
+                finally:
+                    server.close()
+                    await server.wait_closed()
+                    if client._client is not None:
+                        await client._client.close()
+                return result, upstream, ev
+
+    async def test_openai_model_client_defaults_to_zero_sdk_retries(self) -> None:
+        async with _FakeHTTPUpstream(
+            lambda _n, _body: (503, {"error": {"message": "high demand"}}, {})
+        ) as upstream:
+            env = {
+                "OPENAI_BASE_URL": upstream.base_url,
+                "OPENAI_API_KEY": "offline-test",
+            }
+            with patch.dict(os.environ, env, clear=True):
+                client = OpenAIModelClient()
+                try:
+                    sdk = client._get_client()
+                    self.assertEqual(sdk.max_retries, 0)
+                    req = build_request(
+                        "gemini-4-neon",
+                        [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+                        [],
+                        effort="high",
+                    )
+                    with self.assertRaises(ModelError) as ctx:
+                        await client.complete(req)
+                    self.assertEqual(ctx.exception.status, 503)
+                    self.assertEqual(upstream.attempts, 1)
+                finally:
+                    if client._client is not None:
+                        await client._client.close()
+
+    async def test_503_then_200_makes_exactly_two_http_attempts_and_logs_retry(self) -> None:
+        sleeps: list[float] = []
+
+        async def fake_sleep(_session: Any, seconds: float) -> None:
+            sleeps.append(seconds)
+
+        def responder(n: int, _body: dict[str, Any]):
+            if n == 1:
+                return (503, {"error": {"message": "overloaded"}}, {})
+            return (200, _ok_completion_payload("Recovered cleanly."), {})
+
+        with patch("harness.agent._sleep_cancelable", side_effect=fake_sleep):
+            result, upstream, ev = await self._run_with_upstream(responder)
+
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "Recovered cleanly.")
+        self.assertEqual(upstream.attempts, 2)
+        self.assertEqual(sleeps, [2.0])
+        retry_logs = [line for line in ev.logs if "transient model error" in line]
+        self.assertEqual(len(retry_logs), 1)
+        self.assertIn("status=503", retry_logs[0])
+        self.assertIn("retrying in 2.0s", retry_logs[0])
+        self.assertIn("attempt=1", retry_logs[0])
+
+    async def test_persistent_503_retries_until_deadline_reserve_without_overrun(self) -> None:
+        settings = Settings()
+        reserve_threshold = settings.wrap_up_sec + RETRY_SAFETY_MARGIN_SEC
+        clock = {"remaining": reserve_threshold + 555.0}
+        sleeps: list[float] = []
+
+        async def fake_sleep(_session: Any, seconds: float) -> None:
+            sleeps.append(seconds)
+            clock["remaining"] -= seconds
+
+        with (
+            patch.object(taskbridge.Session, "time_left", lambda _: clock["remaining"]),
+            patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
+        ):
+            result, upstream, ev = await self._run_with_upstream(
+                lambda _n, _body: (503, {"error": {"message": "outage"}}, {}),
+                settings=settings,
+            )
+
+        self.assertEqual(result["type"], "error")
+        self.assertEqual(
+            sleeps,
+            [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 13.0],
+        )
+        # 14 retries -> 15 exact HTTP attempts (past the old fixed 7-attempt cap).
+        self.assertEqual(upstream.attempts, 15)
+        self.assertAlmostEqual(clock["remaining"], reserve_threshold, places=6)
+        self.assertGreaterEqual(clock["remaining"], reserve_threshold)
+        retry_logs = [line for line in ev.logs if "transient model error" in line]
+        self.assertEqual(len(retry_logs), 14)
+        self.assertIn("attempt=14", retry_logs[-1])
+        self.assertIn("retrying in 13.0s", retry_logs[-1])
+
+    async def test_persistent_503_in_wrap_up_clamps_sleeps_and_stops_within_deadline(self) -> None:
+        clock = {"remaining": RETRY_SAFETY_MARGIN_SEC + 7.0}
+        sleeps: list[float] = []
+
+        async def fake_sleep(_session: Any, seconds: float) -> None:
+            sleeps.append(seconds)
+            clock["remaining"] -= seconds
+
+        with (
+            patch.object(taskbridge.Session, "time_left", lambda _: clock["remaining"]),
+            patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
+        ):
+            result, upstream, ev = await self._run_with_upstream(
+                lambda _n, _body: (503, {"error": {"message": "wrap-up outage"}}, {}),
+            )
+
+        self.assertEqual(result["type"], "error")
+        self.assertEqual(sleeps, [2.0, 4.0, 1.0])
+        self.assertEqual(upstream.attempts, 4)
+        self.assertAlmostEqual(clock["remaining"], RETRY_SAFETY_MARGIN_SEC, places=6)
+        retry_logs = [line for line in ev.logs if "transient model error" in line]
+        self.assertEqual(len(retry_logs), 3)
+
+    async def test_connection_error_and_timeout_retry_via_agent_loop(self) -> None:
+        for mode in ("connection_drop", "read_timeout"):
+            with self.subTest(mode=mode):
+                sleeps: list[float] = []
+
+                async def fake_sleep(_session: Any, seconds: float) -> None:
+                    sleeps.append(seconds)
+
+                async def responder(n: int, _body: dict[str, Any]):
+                    if n == 1:
+                        if mode == "connection_drop":
+                            return "drop"
+                        await asyncio.sleep(0.5)
+                    return (200, _ok_completion_payload(f"Recovered from {mode}."), {})
+
+                client_kwargs = {"timeout": 0.12} if mode == "read_timeout" else {}
+                with patch("harness.agent._sleep_cancelable", side_effect=fake_sleep):
+                    result, upstream, ev = await self._run_with_upstream(
+                        responder, client_kwargs=client_kwargs
+                    )
+
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], f"Recovered from {mode}.")
+                self.assertEqual(upstream.attempts, 2)
+                self.assertEqual(sleeps, [2.0])
+                retry_logs = [line for line in ev.logs if "transient model error" in line]
+                self.assertEqual(len(retry_logs), 1)
+                self.assertIn("status=None", retry_logs[0])
+                self.assertIn("attempt=1", retry_logs[0])
+
+    async def test_400_and_402_are_terminal_with_single_http_attempt(self) -> None:
+        for status, msg in ((400, "invalid request"), (402, "cap_reached")):
+            with self.subTest(status=status):
+                result, upstream, ev = await self._run_with_upstream(
+                    lambda _n, _body, s=status, m=msg: (s, {"error": {"message": m}}, {})
+                )
+                self.assertEqual(result["type"], "error")
+                self.assertEqual(upstream.attempts, 1)
+                self.assertFalse(any("transient model error" in line for line in ev.logs))
+
+    async def test_429_honors_retry_after_within_cap_and_remaining_time(self) -> None:
+        cases = [
+            ("within_cap", "17", None, 17.0),
+            ("above_cap", "120", None, MAX_RETRY_WAIT_SEC),
+            (
+                "clamped_by_deadline",
+                "45",
+                Settings().wrap_up_sec + RETRY_SAFETY_MARGIN_SEC + 12.0,
+                12.0,
+            ),
+        ]
+        for label, header_val, remaining, expected_wait in cases:
+            with self.subTest(case=label):
+                sleeps: list[float] = []
+
+                async def fake_sleep(_session: Any, seconds: float) -> None:
+                    sleeps.append(seconds)
+
+                def responder(n: int, _body: dict[str, Any], hdr: str = header_val):
+                    if n == 1:
+                        return (
+                            429,
+                            {"error": {"message": "rate limited"}},
+                            {"Retry-After": hdr},
+                        )
+                    return (200, _ok_completion_payload("After 429."), {})
+
+                time_patch = (
+                    patch.object(taskbridge.Session, "time_left", lambda _, r=remaining: r)
+                    if remaining is not None
+                    else patch.object(taskbridge.Session, "time_left", lambda _: None)
+                )
+                with (
+                    time_patch,
+                    patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
+                ):
+                    result, upstream, ev = await self._run_with_upstream(responder)
+
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(upstream.attempts, 2)
+                self.assertEqual(sleeps, [expected_wait])
+                retry_logs = [line for line in ev.logs if "transient model error" in line]
+                self.assertEqual(len(retry_logs), 1)
+                self.assertIn("status=429", retry_logs[0])
+                self.assertIn(f"retrying in {expected_wait:.1f}s", retry_logs[0])
+                self.assertIn("attempt=1", retry_logs[0])
+
+    async def test_wrap_up_call_is_bounded_by_remaining_episode_time(self) -> None:
+        async def slow_wrap_up(n: int, _body: dict[str, Any]):
+            if n == 1:
+                return (
+                    200,
+                    _ok_completion_payload(
+                        "Progress summary before wrap-up.",
+                        tool_calls=[
+                            {
+                                "id": "t1",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": '{"command":"true"}',
+                                },
+                            }
+                        ],
+                    ),
+                    {},
+                )
+            await asyncio.sleep(5.0)
+            return (200, _ok_completion_payload("Too late"), {})
+
+        turn_deadline = {"wrap_up_deadline": None}
+
+        def dynamic_time_left(_session: Any) -> float:
+            if turn_deadline["wrap_up_deadline"] is None:
+                return 600.0
+            return turn_deadline["wrap_up_deadline"] - time.monotonic()
+
+        real_exec = MockEvaluator._handle_exec
+
+        def exec_then_enter_wrap_up(ev_self: MockEvaluator, msg: dict[str, Any]) -> dict[str, Any]:
+            turn_deadline["wrap_up_deadline"] = time.monotonic() + 0.35
+            return real_exec(ev_self, msg)
+
+        t0 = time.monotonic()
+        with (
+            patch.object(taskbridge.Session, "time_left", dynamic_time_left),
+            patch.object(MockEvaluator, "_handle_exec", exec_then_enter_wrap_up),
+        ):
+            result, upstream, _ev = await self._run_with_upstream(slow_wrap_up)
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "Progress summary before wrap-up.")
+        self.assertEqual(upstream.attempts, 2)
+        self.assertLess(elapsed, 2.0)
+
+    async def test_optional_cold_verification_stays_single_attempt_and_fails_open(self) -> None:
+        def responder(n: int, _body: dict[str, Any]):
+            if n == 1:
+                return (200, _ok_completion_payload("Final deliverable ready."), {})
+            return (503, {"error": {"message": "cold verifier 503"}}, {})
+
+        gate = PreExitGateBridge()
+        gate.snapshot = AsyncMock(return_value={})
+        gate.inspect = AsyncMock(return_value=(True, [], "", {}))
+        gate.collect_cold_context = AsyncMock(
+            return_value={
+                "ok": True,
+                "inventory": ["/app/out.txt"],
+                "excerpts": {"/app/out.txt": "ok"},
+                "roots": ["/app"],
+            }
+        )
+        settings = Settings(enable_cc_evg=True)
+        result, upstream, ev = await self._run_with_upstream(
+            responder, settings=settings, gate=gate
+        )
+
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "Final deliverable ready.")
+        # 1 solver attempt + exactly 1 cold verifier attempt (no retries).
+        self.assertEqual(upstream.attempts, 2)
+        self.assertFalse(any("transient model error" in line for line in ev.logs))
+        self.assertTrue(
+            any(
+                "cc_evg:" in line
+                and "status=INCONCLUSIVE" in line
+                and "reason=verifier_model_error" in line
+                for line in ev.logs
+            ),
+            ev.logs,
+        )
 
 
 if __name__ == "__main__":
