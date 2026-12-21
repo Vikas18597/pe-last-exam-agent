@@ -729,7 +729,8 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(clock["remaining"], reserve_threshold - 122.0, places=6)
         self.assertGreater(clock["remaining"], 0.0)
         retry_logs = [line for line in ev.logs if "transient model error" in line]
-        self.assertEqual(len(retry_logs), 20)
+        self.assertEqual(len(retry_logs), upstream.attempts - 1)
+        self.assertIn("retrying in 13.0s (attempt=1)", retry_logs[13])
         self.assertEqual(
             len([line for line in ev.logs if "retry budget exhausted" in line]), 2
         )
@@ -765,8 +766,8 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         cases = [
             # (label, start remaining, log delay, expected sleeps, expected phases)
-            ("solver", settings.wrap_up_sec + 5.0 + 10.0, 9.0, [1.0], ["solver", "wrap_up"]),
-            ("wrap_up", 22.0, 6.0, [1.0], ["wrap_up", "wrap_up"]),
+            ("solver", settings.wrap_up_sec + 15.0, 7.0, [2.0, 1.0], ["solver", "solver", "wrap_up"]),
+            ("wrap_up", 22.0, 4.0, [2.0, 1.0], ["wrap_up"] * 3),
         ]
         real_log = taskbridge.Session.log
         for label, start, delay, expected_sleeps, expected_phases in cases:
@@ -780,7 +781,7 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     clock["remaining"] -= seconds
 
                 async def slow_log(session: Any, text: str, d: float = delay) -> None:
-                    if "transient model error" in text:
+                    if "transient model error" in text and "attempt=1)" in text:
                         clock["remaining"] -= d
                     await real_log(session, text)
 
@@ -788,7 +789,7 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     phases.append(
                         "wrap_up" if "Time is almost up" in json.dumps(body) else "solver"
                     )
-                    if n == 1:
+                    if n < 3:
                         return (503, {"error": {"message": "busy"}}, {})
                     return (200, _ok_completion_payload("Wrapped up."), {})
 
@@ -797,7 +798,7 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(taskbridge.Session, "log", slow_log),
                     patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
                 ):
-                    result, upstream, _ev = await self._run_with_upstream(
+                    result, upstream, ev = await self._run_with_upstream(
                         responder, settings=settings
                     )
 
@@ -805,7 +806,10 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["final_message"], "Wrapped up.")
                 self.assertEqual(sleeps, expected_sleeps)
                 self.assertEqual(phases, expected_phases)
-                self.assertEqual(upstream.attempts, 2)
+                self.assertEqual(upstream.attempts, 3)
+                self.assertEqual(
+                    sum("transient model error" in line for line in ev.logs), 2
+                )
 
     async def test_connection_error_and_timeout_retry_via_agent_loop(self) -> None:
         for mode in ("connection_drop", "read_timeout"):
@@ -855,12 +859,15 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             ("within_cap", "17", None, [17.0], 17.0, ["solver", "solver"]),
             ("above_cap", "120", None, [60.0], 60.0, ["solver", "solver"]),
+            ("not_finite", "nan", None, [2.0], 2.0, ["solver", "solver"]),
+            ("negative", "-10", None, [2.0], 2.0, ["solver", "solver"]),
+            ("not_numeric", "later", None, [2.0], 2.0, ["solver", "solver"]),
             (
                 "clamped_by_deadline",
                 "45",
                 solver_floor + 12.0,
                 [12.0, 33.0],
-                12.0,
+                45.0,
                 ["solver", "wrap_up"],
             ),
         ]
@@ -908,6 +915,69 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("status=429", retry_logs[0])
                 self.assertIn(f"retrying in {logged_wait:.1f}s", retry_logs[0])
                 self.assertIn("attempt=1", retry_logs[0])
+
+    async def test_carried_retry_after_rechecks_wrap_up_floor_after_sleep(self) -> None:
+        for overshoot in (0.0, 0.25):
+            with self.subTest(overshoot=overshoot):
+                settings = Settings(wrap_up_sec=20.0)
+                remaining = settings.wrap_up_sec + 5.0
+                sleeps = []
+                real_log = taskbridge.Session.log
+
+                async def delayed_log(session: Any, text: str) -> None:
+                    nonlocal remaining
+                    if "retry budget exhausted" in text and "status=429" in text:
+                        remaining = 20.0
+                    await real_log(session, text)
+
+                async def fake_sleep(_session: Any, seconds: float) -> None:
+                    nonlocal remaining
+                    sleeps.append(seconds)
+                    remaining -= seconds + overshoot
+
+                def responder(n: int, _body: dict[str, Any]):
+                    if n == 1:
+                        return (429, {"error": {"message": "rate limited"}}, {"Retry-After": "60"})
+                    return (200, _ok_completion_payload("Wrapped up."), {})
+
+                with (
+                    patch.object(taskbridge.Session, "time_left", lambda _: remaining),
+                    patch.object(taskbridge.Session, "log", delayed_log),
+                    patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
+                ):
+                    result, upstream, ev = await self._run_with_upstream(responder, settings=settings)
+
+                self.assertEqual(sleeps, [5.0])
+                self.assertEqual(upstream.attempts, 1 if overshoot else 2)
+                self.assertEqual(result["type"], "error" if overshoot else "done")
+                self.assertEqual(
+                    sum("transient model error" in line for line in ev.logs),
+                    0 if overshoot else 1,
+                )
+
+    async def test_default_repair_requires_fresh_final_after_retry_exhaustion(self) -> None:
+        settings = Settings()
+        remaining = 600.0
+        gate = PreExitGateBridge()
+        gate.snapshot = AsyncMock(return_value={})
+        gate.inspect = AsyncMock(return_value=(False, ["INVALID_JSON"], "Repair JSON.", {}))
+
+        def responder(n: int, _body: dict[str, Any]):
+            nonlocal remaining
+            if n == 1:
+                return (200, _ok_completion_payload("Rejected final."), {})
+            remaining = settings.wrap_up_sec + 5.0 if n == 2 else 14.0
+            return (503, {"error": {"message": "outage"}}, {})
+
+        with patch.object(taskbridge.Session, "time_left", lambda _: remaining):
+            result, upstream, ev = await self._run_with_upstream(
+                responder, settings=settings, gate=gate
+            )
+
+        self.assertEqual(upstream.attempts, 3)
+        self.assertEqual(result["type"], "error")
+        self.assertIn("ModelError: no final model output", result["message"])
+        self.assertEqual(sum("transient model error" in line for line in ev.logs), 1)
 
     async def test_wrap_up_call_is_bounded_by_remaining_episode_time(self) -> None:
         async def slow_wrap_up(n: int, _body: dict[str, Any]):

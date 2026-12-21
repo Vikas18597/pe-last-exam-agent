@@ -150,24 +150,20 @@ class ModelError(Exception):
         status: int | None,
         message: str,
         body: str = "",
-        retry_after: float | None = None,
+        retry_after: str | float | None = None,
     ):
         super().__init__(message)
         self.status = status
         self.body = body
-        self.retry_after = retry_after
+        self.retry_after = _normalize_retry_after(retry_after)
 
 
 class ModelClient(Protocol):
     async def complete(self, request: dict[str, Any]) -> ModelReply: ...
 
 
-def _parse_retry_after(response: Any) -> float | None:
-    headers = getattr(response, "headers", None)
-    if not headers:
-        return None
-    raw = headers.get("retry-after")
-    if not raw:
+def _normalize_retry_after(raw: str | float | None) -> float | None:
+    if raw is None:
         return None
     try:
         val = float(raw)
@@ -228,7 +224,7 @@ class OpenAIModelClient:
                 exc.status_code,
                 str(exc),
                 body=body,
-                retry_after=_parse_retry_after(getattr(exc, "response", None)),
+                retry_after=exc.response.headers.get("retry-after"),
             ) from exc
         except openai.APIError as exc:
             raise ModelError(None, str(exc)) from exc

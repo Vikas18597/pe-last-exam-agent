@@ -548,7 +548,7 @@ class ContextElisionTests(unittest.TestCase):
                 self.assertEqual(changed, expected)
 
     def test_reactive_400_context_overflow_recovers_across_stages_over_websocket(self) -> None:
-        async def scenario() -> None:
+        async def scenario(close_retry_window: bool) -> None:
             big_blob = "DATA-" + ("Z" * 2000)
             remaining = 1500.0
 
@@ -613,11 +613,32 @@ class ContextElisionTests(unittest.TestCase):
                         "timed_out": False,
                     }
                 )
-                with patch.object(taskbridge.Session, "time_left", lambda _: remaining):
+                real_log = taskbridge.Session.log
+
+                async def log(session, text):
+                    nonlocal remaining
+                    if close_retry_window and text.startswith("context_elision:"):
+                        remaining = 245.0
+                    await real_log(session, text)
+
+                with (
+                    patch.object(taskbridge.Session, "time_left", lambda _: remaining),
+                    patch.object(taskbridge.Session, "log", log),
+                ):
                     result = await ev.run_task(url, "Run 6 steps and survive overflow")
+                retry_logs = [line for line in ev.logs if "transient model error" in line]
+                if close_retry_window:
+                    self.assertEqual(result["type"], "error")
+                    self.assertIn("maximum context length exceeded", result["message"])
+                    self.assertEqual(len(client.requests), 7)
+                    self.assertEqual(retry_logs, [])
+                    return
+
                 self.assertEqual(result["type"], "done")
                 self.assertIn("Recovered cleanly", result["final_message"])
                 self.assertEqual(len(client.requests), 11)
+                self.assertEqual(len(retry_logs), 3)
+                self.assertTrue(all("status=400" in line for line in retry_logs))
 
                 # Logs record stages 1, 2, 3 with freed_chars > 0
                 elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]
@@ -661,7 +682,9 @@ class ContextElisionTests(unittest.TestCase):
                 server.close()
                 await server.wait_closed()
 
-        asyncio.run(scenario())
+        for close_retry_window in (False, True):
+            with self.subTest(close_retry_window=close_retry_window):
+                asyncio.run(scenario(close_retry_window))
 
     def test_unrecoverable_overflow_fails_closed_without_looping(self) -> None:
         async def scenario() -> None:

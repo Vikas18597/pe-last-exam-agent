@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-21 (Wave 21 Phase 2 — W21-2 retry fix & W21-1 sync).**
+**Last updated: 2026-12-22 (Wave 21 Phase 2 retry review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -489,6 +489,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-22: W21-2 review made retry logs track dispatches and checked the
+  live deadline on overflow replays and Retry-After handoffs. A refused
+  context-overflow replay stays terminal, and the default repair requires
+  a fresh final ([runtime contract](competition-notes.md#6-the-harness-interface)).
 - 2026-12-21: Wave 21 Phase 2 (`W21-2`) disabled hidden OpenAI SDK retries
   (`OpenAIModelClient` defaults to `max_retries=0`), made
   `Agent._call_with_recovery` the sole deadline-aware logged retry owner
