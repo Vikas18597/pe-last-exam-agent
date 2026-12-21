@@ -104,7 +104,7 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 - Individual MCP schemas as model-call tools: the model gets wrapper tools
   and discovers schemas through the [MCP catalog](docs/competition-notes.md#6-the-harness-interface).
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
-  (including optional workspace exports) and the [local practice/screen
+  (including the independent Turn-2 cap and optional workspace exports) and the [local practice/screen
   ledger](runs.md) are not part of the submission harness.
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)
   in the submission manifest.

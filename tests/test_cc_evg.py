@@ -1526,6 +1526,7 @@ exec(compile(script, '<container-check>', 'exec'),
         turn2_reply: str = "Repaired.",
         on_turn1=None,
         on_turn2=None,
+        on_solver_close=None,
         late_verifier_model: str | None = None,
         verifier_tool_call: bool = False,
         after_verification=None,
@@ -1748,6 +1749,8 @@ exec(compile(script, '<container-check>', 'exec'),
                             fh.write(json.dumps({"type": "tool.execution_start", "data": {}}) + "\n")
                 if not self._cold and not confirm_solver_shutdown:
                     return None
+                if on_solver_close is not None and not self._cold and not self._closed:
+                    on_solver_close(timeout_s)
                 if detailed_call_log is not None and not self._cold and not self._closed:
                     detailed_call_log.append("solver_closed")
                 self._closed = True
@@ -3313,7 +3316,7 @@ exec(source)
 
             def _t2_with_export_window():
                 (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
-                clock.monotonic.return_value = 3450.0
+                clock.monotonic.return_value = 3445.0
 
             with patch.object(acp_driver, "time", clock):
                 receipt, _prompts, _sessions = self._run_fake_acp_episode(
@@ -3413,22 +3416,22 @@ exec(source)
         )
 
         # Fail-closed CLI and Python API validation for invalid cap values
-        for bad_raw in ("0", "-10", "nan", "inf", "-inf"):
-            with self.subTest(cli_bad=bad_raw), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    acp_driver._parse_args([*base_argv, "--turn2-sub-deadline-cap-s", bad_raw])
-        for bad_val in (0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, "600"):
-            with self.subTest(api_bad=bad_val):
-                with self.assertRaises(ValueError):
-                    acp_driver.run_acp_episode(
-                        task_container="tc-1",
-                        workdir=".",
-                        turn1_prompt="x",
-                        mode="cc_evg",
-                        model="m1",
-                        effort="medium",
-                        turn2_sub_deadline_cap_s=bad_val,  # type: ignore[arg-type]
-                    )
+        for flag in ("--turn2-sub-deadline-cap-s", "--sub-deadline-cap-s"):
+            for bad_raw in ("0", "-10", "nan", "inf", "-inf"):
+                with self.subTest(flag=flag, cli_bad=bad_raw), redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit):
+                        acp_driver._parse_args([*base_argv, f"{flag}={bad_raw}"])
+                    self.assertIn(flag, stderr.getvalue().splitlines()[-1])
+                    self.assertIn("finite positive number", stderr.getvalue())
+        for param in ("turn2_sub_deadline_cap_s", "sub_deadline_cap_s"):
+            for bad_val in (0, -5.0, float("nan"), float("inf"), float("-inf"), True, "600"):
+                with self.subTest(param=param, api_bad=bad_val), patch.object(acp_driver, "ACPClient") as client:
+                    with self.assertRaisesRegex(ValueError, param):
+                        acp_driver.run_acp_episode(
+                            task_container="tc-1", workdir=".", turn1_prompt="x",
+                            mode="cc_evg", model="m1", effort="medium", **{param: bad_val},
+                        )
+                    client.assert_not_called()
 
         # CLI main() forwards --turn2-sub-deadline-cap-s
         with tempfile.TemporaryDirectory() as tmp:
@@ -3504,11 +3507,10 @@ exec(source)
                 self.assertEqual(receipt["turn2"]["sub_deadline_s"], expected_t2)
                 self.assertTrue(receipt["post_turn2"]["validated"])
 
-        # Post-repair reserve clamping (without and with T2 candidate export) and starvation refusal
-        for label, wall_cap, with_t2_export, expected_exec, expected_sub in (
-            ("clamped_without_t2_export", 600.0, False, True, 459),
-            ("clamped_with_t2_export", 600.0, True, True, 329),
-            ("refused_when_export_reserve_leaves_lt_1s", 200.0, True, False, None),
+        for label, wall_cap, with_t2_export, expected_exec in (
+            ("accept_after_full_checks", 600.0, False, True),
+            ("export_before_full_checks_and_rollback", 600.0, True, True),
+            ("refused_when_export_reserve_leaves_lt_1s", 200.0, True, False),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -3519,15 +3521,51 @@ exec(source)
                 t2_timeouts = []
                 clock = Mock(wraps=acp_driver.time)
                 clock.monotonic.return_value = 0.0
+                stages: list[str] = []
+                container_exec = self._container_exec(target)
+                read_events = acp_driver._read_session_events
+                export = self._fake_toolbox_exporter(fake_work)
 
                 def _t1():
                     (ws / "output").mkdir(exist_ok=True)
                     (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
 
                 def _t2():
-                    (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
+                    stages.append("prompt")
+                    clock.monotonic.return_value += t2_timeouts[-1] + (4 if with_t2_export else 0)
+                    result = 11 if with_t2_export else 42
+                    (ws / "output" / "result.json").write_bytes(f'{{"total": {result}}}\n'.encode())
 
-                with patch.object(acp_driver, "time", clock):
+                def close(timeout_s):
+                    stages.append("shutdown")
+                    clock.monotonic.return_value += timeout_s
+
+                def read(*args, **kwargs):
+                    if "shutdown" in stages:
+                        stages.append("attribution")
+                        clock.monotonic.return_value += 4
+                    return read_events(*args, **kwargs)
+
+                def run_check(*args, timeout_s=45, **kwargs):
+                    action = next(iter(args[3][4:5]), None)
+                    if "prompt" in stages and action in ("cc_evg_run", "d_evg", "rollback", "cleanup"):
+                        stages.append(action)
+                        self.assertEqual(timeout_s, 45 if action == "cc_evg_run" else 30)
+                        clock.monotonic.return_value += timeout_s
+                        cutoff = 540 if action in ("cc_evg_run", "d_evg") else wall_cap
+                        self.assertLessEqual(clock.monotonic.return_value, cutoff)
+                    return container_exec(*args, timeout_s=timeout_s, **kwargs)
+
+                def timed_export(*args, timeout_s, **kwargs):
+                    stages.append("export")
+                    clock.monotonic.return_value += timeout_s
+                    return export(*args, timeout_s=timeout_s, **kwargs)
+
+                with (
+                    patch.object(acp_driver, "time", clock),
+                    patch.object(acp_driver, "_read_session_events", side_effect=read),
+                    patch.object(self, "_container_exec", return_value=run_check),
+                ):
                     receipt, _prompts, _sessions = self._run_fake_acp_episode(
                         ws, target,
                         mode="cc_evg",
@@ -3536,6 +3574,7 @@ exec(source)
                         verifier_reply=_result_total_verifier_payload(42),
                         on_turn1=_t1,
                         on_turn2=_t2 if expected_exec else (lambda: self.fail("Turn 2 must be refused")),
+                        on_solver_close=close,
                         wall_clock_cap_s=wall_cap,
                         sub_deadline_cap_s=300.0,
                         turn2_sub_deadline_cap_s=600.0,
@@ -3543,16 +3582,28 @@ exec(source)
                         export_t2_candidate_archive=(
                             "/work/w20/exports/t2_reserve.tar.gz" if with_t2_export else None
                         ),
-                        toolbox_exec=self._fake_toolbox_exporter(fake_work) if with_t2_export else None,
+                        toolbox_exec=timed_export if with_t2_export else None,
                         turn2_timeouts=t2_timeouts,
                     )
                 self.assertEqual(receipt["turn2"]["turn2_sub_deadline_cap_s"], 600.0)
                 self.assertEqual(receipt["turn2"]["executed"], expected_exec)
-                self.assertEqual(receipt["turn2"]["sub_deadline_s"], expected_sub)
                 if expected_exec:
-                    self.assertEqual(t2_timeouts, [expected_sub])
-                    self.assertTrue(receipt["post_turn2"]["validated"])
+                    self.assertEqual(t2_timeouts, [receipt["turn2"]["sub_deadline_s"]])
+                    self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
+                    self.assertEqual(receipt["post_turn2"]["validated"], not with_t2_export)
+                    if with_t2_export:
+                        self.assertEqual(stages, [
+                            "prompt", "shutdown", "export", "attribution", "cc_evg_run", "d_evg",
+                            "rollback", "cleanup",
+                        ])
+                        self.assertTrue(receipt["t2_candidate_export"]["ok"])
+                        self.assertTrue(receipt["post_turn2"]["rollback_applied"])
+                    else:
+                        self.assertEqual(stages, ["prompt", "shutdown", "attribution", "cc_evg_run", "d_evg", "cleanup"])
+                    total = json.loads((ws / "output" / "result.json").read_text())["total"]
+                    self.assertEqual(total, 10 if with_t2_export else 42)
                 else:
+                    self.assertIsNone(receipt["turn2"]["sub_deadline_s"])
                     self.assertFalse(receipt["interlude"]["trigger_fired"])
                     self.assertEqual(receipt["interlude"]["trigger_reason"], "insufficient_verification_budget")
                     self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_verification_budget")

@@ -2577,6 +2577,10 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
             ("open_followup", [start, record], None, True, "cancelled", False, 1),
             ("closed_in_grace", [start, record, end], end_resp, True, "cancelled", False, 1),
             ("independent_proof", [start, own_usage, record], None, True, "cancelled", True, 2),
+            ("closed_with_untagged_record", [start, own_usage, record, end], end_resp, True, "cancelled", False, 2),
+            ("tail_after_untagged_record", [
+                start, own_usage, record, end, {"type": "assistant.turn_start", "data": {"turnId": "t3"}},
+            ], {"result": {"stopReason": "cancelled"}}, True, "cancelled", False, 2),
             ("completed_followup", [start, record, end], end_resp, True, "ok", True, 1),
         ):
             with self.subTest(label=label):
@@ -2587,6 +2591,62 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                 self.assertEqual(summary["served_models"], [model] if expected else [])
                 self.assertEqual(summary["usage_event_count"], usage_count)
                 self.assertEqual(summary["per_call_usage"][-1]["input_tokens"], 500)
+
+    def test_cancelled_terminal_shape_checks_models_and_ids_across_the_slice(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "13"}}
+        usage = {"type": "assistant.usage", "data": _usage(model=model, turnId="13")}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "13"}}
+        resp = {"result": {"stopReason": "cancelled"}}
+        for tail in ([], [{"type": "assistant.turn_start", "data": {"turnId": "14"}}]):
+            expected_id = "14" if tail else "13"
+            cases = [
+                ("clean", [], [], True),
+                ("foreign_selected_model", [{"type": "session.start", "data": {"selectedModel": "other"}}], [], False),
+                ("foreign_tool_baseline", [{"type": "session.tool_baseline", "data": {"model": "other"}}], [], False),
+                ("malformed_tool_baseline", [{"type": "session.tool_baseline", "data": {"model": None}}], [], False),
+                ("malformed_metrics", [], [
+                    {"type": "session.usage_record", "data": {"modelMetrics": {model: None}}},
+                ], False),
+                ("metrics_event_with_matching_id", [], [
+                    {"type": "session.usage_record", "data": {"turnId": expected_id, "modelMetrics": {model: {}}}},
+                ], not tail),
+            ]
+            for record in (
+                {"turnId": "wrong", "data": {"modelMetrics": {model: {}}}},
+                {"data": {"turnId": "wrong", "modelMetrics": {model: {}}}},
+                {"data": {"modelMetrics": {model: {}}, "usage": _usage(model=model, turnId="wrong")}},
+            ):
+                cases.append(("conflicting_metrics_id", [], [{"type": "session.usage_record", **record}], False))
+            for label, prefix, suffix, expected in cases:
+                for followup in (False, True):
+                    with self.subTest(label=label, tail=bool(tail), followup=followup, suffix=suffix):
+                        summary = driver._summarize_events_slice(
+                            [*prefix, start, usage, end, *tail, *suffix], resp, followup=followup,
+                            turn_status="cancelled", requested_model=model,
+                        )
+                        self.assertEqual(summary["served_models"], [model] if expected else [])
+
+    def test_cancelled_followup_allows_idless_empty_tail_after_user_boundary(self) -> None:
+        model = "gemini-4-neon"
+        turn1 = [
+            {"type": "assistant.turn_start", "data": {"turnId": "0"}},
+            {"type": "assistant.usage", "data": _usage(model=model, turnId="0")},
+            {"type": "assistant.turn_end", "data": {"turnId": "0"}},
+        ]
+        followup = [
+            {"type": "user.message", "data": {}},
+            *turn1,
+            {"type": "assistant.turn_start", "data": {}},
+        ]
+        turn1_resp = {"result": {"stopReason": "end_turn"}}
+        turn1_summary = driver._summarize_events_slice(turn1, turn1_resp, requested_model=model)
+        _, summary, _, _ = driver._summarize_followup(
+            turn1_summary, turn1, followup, followup, turn1_resp, {"result": {"stopReason": "cancelled"}},
+            turn2_status="cancelled", model=model, shutdown_confirmed=True,
+        )
+        self.assertEqual(summary["served_models"], [model])
+        self.assertEqual(summary["usage_event_count"], 1)
 
     def test_cancelled_turn_with_zero_usage_frames_fails_closed(self) -> None:
         model = "gemini-4-neon"

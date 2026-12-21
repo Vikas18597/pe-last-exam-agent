@@ -41,8 +41,8 @@ most one follow-up, require verified routing for Turn 1, and bound the follow-up
 by `--turn2-sub-deadline-cap-s` (falling back to `--sub-deadline-cap-s`, 300 s
 by default) and cancellation margin. In `cc_evg` mode, Turn 2 is also clamped
 by a post-repair reserve before rollback/cleanup so `cc_evg_after`, D-EVG
-reinspection, ACP shutdown, and any requested Turn-2 candidate export are not
-starved (`insufficient_verification_budget` if `< 1 s` remains). `receipt.turn2`
+reinspection, ACP shutdown, log attribution, and any requested Turn-2 candidate
+export are not starved (`insufficient_verification_budget` if `< 1 s` remains). `receipt.turn2`
 records both the configured `turn2_sub_deadline_cap_s` and the effective
 clamped `sub_deadline_s`. `verify`,
 `ic_w16_v`, `d_evg`, and `cc_evg` require at least 180 s of episode time left
@@ -276,9 +276,11 @@ closed frames with stop reason in `{"end_turn", "cancelled"}` and usage on the
 last frame, or (3) one or more completed verified closed frames followed by an
 interrupted zero-usage open tail with stop reason `"cancelled"`. For a
 cancelled Turn 2, the usage that proves the route must carry a matching turn
-ID. Untagged usage records may still count toward accounting but cannot prove
-that follow-up's route. Missing, ambiguous, malformed, or conflicting route
-evidence leaves the cancelled turn's `summary.served_models` empty.
+ID. Untagged token records inside a tagged frame prevent it from counting
+as a verified closed frame, even when they count toward accounting. An empty
+tail in an attributed slice need not carry an ID. Missing, ambiguous,
+malformed, or conflicting route evidence leaves the cancelled turn's
+`summary.served_models` empty.
 
 Copilot CLI 1.0.128+ may restart turn IDs (`"0"`, `"1"`, ...) for Turn 2. The
 driver uses the Turn-2 `user.message` as the prompt boundary. Before it, usage

@@ -443,8 +443,10 @@ library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off
    task prompts, solver text, or file excerpts.
 
 The [local ACP driver guide](../tools/acp/README.md#served-model-verification-chk-2)
-covers how resetting turn IDs are attributed and the optional pre-rollback
-Turn-2 candidate export.
+covers how resetting turn IDs are attributed and which cancelled terminal
+shapes can verify. Its [Turn-2 budget](../tools/acp/README.md#default-off-turn-2-posture)
+reserves time for log attribution and reinspection, including when a
+pre-rollback candidate export is requested.
 
 ### Deterministic extended verification (D-EVG)
 

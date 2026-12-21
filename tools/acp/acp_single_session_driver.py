@@ -77,6 +77,7 @@ _T1_EXPORT_TIMEOUT_S = 120.0
 _EXPORT_EXIT_RESERVE_S = 10.0
 _CONTAINER_CHECK_TIMEOUT_S = 30.0
 _CC_EVG_EXEC_OVERHEAD_S = 15.0
+_TURN2_ATTRIBUTION_RESERVE_S = 5.0
 _T1_EXPORT_PATH_RE = re.compile(r"/work(?:/[A-Za-z0-9._-]+)+")
 _T1_EXPORT_PUBLISHER_ERRORS = frozenset({
     "t1_export_invalid_container",
@@ -1601,8 +1602,8 @@ def _is_late_turn1_usage(ev: dict[str, Any] | None, turn1_ids: list[Any]) -> boo
         model_data = data.get("usage")
         if not isinstance(model_data, dict):
             return False
-        metrics = data.get("modelMetrics", {})
-        if not isinstance(metrics, dict) or any(not _is_valid_model_name(key) for key in metrics):
+        _, malformed = _scan_raw_event_models([ev], nested_session_usage_models=True)
+        if malformed:
             return False
     explicit_ids = _explicit_turn_ids(ev)
     models, malformed = _inspect_event_models(model_data, strict=True)
@@ -1819,6 +1820,8 @@ def _inspect_event_models(data: dict[str, Any], *, strict: bool) -> tuple[set[st
 
 def _scan_raw_event_models(
     events: Sequence[dict[str, Any] | None],
+    *,
+    nested_session_usage_models: bool = False,
 ) -> tuple[set[str], bool]:
     """Scan every raw ACP event for model identifiers or malformed route evidence.
 
@@ -1850,17 +1853,18 @@ def _scan_raw_event_models(
             nested if kind == "session.usage_record" and isinstance(usage, dict) else None
         )
         for record in (ev, data, nested):
-            names, invalid = _inspect_event_models(record, strict=True)
-            observed.update(names)
-            malformed |= invalid or (record is required_model and not names)
-            for key in ("selectedModel", "newModel", "previousModel"):
-                if key not in record or (key == "previousModel" and record[key] is None):
-                    continue
-                name = record[key]
-                if _is_valid_model_name(name):
-                    observed.add(name)
-                else:
-                    malformed = True
+            if not (nested_session_usage_models and kind == "session.usage_record" and record is not nested):
+                names, invalid = _inspect_event_models(record, strict=True)
+                observed.update(names)
+                malformed |= invalid or (record is required_model and not names)
+                for key in ("selectedModel", "newModel", "previousModel"):
+                    if key not in record or (key == "previousModel" and record[key] is None):
+                        continue
+                    name = record[key]
+                    if _is_valid_model_name(name):
+                        observed.add(name)
+                    else:
+                        malformed = True
             if "modelMetrics" in record:
                 metrics = record["modelMetrics"]
                 if not isinstance(metrics, dict):
@@ -1931,6 +1935,7 @@ def _summarize_events_slice(
 ) -> dict[str, Any]:
     """Extract raw per-turn served models, token/cache usage, tool calls, and Python execution flag."""
     is_cancelled = turn_status == "cancelled"
+    stop_reason = _stop_reason(acp_resp) if is_cancelled else None
     models: set[str] = set()
     record_models: set[str] = set()
     unframed_models: set[str] = set()
@@ -1943,10 +1948,12 @@ def _summarize_events_slice(
     unattributed_frames = 0
     last_frame_has_usage = False
     unverified_usage_observed = False
+    unbound_usage_outside_frame = False
     malformed_evidence_observed = False
     turn_id = None
     frame_has_usage = False
     frame_saw_usage_event = False
+    frame_has_unbound_usage = False
     frame_has_model = False
     per_call_usage: list[dict[str, Any]] = []
     tool_call_count = 0
@@ -1963,20 +1970,29 @@ def _summarize_events_slice(
 
         if (
             etype in ("assistant.turn_start", "assistant.turn_end", *_USAGE_EVENT_TYPES)
-            or (followup and etype == "assistant.message")
+            or ((followup or is_cancelled) and etype == "assistant.message")
         ) and not _valid_turn_evidence(ev):
             malformed_evidence_observed = True
             complete = route_complete = False
             continue
-        if strict_route and etype in (
-            "assistant.turn_start", "assistant.usage", "assistant.turn_end", "session.usage_record",
-        ):
+        turn_event = etype in ("assistant.turn_start", "assistant.turn_end", *_USAGE_EVENT_TYPES)
+        ids = _explicit_turn_ids(ev) if turn_event or (is_cancelled and etype == "assistant.message") else []
+        if ((strict_route or is_cancelled) and turn_event) or (is_cancelled and etype == "assistant.message"):
             expected_turn_id = data.get("turnId") if etype == "assistant.turn_start" else turn_id
-            malformed_evidence_observed |= any(value != expected_turn_id for value in _explicit_turn_ids(ev))
+            malformed_evidence_observed |= any(value != expected_turn_id for value in ids)
+        if is_cancelled and etype in _USAGE_EVENT_TYPES:
+            if active:
+                frame_saw_usage_event = True
+            if (etype == "assistant.usage" or isinstance(u_obj, dict)) and not ids:
+                if active:
+                    frame_has_unbound_usage |= turn_id is not None
+                else:
+                    unbound_usage_outside_frame |= not (
+                        etype == "session.usage_record" and closed and stop_reason == "end_turn"
+                    )
         if etype in ("assistant.turn_start", "assistant.usage", "assistant.turn_end"):
-            ev_models, ev_malformed = _inspect_event_models(data, strict=is_cancelled)
+            ev_models, _ = _inspect_event_models(data, strict=False)
             models |= ev_models
-            malformed_evidence_observed |= ev_malformed
         if etype == "assistant.turn_start":
             malformed_evidence_observed |= strict_route and active
             complete = complete and not active
@@ -1985,15 +2001,14 @@ def _summarize_events_slice(
             turn_id = data.get("turnId")
             frame_has_usage = False
             frame_saw_usage_event = False
+            frame_has_unbound_usage = False
             last_frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
             malformed_evidence_observed |= strict_route and not active and (
                 etype == "assistant.turn_end" or not closed
             )
-            if etype == "assistant.usage" and active:
-                frame_saw_usage_event = True
-            event_turn_id = data.get("turnId")
+            event_turn_id = next(iter(ids), None) if is_cancelled else data.get("turnId")
             conflicting_id = event_turn_id not in (None, turn_id)
             if (
                 not active
@@ -2010,20 +2025,18 @@ def _summarize_events_slice(
                 complete = False
                 unverified_usage_observed = True
                 continue
-            route_conflict = is_cancelled and conflicting_id
             frame_has_model = frame_has_model or bool(ev_models)
             if etype == "assistant.turn_end":
-                route_complete = route_complete and not route_conflict
                 complete = complete and frame_has_usage
                 unattributed_frames += not frame_has_model
                 closed_frames += 1
-                if not route_conflict and frame_has_usage and last_frame_has_usage and frame_has_model:
+                if frame_has_usage and last_frame_has_usage and frame_has_model and not frame_has_unbound_usage:
                     completed_verified_frames += 1
                 active = False
                 closed = True
                 continue
-            last_frame_has_usage |= not route_conflict
-            unverified_usage_observed |= route_conflict or not ev_models
+            last_frame_has_usage = True
+            unverified_usage_observed |= not ev_models
             usage = telemetry.normalize_usage_payload(data)
             if usage is None or any(value is None for key, value in usage.items() if key != "total_tokens"):
                 complete = False
@@ -2037,17 +2050,10 @@ def _summarize_events_slice(
             metrics = data.get("modelMetrics")
             if isinstance(metrics, dict):
                 record_models |= {key for key in metrics if isinstance(key, str) and key}
-                if is_cancelled and any(not _is_valid_model_name(key) for key in metrics):
-                    malformed_evidence_observed = True
-            elif is_cancelled and "modelMetrics" in data:
-                malformed_evidence_observed = True
             if isinstance(u_obj, dict):
-                if active:
-                    frame_saw_usage_event = True
-                u_models, u_malformed = _inspect_event_models(u_obj, strict=is_cancelled)
+                u_models, _ = _inspect_event_models(u_obj, strict=False)
                 models |= u_models
-                malformed_evidence_observed |= u_malformed
-                event_turn_ids = (data.get("turnId"), u_obj.get("turnId"))
+                event_turn_ids = ids if is_cancelled else (data.get("turnId"), u_obj.get("turnId"))
                 conflicting_id = any(value not in (None, turn_id) for value in event_turn_ids)
                 unverified_usage_observed |= not u_models
                 if not active or conflicting_id or (followup and turn_id is None):
@@ -2071,11 +2077,6 @@ def _summarize_events_slice(
                     "call_index": len(per_call_usage) + 1,
                     **usage,
                 })
-            elif is_cancelled and ("usage" in data or not isinstance(metrics, dict)):
-                malformed_evidence_observed = True
-        elif is_cancelled and etype == "assistant.message" and active:
-            if any(value not in (None, turn_id) for value in _explicit_turn_ids(ev)):
-                malformed_evidence_observed = True
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -2085,7 +2086,7 @@ def _summarize_events_slice(
 
     models |= record_models
     if is_cancelled:
-        stop_reason = _stop_reason(acp_resp)
+        models, raw_malformed = _scan_raw_event_models(events, nested_session_usage_models=True)
         valid_open_with_usage = (
             active
             and last_frame_has_usage
@@ -2103,16 +2104,16 @@ def _summarize_events_slice(
             and stop_reason == "cancelled"
             and completed_verified_frames >= 1
             and not frame_saw_usage_event
-            and (not followup or turn_id is not None)
         )
         route_attributed = (
             shutdown_confirmed
             and route_complete
             and closed_frames == completed_verified_frames
-            and (valid_open_with_usage or valid_closed or valid_open_tail)
+            and (valid_open_with_usage or (not unbound_usage_outside_frame and (valid_closed or valid_open_tail)))
             and not unverified_usage_observed
             and unattributed_frames == 0
             and not malformed_evidence_observed
+            and not raw_malformed
             and _is_valid_model_name(requested_model)
             and models == {requested_model}
         )
@@ -2175,7 +2176,9 @@ def _summarize_followup(
         )
     unassigned_route_ok = True
     if unassigned_usage:
-        models, malformed = _scan_raw_event_models(unassigned_usage)
+        models, malformed = _scan_raw_event_models(
+            unassigned_usage, nested_session_usage_models=turn2_status == "cancelled",
+        )
         unassigned_route_ok = (
             not malformed and not (models - {model})
             and all(_valid_turn_evidence(ev) for ev in unassigned_usage)
@@ -2315,16 +2318,11 @@ def _validate_positive_finite_float(name: str, value: Any) -> float:
 
 def _positive_finite_float_arg(raw: str) -> float:
     try:
-        numeric = float(raw)
+        return _validate_positive_finite_float("cap", float(raw))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
             f"must be a finite positive number, got {raw!r}"
         ) from exc
-    if not math.isfinite(numeric) or numeric <= 0:
-        raise argparse.ArgumentTypeError(
-            f"must be a finite positive number, got {raw!r}"
-        )
-    return numeric
 
 
 def run_acp_episode(
@@ -2495,9 +2493,8 @@ def _run_acp_episode(
             f"(expected one of {VALID_VERIFIER_EFFORTS})"
         )
     effective_turn2_cap_s = (
-        float(sub_deadline_cap_s)
-        if turn2_sub_deadline_cap_s is None
-        else _validate_positive_finite_float(
+        _validate_positive_finite_float("sub_deadline_cap_s", sub_deadline_cap_s)
+        if turn2_sub_deadline_cap_s is None else _validate_positive_finite_float(
             "turn2_sub_deadline_cap_s", turn2_sub_deadline_cap_s
         )
     )
@@ -2653,18 +2650,21 @@ def _run_acp_episode(
             else None
         )
 
-        def capture_t2_candidate(*, post_check_deadline: float | None = None) -> bool:
+        post_repair_deadline = min(cc_deadline, t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S)
+        post_repair_reserve_s = (
+            _TURN2_ATTRIBUTION_RESERVE_S + cc_evg.DEFAULT_SCRIPT_TIMEOUT_S
+            + _CC_EVG_EXEC_OVERHEAD_S + _CONTAINER_CHECK_TIMEOUT_S
+        )
+
+        def capture_t2_candidate(*, before_post_checks: bool = False) -> None:
             nonlocal t2_candidate_export
             if t2_candidate_export is None or t2_candidate_export["error"] != "acp_shutdown_unconfirmed":
-                return False
+                return
             assert validated_t2_export_path is not None
-            export_deadline = cleanup_deadline = t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S
-            if post_check_deadline is not None and turn2_status == "ok":
+            export_deadline = t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S
+            if before_post_checks and turn2_status == "ok":
                 if cc_evg_mode:
-                    export_deadline = min(post_check_deadline, cleanup_deadline) - (
-                        cc_evg.DEFAULT_SCRIPT_TIMEOUT_S + _CC_EVG_EXEC_OVERHEAD_S
-                        + _CONTAINER_CHECK_TIMEOUT_S
-                    )
+                    export_deadline = post_repair_deadline - post_repair_reserve_s
                 else:
                     export_deadline -= (1 if d_evg_mode else 2) * _CONTAINER_CHECK_TIMEOUT_S
             export_timeout = min(
@@ -2673,7 +2673,7 @@ def _run_acp_episode(
             )
             if export_timeout <= _EXPORT_EXIT_RESERVE_S:
                 t2_candidate_export["error"] = "t2_export_insufficient_budget"
-                return False
+                return
             try:
                 exported = export_turn1_workspace_archive(
                     toolbox, task_container, workdir, validated_t2_export_path,
@@ -2688,7 +2688,6 @@ def _run_acp_episode(
                 }
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 t2_candidate_export["error"] = "t2_export_unexpected_error"
-            return True
 
         interlude_readiness: dict[str, Any] = {}
         interlude_manifest: dict[str, Any] = {}
@@ -3003,15 +3002,10 @@ def _run_acp_episode(
                     trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
                     remaining = min(effective_turn2_cap_s, time_left - cancel_margin_s)
                     if cc_evg_mode:
-                        post_repair_deadline = min(
-                            cc_deadline, t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S,
-                        )
                         after_verifier_reserve_s = (
                             1.0  # cancel_grace_s
                             + 5.0  # ACP client.close timeout
-                            + cc_evg.DEFAULT_SCRIPT_TIMEOUT_S
-                            + _CC_EVG_EXEC_OVERHEAD_S
-                            + _CONTAINER_CHECK_TIMEOUT_S  # after_d_evg check
+                            + post_repair_reserve_s
                             + (
                                 _T1_EXPORT_TIMEOUT_S + _EXPORT_EXIT_RESERVE_S
                                 if validated_t2_export_path is not None
@@ -3050,9 +3044,8 @@ def _run_acp_episode(
                             client.close(timeout_s=min(5, cc_deadline - time.monotonic()))
                             if cc_evg_mode else client.close()
                         ) is not None
-                        post_check_deadline = cc_deadline
-                        if shutdown_confirmed and capture_t2_candidate(post_check_deadline=cc_deadline):
-                            post_check_deadline = min(cc_deadline, t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S)
+                        if shutdown_confirmed:
+                            capture_t2_candidate(before_post_checks=True)
                         reply_error = None
                         if shutdown_confirmed:
                             followup_events = _read_session_events(cop_home, session_id)
@@ -3089,7 +3082,7 @@ def _run_acp_episode(
                                     host_backup=host_backup,
                                     script=cc_evg_frozen_script,
                                     checklist=cc_evg_frozen_checklist,
-                                    deadline=post_check_deadline,
+                                    deadline=post_repair_deadline - _CONTAINER_CHECK_TIMEOUT_S,
                                 )
                                 if cc_evg_after["status"] in ("PASS", "FAIL"):
                                     after_d_evg = run_container_d_evg(
@@ -3097,7 +3090,7 @@ def _run_acp_episode(
                                         final_reply="\n".join((turn1_reply, turn2_reply)),
                                         protected_inputs=protected_inputs,
                                         expected_generation=cc_evg_after["workspace_generation"],
-                                        deadline=post_check_deadline,
+                                        deadline=post_repair_deadline,
                                     )
                                 cc_evg_verdict = cc_evg.compare_cc_evg_repair(
                                     cc_evg_before,
@@ -3499,7 +3492,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out-receipt", default=None)
     ap.add_argument("--export-t1-archive", default=None)
     ap.add_argument("--export-t2-candidate-archive", default=None)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.turn2_sub_deadline_cap_s is None:
+        try:
+            _validate_positive_finite_float("--sub-deadline-cap-s", args.sub_deadline_cap_s)
+        except ValueError as exc:
+            ap.error(str(exc))
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

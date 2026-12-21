@@ -1026,17 +1026,10 @@ def format_cc_evg_receipt(
         f"item_{i}" for i, item in enumerate(results[:MAX_CHECKLIST_ITEMS], 1)
         if item.get("passed") is False
     ]
-    safe_reason = reason if isinstance(reason, str) and reason in _RECEIPT_REASONS else "unknown"
-    safe_before_reason = (
-        None
-        if before_reason is None
-        else (before_reason if isinstance(before_reason, str) and before_reason in _RECEIPT_REASONS else "unknown")
-    )
-    safe_after_reason = (
-        None
-        if after_reason is None
-        else (after_reason if isinstance(after_reason, str) and after_reason in _RECEIPT_REASONS else "unknown")
-    )
+
+    def safe_reason(value: str) -> str:
+        return value if isinstance(value, str) and value in _RECEIPT_REASONS else "unknown"
+
     safe_status = status if status in ("PASS", "FAIL", "INCONCLUSIVE", "SKIPPED") else "INCONCLUSIVE"
     safe_after_status = (
         after_status
@@ -1047,9 +1040,9 @@ def format_cc_evg_receipt(
 
     return {
         "status": safe_status,
-        "reason": safe_reason,
-        "before_reason": safe_before_reason,
-        "after_reason": safe_after_reason,
+        "reason": safe_reason(reason),
+        "before_reason": safe_reason(before_reason) if before_reason is not None else None,
+        "after_reason": safe_reason(after_reason) if after_reason is not None else None,
         "checklist_count": int(checklist_count),
         "passed_count": int(passed_count),
         "failed_count": int(failed_count),
