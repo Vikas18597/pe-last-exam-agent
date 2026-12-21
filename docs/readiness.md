@@ -1,6 +1,6 @@
 # Readiness checklist
 
-**Last updated: 2026-12-15.** One row per gate between us and a scored
+**Last updated: 2026-12-21.** One row per gate between us and a scored
 dev run or a valid submission. It replaces the old plan's "Phase 0" and
 "Questions for the captain". Plan steps are in [`plan.md`](plan.md);
 facts and sources in [`competition-notes.md`](competition-notes.md).
@@ -59,10 +59,10 @@ alone is not enough.
 
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
-| $0 cash cap in force | **confirmed** | Standing rule: no paid calls without written approval ([`AGENTS.md`](../AGENTS.md#non-negotiables)). No paid route is approved | Any paid option |
+| $0 cash cap in force | **confirmed** | Standing rule: no paid calls without written approval ([`AGENTS.md`](../AGENTS.md#non-negotiables)). The [synthetic handshake](../runs.md#w21-1a-v2-live-wire-format-handshake) does not establish approval for paid dev runs | Any paid option |
 | Copilot additional-usage budget at $0, stopping at the limit | **unknown** | Owner confirmation needed ([notes §11.3](competition-notes.md#113-models-prices-and-allowances)) | Practice tests that use Copilot credits |
 | A lawful dev model endpoint the repo owner may use | **held** | Owner confirmation needed. Copilot is not a proven PLE endpoint (notes §11) | Item 3 |
-| Endpoint speaks OpenAI Chat Completions with tool calls, streamed and not streamed | **unknown** | Not tested ([notes §9](competition-notes.md#using-a-model-of-our-own-local-runs-only)) | Item 3 |
+| Endpoint speaks OpenAI Chat Completions with tool calls, streamed and not streamed | **unknown** | [Synthetic Gemini handshake](../runs.md#w21-1a-v2-live-wire-format-handshake) covered the non-streamed wrap-up shape, not both modes through a dev endpoint | Item 3 |
 | Harness reaches only the one model host, through the evaluator proxy | **unknown** | Not tested; the proxy and cancel checks are part of the slot setup ([notes §6](competition-notes.md#6-the-harness-interface)) | Item 3 |
 | Remaining included allowance known and the $0 cap enforceable | **held** | Owner confirmation needed. Without it, make no call | Item 3 and every later run |
 

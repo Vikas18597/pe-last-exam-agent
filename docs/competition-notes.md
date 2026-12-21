@@ -310,6 +310,21 @@ From the [Guide][guide], the [Agents][agents] page and the
 For tooling outside the submission, see the
 [local ACP practice driver](../tools/acp/README.md).
 
+### Gemini usage accounting
+
+The [Wave 21 Phase 1a v2 handshake](../runs.md#w21-1a-v2-live-wire-format-handshake)
+observed that Google's OpenAI-compatible Gemini endpoint omits
+`completion_tokens_details.reasoning_tokens` while including hidden reasoning
+tokens in `total_tokens`, but not in `completion_tokens`.
+The [usage parser](../harness/model_client.py) counts a positive
+`total_tokens - prompt_tokens - completion_tokens` remainder as output usage
+only when all three explicit Chat Completions counters are nonnegative
+integers and neither `completion_tokens_details.reasoning_tokens` nor
+`output_tokens_details.reasoning_tokens` is present with a non-null value.
+The [agent](../harness/agent.py) uses the original completion count for its
+context-elision estimate, so inferred reasoning tokens affect usage reporting
+without inflating the estimated replay size.
+
 ### Opt-in harness features
 
 In addition to `MODEL_NAME` and `REASONING_EFFORT`,

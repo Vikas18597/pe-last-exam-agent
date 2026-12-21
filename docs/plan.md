@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-21 (Wave 20 PR-8 ACP driver).**
+**Last updated: 2026-12-21 (Wave 21 Phase 1a v2).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -10,7 +10,7 @@ live in [`readiness.md`](readiness.md). The Writeup plan lives in
 do, in what order, and what it costs. The to-do list itself is GitHub
 Issues; each work item below becomes one Issue when it starts.
 
-## Status (20 Dec 2026)
+## Status (21 Dec 2026)
 
 - **Joined:** the repo owner has entered the competition. The Kaggle CLI
   shows `userHasEntered: true` (3 Dec).
@@ -37,6 +37,10 @@ Issues; each work item below becomes one Issue when it starts.
   See the [calendar](#4-calendar) for the separate code and submission freezes.
 - **Offline CI:** automation is configured; setup and commands are in the
   [README](../README.md#how-to-run-things).
+- **Wave 21 Phase 1a v2:** The [live wire-format handshake](../runs.md#w21-1a-v2-live-wire-format-handshake)
+  supports keeping the existing wrap-up request. The
+  [Gemini usage accounting fix](competition-notes.md#gemini-usage-accounting)
+  is separate from the remaining scored-run gates.
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
@@ -465,3 +469,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 20 PR-8 updated cancelled-turn route proof, repair
   budgeting, and CC-EVG receipt diagnostics. See the
   [local ACP driver guide](../tools/acp/README.md).
+- 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
+  added offline signature replay coverage. See the
+  [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).

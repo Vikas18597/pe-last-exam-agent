@@ -67,11 +67,7 @@ def parse_usage(raw: Any) -> Usage:
     (`cache_read_input_tokens`, `cache_creation_input_tokens`) schemas, whether
     represented as SDK Pydantic objects or plain dicts.
 
-    When a provider omits `completion_tokens_details.reasoning_tokens` (and
-    `output_tokens_details.reasoning_tokens`) but includes hidden reasoning
-    tokens in `total_tokens` (as Google's OpenAI-compatible Gemini endpoint
-    does), any positive `total_tokens - prompt_tokens - completion_tokens`
-    remainder is added to `output_tokens` for accurate cost/telemetry tracking.
+    Output usage may include hidden reasoning that is not replayed as context.
     """
     usage, _ = _parse_usage(raw)
     return usage
