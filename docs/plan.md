@@ -465,3 +465,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   No readiness gate or submission default changed.
 - 2026-12-21: Wave 20 PR-8 review tightened cancelled-frame evidence and
   reserved log attribution time at both Turn-2 and candidate-export admission.
+- 2026-12-21: Wave 20 PR-8 review kept late Turn-1 replies out of cancelled
+  Turn-2 proof, rejected ambiguous frames and foreign unassigned models, and
+  applied the Turn-1 export deadline extension to post-repair checks.

@@ -3485,6 +3485,74 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertEqual(telemetry["turn_2_delta_total_tokens"], 230)
                     self.assertTrue(receipt["post_turn2"]["rollback_applied"])
 
+    def test_cancelled_followup_partition_preserves_turn_ownership(self) -> None:
+        model = "gemini-4-neon"
+        end_resp = {"result": {"stopReason": "end_turn"}}
+        cancel_resp = {"result": {"stopReason": "cancelled"}}
+
+        def frame(turn_id: str) -> list[dict]:
+            return [
+                {"type": "assistant.turn_start", "data": {"turnId": turn_id}},
+                {"type": "assistant.usage", "data": _usage(
+                    turnId=turn_id, model=model, inputTokens=100, outputTokens=20,
+                )},
+                {"type": "assistant.turn_end", "data": {"turnId": turn_id}},
+            ]
+
+        turn1 = frame("0")
+        turn1_summary = driver._summarize_events_slice(turn1, end_resp, requested_model=model)
+        late_usage = turn1[1]
+        late_reply = {"type": "assistant.message", "turnId": "0", "data": {"content": "Done."}}
+        boundary = {"type": "user.message", "data": {"content": "Repair."}}
+        frame2 = frame("1")
+
+        def summarize(events):
+            t1, t2, _, unassigned_ok = driver._summarize_followup(
+                turn1_summary, turn1, events, events, end_resp, cancel_resp,
+                turn2_status="cancelled", model=model, shutdown_confirmed=True,
+            )
+            self.assertEqual(t1["served_models"], [model])
+            self.assertEqual(t1["usage_event_count"], 2)
+            return t2, unassigned_ok
+
+        for shape, events in (
+            ("open_with_usage", frame2[:2]),
+            ("closed", frame2),
+            ("empty_tail", [*frame2, {"type": "assistant.turn_start", "data": {"turnId": "2"}}]),
+        ):
+            for prompt in ([], [boundary]):
+                with self.subTest(shape=shape, explicit_boundary=bool(prompt)):
+                    summary, unassigned_ok = summarize([late_usage, late_reply, *prompt, *events])
+                    self.assertTrue(unassigned_ok)
+                    self.assertTrue(summary["route_verified"])
+                    self.assertEqual(summary["usage_event_count"], 1)
+                    summary, _ = summarize([late_usage, *prompt, events[0], late_reply, *events[1:]])
+                    self.assertFalse(summary["route_verified"])
+
+        for reused in (turn1[:1], turn1):
+            for tail in ([], [{"type": "assistant.turn_start", "data": {"turnId": "2"}}]):
+                with self.subTest(reused_frame_closed=len(reused) == 3, open_tail=bool(tail)):
+                    events = [*reused, *frame2, *tail]
+                    _, summary, _, _ = driver._summarize_followup(
+                        turn1_summary, turn1, events, events,
+                        end_resp, cancel_resp, turn2_status="cancelled", model=model,
+                        shutdown_confirmed=True,
+                    )
+                    self.assertFalse(summary["route_verified"])
+
+        for key in ("model", "modelId", "selectedModel", "newModel", "previousModel"):
+            for envelope in ("event", "data"):
+                with self.subTest(key=key, envelope=envelope):
+                    metrics = {"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}
+                    if envelope == "event":
+                        metrics[key] = "foreign-model"
+                    else:
+                        metrics["data"][key] = "foreign-model"
+                    summary, unassigned_ok = summarize([late_usage, metrics, boundary, *frame2])
+                    self.assertTrue(summary["route_verified"])
+                    self.assertEqual(summary["usage_event_count"], 1)
+                    self.assertFalse(unassigned_ok)
+
     def test_pr8_hrlcc_cancelled_turn2_chk2_attribution_and_negative_controls(self) -> None:
         model = "gemini-4-neon"
         cancel_resp = {"result": {"stopReason": "cancelled"}}

@@ -444,9 +444,11 @@ library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off
 
 The [local ACP driver guide](../tools/acp/README.md#served-model-verification-chk-2)
 covers how resetting turn IDs are attributed and which cancelled terminal
-shapes can verify. Its [Turn-2 budget](../tools/acp/README.md#default-off-turn-2-posture)
+shapes can verify without ambiguous frames or foreign unassigned models.
+Its [Turn-2 budget](../tools/acp/README.md#default-off-turn-2-posture)
 reserves time for log attribution and reinspection, including when a
-pre-rollback candidate export is requested.
+pre-rollback candidate export is requested. The cutoff reflects any
+[Turn-1 export extension](../tools/acp/README.md#immutable-turn-1-workspace-export---export-t1-archive).
 
 ### Deterministic extended verification (D-EVG)
 

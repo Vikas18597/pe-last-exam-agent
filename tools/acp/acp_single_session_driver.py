@@ -1643,6 +1643,14 @@ def _valid_turn_evidence(event: dict[str, Any]) -> bool:
     return all(isinstance(value, str) and value.strip() and value == ids[0] for value in ids)
 
 
+def _is_late_turn1_reply(ev: dict[str, Any], turn1_ids: list[Any]) -> bool:
+    return (
+        ev.get("type") == "assistant.message"
+        and _valid_turn_evidence(ev)
+        and any(turn_id in turn1_ids for turn_id in _explicit_turn_ids(ev))
+    )
+
+
 def _d_evg_followup_reply(
     turn1_events: list[dict[str, Any] | None],
     route_events: list[dict[str, Any] | None],
@@ -1733,16 +1741,18 @@ def _attribute_late_turn1_usage(
             return [], [], []
         late_usage: list[dict[str, Any] | None] = []
         followup_events: list[dict[str, Any] | None] = []
-        unassigned_usage: list[dict[str, Any]] = []
+        excluded_events: list[dict[str, Any]] = []
         for ev in route_events[:boundary]:
             if _is_late_turn1_usage(ev, turn1_ids):
                 late_usage.append(ev)
-            elif isinstance(ev, dict) and ev.get("type") in _USAGE_EVENT_TYPES:
-                unassigned_usage.append(ev)
+            elif isinstance(ev, dict) and (
+                ev.get("type") in _USAGE_EVENT_TYPES or _is_late_turn1_reply(ev, turn1_ids)
+            ):
+                excluded_events.append(ev)
             else:
                 followup_events.append(ev)
         followup_events.extend(route_events[boundary:])
-        return late_usage, followup_events, unassigned_usage
+        return late_usage, followup_events, excluded_events
 
     reused_ids = {
         turn_id for turn_id in _turn_start_ids(route_events)
@@ -1751,8 +1761,8 @@ def _attribute_late_turn1_usage(
     distinct_turn1_ids = [turn_id for turn_id in turn1_ids if turn_id not in reused_ids]
     late_usage = []
     followup_events = []
-    ambiguous_events: list[dict[str, Any]] = []
-    active: Any = None
+    excluded_events = []
+    active_frame: dict[str, Any] | None = None
     for ev in route_events:
         if _is_late_turn1_usage(ev, distinct_turn1_ids):
             late_usage.append(ev)
@@ -1762,18 +1772,18 @@ def _attribute_late_turn1_usage(
             followup_events.append(ev)
             continue
         if ev.get("type") == "assistant.turn_start":
-            active = data.get("turnId")
-        frame_id = active
+            active_frame = data
+        frame_id = active_frame.get("turnId") if active_frame is not None else None
         if ev.get("type") == "assistant.turn_end":
-            active = None
-        if any(
+            active_frame = None
+        if (active_frame is None and _is_late_turn1_reply(ev, distinct_turn1_ids)) or any(
             isinstance(turn_id, str) and turn_id in reused_ids
             for turn_id in (frame_id, *_explicit_turn_ids(ev))
         ):
-            ambiguous_events.append(ev)
+            excluded_events.append(ev)
         else:
             followup_events.append(ev)
-    return late_usage, followup_events, ambiguous_events
+    return late_usage, followup_events, excluded_events
 
 
 def _with_late_turn1_usage(
@@ -2153,7 +2163,7 @@ def _summarize_followup(
     shutdown_confirmed: bool,
 ) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
     events = route_events or legacy_events or []
-    late_usage, turn2_events, unassigned_usage = _attribute_late_turn1_usage(
+    late_usage, turn2_events, excluded_events = _attribute_late_turn1_usage(
         turn1_events, events,
     )
     if shutdown_confirmed:
@@ -2163,25 +2173,28 @@ def _summarize_followup(
             turn1_summary = _summarize_events_slice(
                 _with_late_turn1_usage(turn1_events, late_usage), turn1_resp, requested_model=model,
             )
+    cancelled = turn2_status == "cancelled"
+    if cancelled and any(
+        ev.get("type") in ("assistant.turn_start", "assistant.turn_end") for ev in excluded_events
+    ):
+        turn2_events = []
     turn2_summary = _summarize_events_slice(
         turn2_events, turn2_resp, followup=True, turn_status=turn2_status,
         requested_model=model, shutdown_confirmed=shutdown_confirmed and bool(route_events),
     )
     legacy_turn2_summary = turn2_summary
-    if turn2_status == "cancelled":
+    if cancelled:
         has_boundary = any(isinstance(ev, dict) and ev.get("type") == "user.message" for ev in events)
         legacy_turn2_summary = _summarize_events_slice(
             turn2_events if has_boundary else legacy_events or [],
             turn2_resp, followup=True, requested_model=model,
         )
     unassigned_route_ok = True
-    if unassigned_usage:
-        models, malformed = _scan_raw_event_models(
-            unassigned_usage, nested_session_usage_models=turn2_status == "cancelled",
-        )
+    if excluded_events:
+        models, malformed = _scan_raw_event_models(excluded_events)
         unassigned_route_ok = (
             not malformed and not (models - {model})
-            and all(_valid_turn_evidence(ev) for ev in unassigned_usage)
+            and all(_valid_turn_evidence(ev) for ev in excluded_events)
         )
     legacy_verified = (
         shutdown_confirmed and legacy_events is not None
@@ -2650,7 +2663,6 @@ def _run_acp_episode(
             else None
         )
 
-        post_repair_deadline = min(cc_deadline, t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S)
         post_repair_reserve_s = (
             _TURN2_ATTRIBUTION_RESERVE_S + cc_evg.DEFAULT_SCRIPT_TIMEOUT_S
             + _CC_EVG_EXEC_OVERHEAD_S + _CONTAINER_CHECK_TIMEOUT_S
@@ -2813,6 +2825,7 @@ def _run_acp_episode(
                     )
                     turn1_verified = turn1_summary["route_verified"]
 
+            post_repair_deadline = min(cc_deadline, t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S)
             turn1_reply = _assistant_summary(turn1_events) if turn1_verified and full_workspace_mode else ""
             if t1_export_failed:
                 trigger_bool = False

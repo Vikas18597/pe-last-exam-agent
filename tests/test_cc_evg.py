@@ -3507,10 +3507,11 @@ exec(source)
                 self.assertEqual(receipt["turn2"]["sub_deadline_s"], expected_t2)
                 self.assertTrue(receipt["post_turn2"]["validated"])
 
-        for label, wall_cap, with_t2_export, expected_exec in (
-            ("accept_after_full_checks", 600.0, False, True),
-            ("export_before_full_checks_and_rollback", 600.0, True, True),
-            ("refused_when_export_reserve_leaves_lt_1s", 200.0, True, False),
+        for label, wall_cap, with_t1_export, with_t2_export, expected_exec in (
+            ("accept_after_full_checks", 600.0, False, False, True),
+            ("export_before_full_checks_and_rollback", 600.0, False, True, True),
+            ("turn1_export_extends_all_post_repair_cutoffs", 330.0, True, True, True),
+            ("refused_when_export_reserve_leaves_lt_1s", 200.0, False, True, False),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -3527,6 +3528,8 @@ exec(source)
                 export = self._fake_toolbox_exporter(fake_work)
 
                 def _t1():
+                    if with_t1_export:
+                        clock.monotonic.return_value += 15
                     (ws / "output").mkdir(exist_ok=True)
                     (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
 
@@ -3552,11 +3555,16 @@ exec(source)
                         stages.append(action)
                         self.assertEqual(timeout_s, 45 if action == "cc_evg_run" else 30)
                         clock.monotonic.return_value += timeout_s
-                        cutoff = 540 if action in ("cc_evg_run", "d_evg") else wall_cap
+                        cutoff = wall_cap + (45 if with_t1_export else 0)
+                        if action in ("cc_evg_run", "d_evg"):
+                            cutoff -= 60
                         self.assertLessEqual(clock.monotonic.return_value, cutoff)
                     return container_exec(*args, timeout_s=timeout_s, **kwargs)
 
                 def timed_export(*args, timeout_s, **kwargs):
+                    if json.loads(kwargs["stdin_text"])["archive_path"].endswith("/t1_reserve.tar.gz"):
+                        clock.monotonic.return_value += 45
+                        return export(*args, timeout_s=timeout_s, **kwargs)
                     stages.append("export")
                     clock.monotonic.return_value += timeout_s
                     return export(*args, timeout_s=timeout_s, **kwargs)
@@ -3579,6 +3587,7 @@ exec(source)
                         sub_deadline_cap_s=300.0,
                         turn2_sub_deadline_cap_s=600.0,
                         cancel_margin_s=60.0,
+                        export_t1_archive="/work/w20/exports/t1_reserve.tar.gz" if with_t1_export else None,
                         export_t2_candidate_archive=(
                             "/work/w20/exports/t2_reserve.tar.gz" if with_t2_export else None
                         ),
@@ -3589,6 +3598,9 @@ exec(source)
                 self.assertEqual(receipt["turn2"]["executed"], expected_exec)
                 if expected_exec:
                     self.assertEqual(t2_timeouts, [receipt["turn2"]["sub_deadline_s"]])
+                    if with_t1_export:
+                        self.assertTrue(receipt["t1_export"]["ok"])
+                        self.assertEqual(t2_timeouts, [39])
                     self.assertEqual(receipt["interlude"]["snapshot_cleanup"], "removed")
                     self.assertEqual(receipt["post_turn2"]["validated"], not with_t2_export)
                     if with_t2_export:
