@@ -14,7 +14,7 @@ The local Copilot CLI ACP driver (`W18-N0`) measured the frozen **`N0` control**
 - **10-task `checks` slice:** **`0.5392`** at **`$5.91/task`** (`1.91x` Wave 14 `gemini-4-hydrogen` `0.2823`; `90.2%` weighted cache hit; `0` OOMs).
 - **4-task multi-seed core slice (`DCSM`, `HRLCC`, `CWFP`, `MVCS`):** **`0.5817`** at **`$5.19/task`** (`1,879 s` mean wall time).
 
-**Core finding:** No intervention earned promotion over frozen `N0`: six controlled falsifications, a blind pairwise judge (`50.0%` accuracy), and a deterministic audit (`0/4` triggers overall). The **Hard-Gate Cliff** persisted: cheaper `W18-B2` (`-5.7%`) scored lower; other reported cost increases ranged from `+11.3%` to `+102.2%`.
+**Core finding:** No intervention earned promotion over frozen `N0`: six screens, a blind pairwise judge (`50.0%` accuracy), and a deterministic audit (`0/4` triggers overall). The **Hard-Gate Cliff** persisted: cheaper `W18-B2` (`-5.7%`) scored lower; other reported cost increases ranged from `+11.3%` to `+102.2%`.
 
 ---
 
@@ -29,7 +29,7 @@ Deterministic PLE `checks` tasks follow a steep binary-gated reward verified to 
 *(multi-subcase tasks aggregate subcase feasibility into `hard_pass_rate` and `mean_objective`; deterministic rubric-only tasks like `data-center-site-model` (`DCSM`) weight `(1.0, 0.0, 0.0)` with `mean_p` equal to that score and `valid = 1.0`).*
 
 Forensics across 21+ non-holdout runs isolate two regimes:
-- **Turn-1 `N0` already saturates `mean_p`:** `0.8439` mean across 10 `W18-N0` tasks (`HRLCC 0.96–0.98`, `MVCS 0.87–0.96`, `CWFP 0.81–0.86`). File formatting and most standalone checks already pass.
+- **Turn-1 `N0` already saturates `mean_p`:** In the 10-task `W18-N0` cohort, the mean was `0.8439` (`HRLCC 0.96–0.98`, `MVCS 0.87–0.96`, `CWFP 0.81–0.86`). File formatting and most standalone checks already pass.
 - **The remaining `0.60` hard-pass + objective reward (`0.30 * hard_pass_rate + 0.30 * mean_objective`) sits behind binary hard gates:**
   - `HRLCC`: hard gates `H07` and `H14` distinguish three runs (`0.3857`, `0.6929`, `0.9818`) spanning `0.5961`.
   - `CWFP`: hard gates `H03`, `H12`, and `H17` remained unmet (`hard_pass_rate = 0.0`) across tested arms.
@@ -47,7 +47,7 @@ All six local ACP experiments enforced frozen `CHK-1` hashes, `CHK-2` model pinn
 | 2 | `W18-B2` (`fc4_v2`) | Turn-2 input-grounded register-accuracy gate | `SDS, WDS, MVCS, DCSM` (4) | `0.4833` vs `0.4878` (`-0.0045`) | `$4.63` (`-5.7%`) | **KILL** | Local improvements did not clear the hard gates or improve overall reward. |
 | 3 | `W18-C2` (`fc3`) | Warm-cache Turn-2 executable re-derivation (`paired`) | `HRLCC, DCSM, CWFP, MVCS` (4) | `0.4934 -> 0.4934` (`+0.0000`) | `$6.82` (`HRLCC` T2 `$1.32`) | **KILL** | **Warm-cache assumption echo:** Turn 2 encoded the same Turn-1 shortcuts in its self-checks without improving verifier outcomes. |
 | 4 | `W19-B-T1D` (`t1d`) | `+71`-word Turn-1 verification checklist prompt | `HRLCC, DCSM, CWFP, MVCS` (8) | `0.5538` vs `0.5817` (`-0.0279`) | `$6.76` (`+30.2%`) | **KILL** | No hard-gate breakthrough. Open-ended rework raised wall time `+55.8%` and timed out `MVCS s2` (`5401 s`, `$13.21`). |
-| 5 | `W19-C-Xhigh` (`xhigh`) | Native reasoning effort `high -> xhigh` | `HRLCC, DCSM, CWFP, MVCS` (4) | `0.5847` vs `0.5817` (`+0.0030`) | `$10.50` (`+102.2%`) | **KILL** | `582k` thought tokens did not clear the recurring cliff gates. Cost doubled (`CWFP $17.18`), latency rose `+81.2%`, and `CWFP` timed out (`5397 s`). |
+| 5 | `W19-C-Xhigh` (`xhigh`) | Native reasoning effort `high -> xhigh` | `HRLCC, DCSM, CWFP, MVCS` (4) | Seed 1 `0.5847` vs historical multi-seed `N0` `0.5817` (`+0.0030`, unpaired) | `$10.50` (`+102.2%`) | **KILL** | `582k` thought tokens did not clear the recurring cliff gates. Cost doubled (`CWFP $17.18`), latency rose `+81.2%`, and `CWFP` timed out (`5397 s`). |
 | 6 | `W20-R4` (`cc_evg`, `9551033`) | Cold `low` executable verifier + same-session Turn-2 repair (`600 s` cap, `paired`) | `HRLCC, DCSM, CWFP, MVCS` (4) | `0.5142 -> 0.5142` (`+0.0000`) | `$6.90` (`1.329x N0`) | **PIVOT** | **Dual failure:** (a) Turn 2 inspected `HRLCC` (`272 s`) and `CWFP` (`108 s`), made no edits, and exited voluntarily with `5–8 min` unused; (b) the cold `low` verifier flagged `DCSM` (`1.0000`, `+$0.74` overhead) and missed `MVCS` (`0.3349`). |
 
 **`W19-B-Dlite`**, a blind pairwise judge on `W19-A1` seeds, scored `6/12` (`50.0%`) and `0/4` on `HRLCC`. **`W20-R2 d_evg`** triggered on none of four runs overall and missed the observed failures on `HRLCC`, `CWFP`, and `MVCS`.
@@ -56,7 +56,7 @@ All six local ACP experiments enforced frozen `CHK-1` hashes, `CHK-2` model pinn
 
 ### 2.3 PE Workflow Walkthrough (`HRLCC`)
 
-A licensed engineer audits operating bounds, builds a first-principles model, verifies coupled margins, and compiles consistent deliverables. On `HRLCC`, `N0` scored highly on standalone checks (`mean_p = 0.964–0.982`), yet `H14` was unmet at `0.6929`. `W18-C2-a1` cleared `H07` and `H14` in Turn 1 (`hard_pass_rate = 1.0`, `mean_objective = 0.993`), reaching **`0.9818` (`+0.2889` vs `0.6929`)** on the unchanged harness. This favors Turn-1 quantitative verification over post-hoc self-critique.
+A licensed engineer audits operating bounds, builds a first-principles model, verifies coupled margins, and compiles consistent deliverables. On `HRLCC`, `H14` was unmet in the `0.6929` run. In `W18-C2-a1`, unchanged `N0` cleared `H07` and `H14` in Turn 1 (`hard_pass_rate = 1.0`, `mean_objective = 0.993`), reaching **`0.9818` (`+0.2889` vs `0.6929`)**. At `valid = 1`, these rounded figures imply `mean_p ≈ 0.960` for this run. This favors Turn-1 quantitative verification over post-hoc self-critique.
 
 ---
 
@@ -73,7 +73,7 @@ Egress Sidecar (1 host) ─> google-cloud/gemini-4-neon (OpenAI-compat HTTP)
 
 `[TBD: Figure 1 — Architecture Diagram & Cover Image]`
 
-- **Prefix-cache-stable loop (`harness/agent.py`, `model_rules.py`):** Append-only history, canonically sorted schemas/MCP lists, zero `cache_control` keys on Gemini (`90.2%` weighted cache hit on `W18-N0`; `94.8%` in Turn 2), and `xhigh`/`max -> high` clamping.
+- **Prefix-cache-stable loop (`harness/agent.py`, `model_rules.py`):** Append-only history, canonically sorted schemas/MCP lists, zero `cache_control` keys on Gemini, and `xhigh`/`max -> high` clamping. Local ACP cache hits: `W18-N0` weighted `90.2%`; `W20-R4 cc_evg` `90.7%` in Turn 1 and `94.8%` in Turn 2. Neither measured packaged Stage-2 caching.
 - **Lazy 144+ MCP pagination (`harness/tools.py`):** Two wrappers (`mcp_list_tools` sorted `offset`/`limit` pages `<30k` chars; `mcp_call_tool`) avoid inlining massive MCP catalogs.
 - **Bounded gate & cancel:** `harness/gate_bridge.py` runs frozen `pre_exit_gate.py` read-only (`RLIMIT_AS` + ZIP caps, fail-open). On WebSocket `cancel`, `third_party/ple/taskbridge.py` gives the handler time to finish, cancels it if still active, and sends `done` with only `final_message` (handler reply, saved summary, or fallback). Token counts use separate `usage` frames. The evaluator allows `10 s`.
 
@@ -110,13 +110,13 @@ Both models miss the same opaque gate IDs (`CWFP` `H03`/`H12`/`H17`, `MVCS` `H07
 | `W19-A1` (`Opus 5.5`) | `claude-opus-5.5` + `N0` | 4 core (8) | `0.5600` | `$6.14` | `1,812 s` | Local ACP — **KILL** |
 | `W19-B-T1D` / `W18-C2` (`fc3`) | `gemini-4-neon` + T1 / warm T2 | 4 core | `0.5538` / `0.4934` | `$6.76` / `$6.82` | `2,928` / `2,668 s` | Local ACP — **KILL** |
 | `W20-R4` (`cc_evg`) | `gemini-4-neon` + cold-`low` T2 | 4 core | `0.5142` | `$6.90` | `2,457 s` | Local ACP — **PIVOT** |
-| `W19-C-Xhigh` (`xhigh`) | `gemini-4-neon` + `xhigh` | 4 core | `0.5847` | `$10.50` | `3,406 s` | Local ACP — **KILL** |
+| `W19-C-Xhigh` (`xhigh`) | `gemini-4-neon` + `xhigh` | 4 core, Seed 1 | `0.5847` | `$10.50` | `3,406 s` | Local ACP — **KILL** |
 | *Public Ref (Dec 19, `ple-bench.com`)* | `Neon + hermes` | 29 dev / 85 | *`0.599` / `0.550`* | *`$13.01` / `$16.38`* | *`~71 min`* | *Organizer (not ours)* |
 | *Public Ref (Dec 19, `ple-bench.com`)* | `Neon + agy` / `claude-code` | 85 all | *`0.535` / `0.534`* | *`$9.69` / `$9.76`* | *`50 / 49 min`* | *Organizer (not ours)* |
 
 `[TBD: Figure 3 — Score-vs-Cost Pareto Frontier Plot]`
 
-Output tokens drive **`53.3%`** of `W18-N0` cost, uncached input **`32.0%`**, cached input **`14.7%`** (`90.2%` hit). The Turn-1 checklist and `xhigh` cost `+30.2%` and `+102.2%` for score changes of `-0.0279` and `+0.0030`, respectively. The cheaper `W18-B2` also scored lower than its control. On a smaller slice, `N0` cost **`~0.45x`** the organizer's `hermes` dev reference per task.
+Output tokens drive **`53.3%`** of `W18-N0` cost, uncached input **`32.0%`**, cached input **`14.7%`** (`90.2%` hit). The Turn-1 checklist cost `+30.2%` and scored `-0.0279`. Against historical multi-seed `N0`, `xhigh` Seed 1 cost `+102.2%` for an unpaired `+0.0030`, not an effort-effect estimate. The cheaper `W18-B2` also scored lower than its control. On a smaller slice, `N0` cost **`~0.45x`** the organizer's `hermes` dev reference per task.
 
 ---
 
