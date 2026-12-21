@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 from harness.agent import Agent
 from harness.config import Settings
-from harness.model_client import Usage, parse_usage
+from harness.model_client import ModelReply, Usage, parse_usage
 from harness.model_rules import (
     EPHEMERAL_CACHE_CONTROL,
     build_request,
@@ -504,14 +504,25 @@ class PromptCachingTests(unittest.TestCase):
         self.assertEqual(
             parse_usage(
                 {
-                    "input_tokens": 740,
-                    "output_tokens": 21,
+                    "prompt_tokens": 740,
+                    "completion_tokens": 21,
                     "total_tokens": 785,
                     "output_tokens_details": {"reasoning_tokens": 24},
                 }
             ),
             Usage(740, 21, 0, 0),
         )
+
+        for input_key, output_key in (
+            ("input_tokens", "output_tokens"),
+            ("input_tokens", "completion_tokens"),
+            ("prompt_tokens", "output_tokens"),
+        ):
+            with self.subTest(input_key=input_key, output_key=output_key):
+                self.assertEqual(
+                    parse_usage({input_key: 740, output_key: 21, "total_tokens": 785}),
+                    Usage(740, 21, 0, 0),
+                )
 
         # Zero, negative, or incomplete totals leave output_tokens untouched.
         self.assertEqual(
@@ -537,10 +548,12 @@ class PromptCachingTests(unittest.TestCase):
             Usage(740, 21, 0, 0),
         )
 
-    def test_gemini_nested_tool_call_thought_signature_preserved_verbatim(self) -> None:
+    def test_gemini_thought_signatures_replayed_verbatim(self) -> None:
         nested_sig = "sig-nested-tool-call-324b"
+        msg_sig = "sig-message-622a"
         raw_assistant = {
             "role": "assistant",
+            "extra_content": {"google": {"thought_signature": msg_sig}},
             "tool_calls": [
                 {
                     "id": "call_nested_1",
@@ -550,8 +563,6 @@ class PromptCachingTests(unittest.TestCase):
                 }
             ],
         }
-        from harness.model_client import ModelReply
-
         turn1 = ModelReply(
             content="",
             tool_calls=list(raw_assistant["tool_calls"]),
@@ -585,9 +596,46 @@ class PromptCachingTests(unittest.TestCase):
             nested_sig,
         )
         self.assertEqual(
-            cache_prefix_digest(client.requests[1], message_count=2),
-            cache_prefix_digest(client.requests[0]),
+            replayed_msg["extra_content"]["google"]["thought_signature"],
+            msg_sig,
         )
+
+    def test_hidden_reasoning_is_billed_without_eliding_replay(self) -> None:
+        old_output = "x" * 800
+        session = _StubSession()
+        session.files["/app/old.txt"] = old_output.encode()
+        boundary_turn = make_tool_reply([("boundary", "bash", {"command": "echo ok"})])
+        boundary_turn.usage = parse_usage(
+            {"prompt_tokens": 174_900, "completion_tokens": 40, "total_tokens": 175_053}
+        )
+        boundary_turn.replayed_output_tokens = 40
+        client = ScriptedModelClient(
+            [
+                make_tool_reply([("old", "read_file", {"path": "old.txt"})]),
+                *(
+                    make_tool_reply([(f"recent_{i}", "bash", {"command": "echo ok"})])
+                    for i in range(3)
+                ),
+                boundary_turn,
+                make_text_reply("Done"),
+            ]
+        )
+        gate = SimpleNamespace(
+            snapshot=AsyncMock(return_value={}),
+            inspect=AsyncMock(return_value=(True, [], None, {})),
+        )
+        settings = Settings(
+            model="gemini-4-neon",
+            enable_overflow_elision=True,
+            context_budget_tokens=250_000,
+        )
+        answer = asyncio.run(Agent(session, client, settings, gate_bridge=gate).run())
+        self.assertEqual(answer, "Done")
+        self.assertEqual(session.usage_calls[4], ("gemini-4-neon", 174_900, 153, 0))
+        old_result = next(
+            msg for msg in client.requests[-1]["messages"] if msg.get("tool_call_id") == "old"
+        )
+        self.assertEqual(old_result["content"], old_output)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 import os
 from typing import Any, Protocol
 
@@ -48,18 +47,16 @@ def _field(obj: Any, name: str) -> Any:
     return None
 
 
-def _is_num(val: Any) -> bool:
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    )
+def _is_token_count(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def _nonneg_int(val: Any) -> int:
-    if not _is_num(val):
+    if isinstance(val, bool) or val is None:
         return 0
-    return max(0, int(val))
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    return 0
 
 
 def parse_usage(raw: Any) -> Usage:
@@ -76,15 +73,24 @@ def parse_usage(raw: Any) -> Usage:
     does), any positive `total_tokens - prompt_tokens - completion_tokens`
     remainder is added to `output_tokens` for accurate cost/telemetry tracking.
     """
+    usage, _ = _parse_usage(raw)
+    return usage
+
+
+def _parse_usage(raw: Any) -> tuple[Usage, int]:
     if raw is None:
-        return Usage()
+        return Usage(), 0
 
     prompt_tokens = _field(raw, "prompt_tokens")
-    if prompt_tokens is None:
-        prompt_tokens = _field(raw, "input_tokens")
     completion_tokens = _field(raw, "completion_tokens")
-    if completion_tokens is None:
-        completion_tokens = _field(raw, "output_tokens")
+    input_n = _nonneg_int(
+        prompt_tokens if prompt_tokens is not None else _field(raw, "input_tokens")
+    )
+    completion_n = _nonneg_int(
+        completion_tokens
+        if completion_tokens is not None
+        else _field(raw, "output_tokens")
+    )
 
     prompt_details = _field(raw, "prompt_tokens_details")
     input_details = _field(raw, "input_tokens_details")
@@ -103,9 +109,7 @@ def parse_usage(raw: Any) -> Usage:
     if cache_write is None:
         cache_write = _field(input_details, "cache_creation_tokens")
 
-    input_n = _nonneg_int(prompt_tokens)
-    output_n = _nonneg_int(completion_tokens)
-
+    output_n = completion_n
     total_tokens = _field(raw, "total_tokens")
     completion_details = _field(raw, "completion_tokens_details")
     output_details = _field(raw, "output_tokens_details")
@@ -114,20 +118,19 @@ def parse_usage(raw: Any) -> Usage:
         reasoning_tokens = _field(output_details, "reasoning_tokens")
     if (
         reasoning_tokens is None
-        and _is_num(total_tokens)
-        and _is_num(prompt_tokens)
-        and _is_num(completion_tokens)
+        and _is_token_count(total_tokens)
+        and _is_token_count(prompt_tokens)
+        and _is_token_count(completion_tokens)
     ):
-        remainder = _nonneg_int(total_tokens) - input_n - output_n
-        if remainder > 0:
-            output_n += remainder
+        output_n = max(completion_n, _nonneg_int(total_tokens) - input_n)
 
-    return Usage(
+    usage = Usage(
         input_tokens=input_n,
         output_tokens=output_n,
         cache_read_tokens=_nonneg_int(cache_read),
         cache_write_tokens=_nonneg_int(cache_write),
     )
+    return usage, completion_n
 
 
 @dataclass
@@ -139,6 +142,7 @@ class ModelReply:
     raw_message: dict[str, Any]
     finish_reason: str
     usage: Usage
+    replayed_output_tokens: int | None = None
 
 
 class ModelError(Exception):
@@ -242,10 +246,12 @@ class OpenAIModelClient:
         tool_calls = list(raw.get("tool_calls") or [])
         content = _text_from_content(raw.get("content"))
         finish_reason = str(getattr(choice, "finish_reason", "") or "")
+        usage, replayed_output_tokens = _parse_usage(getattr(reply, "usage", None))
         return ModelReply(
             content=content,
             tool_calls=tool_calls,
             raw_message=raw,
             finish_reason=finish_reason,
-            usage=parse_usage(getattr(reply, "usage", None)),
+            usage=usage,
+            replayed_output_tokens=replayed_output_tokens,
         )

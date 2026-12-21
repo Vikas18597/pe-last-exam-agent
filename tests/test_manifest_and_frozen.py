@@ -159,7 +159,7 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
         from openai import AsyncOpenAI
 
         nested_sig = "sig-nested-turn-1-base64"
-        msg_sig = "sig-message-turn-2-base64"
+        msg_sig = "sig-message-turn-1-base64"
         tools = [
             {
                 "type": "function",
@@ -192,6 +192,9 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
                             "finish_reason": "tool_calls",
                             "message": {
                                 "role": "assistant",
+                                "extra_content": {
+                                    "google": {"thought_signature": msg_sig}
+                                },
                                 "tool_calls": [
                                     {
                                         "id": "call_live_1",
@@ -228,11 +231,6 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
                             "message": {
                                 "role": "assistant",
                                 "content": "Output: `4`",
-                                "extra_content": {
-                                    "google": {
-                                        "thought_signature": msg_sig,
-                                    }
-                                },
                             },
                         }
                     ],
@@ -269,8 +267,13 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
                     ],
                     nested_sig,
                 )
+                self.assertEqual(
+                    reply1.raw_message["extra_content"]["google"]["thought_signature"],
+                    msg_sig,
+                )
                 self.assertEqual(reply1.usage.input_tokens, 740)
                 self.assertEqual(reply1.usage.output_tokens, 45)
+                self.assertEqual(reply1.replayed_output_tokens, 21)
 
                 turn2_messages = [
                     *base_messages,
@@ -287,15 +290,13 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
                 reply2 = await client.complete(req2)
 
         self.assertEqual(len(sent), 2)
-        turn2_body = json.loads(sent[1].content)
+        replayed = json.loads(sent[1].content)["messages"][2]
         self.assertEqual(
-            turn2_body["messages"][2]["tool_calls"][0]["extra_content"]["google"][
-                "thought_signature"
-            ],
+            replayed["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
             nested_sig,
         )
         self.assertEqual(
-            reply2.raw_message["extra_content"]["google"]["thought_signature"],
+            replayed["extra_content"]["google"]["thought_signature"],
             msg_sig,
         )
         self.assertEqual(reply2.usage.input_tokens, 804)

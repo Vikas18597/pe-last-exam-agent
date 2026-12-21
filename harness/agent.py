@@ -770,7 +770,11 @@ class Agent:
             messages.append(reply.raw_message)
             if self._elision is not None:
                 self._last_turn_input_tokens = reply.usage.input_tokens
-                self._last_turn_output_tokens = reply.usage.output_tokens
+                self._last_turn_output_tokens = (
+                    reply.replayed_output_tokens
+                    if reply.replayed_output_tokens is not None
+                    else reply.usage.output_tokens
+                )
                 self._chars_at_last_reply = message_char_length(messages)
 
             if not reply.tool_calls or wrap_up:
