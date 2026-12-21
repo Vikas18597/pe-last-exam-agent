@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 import hashlib
 import io
@@ -1531,6 +1531,9 @@ exec(compile(script, '<container-check>', 'exec'),
         after_verification=None,
         on_snapshot=None,
         wall_clock_cap_s: float = 3600.0,
+        sub_deadline_cap_s: float = 300.0,
+        turn2_sub_deadline_cap_s: float | None = None,
+        cancel_margin_s: float = 10.0,
         export_t1_archive: str | None = None,
         export_t2_candidate_archive: str | None = None,
         reset_turn_ids: bool = False,
@@ -1542,6 +1545,8 @@ exec(compile(script, '<container-check>', 'exec'),
         turn1_route_records: tuple[str | None, str | None] | None = None,
         route_record_during_export: str | None = None,
         turn1_timeouts: list[float] | None = None,
+        verifier_timeouts: list[float] | None = None,
+        turn2_timeouts: list[float] | None = None,
         call_log: list[str] | None = None,
         detailed_call_log: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
@@ -1607,10 +1612,14 @@ exec(compile(script, '<container-check>', 'exec'),
                 elif session_id != "sess-1":
                     self_outer.assertTrue(self._cold)
                     log_call("verifier")
+                    if verifier_timeouts is not None:
+                        verifier_timeouts.append(timeout_s)
                     reply = verifier_reply
                     in_tok, out_tok = 40, 15
                 else:
                     log_call("turn2")
+                    if turn2_timeouts is not None:
+                        turn2_timeouts.append(timeout_s)
                     if on_turn2:
                         on_turn2()
                     reply = turn2_reply
@@ -1806,8 +1815,9 @@ exec(compile(script, '<container-check>', 'exec'),
                 effort="medium",
                 toolbox=acp_driver.DEFAULT_TOOLBOX,
                 wall_clock_cap_s=wall_clock_cap_s,
-                sub_deadline_cap_s=300.0,
-                cancel_margin_s=10.0,
+                sub_deadline_cap_s=sub_deadline_cap_s,
+                turn2_sub_deadline_cap_s=turn2_sub_deadline_cap_s,
+                cancel_margin_s=cancel_margin_s,
                 usage_accounting_mode="auto",
                 out_receipt_path=target.parent / f"receipt_{mode}.json",
                 export_t1_archive=export_t1_archive,
@@ -3393,6 +3403,286 @@ exec(source)
                     ])
                 self.assertEqual(rc, 0)
                 self.assertEqual(seen["export_t2_candidate_archive"], "/work/w20/t2.tar.gz")
+
+    def test_pr8_turn2_sub_deadline_cap_decoupling_validation_and_reserve(self) -> None:
+        base_argv = ["--task-container", "tc-1", "--prompt-file", "p.txt"]
+        self.assertIsNone(acp_driver._parse_args(base_argv).turn2_sub_deadline_cap_s)
+        self.assertEqual(
+            acp_driver._parse_args([*base_argv, "--turn2-sub-deadline-cap-s", "600"]).turn2_sub_deadline_cap_s,
+            600.0,
+        )
+
+        # Fail-closed CLI and Python API validation for invalid cap values
+        for bad_raw in ("0", "-10", "nan", "inf", "-inf"):
+            with self.subTest(cli_bad=bad_raw), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    acp_driver._parse_args([*base_argv, "--turn2-sub-deadline-cap-s", bad_raw])
+        for bad_val in (0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, "600"):
+            with self.subTest(api_bad=bad_val):
+                with self.assertRaises(ValueError):
+                    acp_driver.run_acp_episode(
+                        task_container="tc-1",
+                        workdir=".",
+                        turn1_prompt="x",
+                        mode="cc_evg",
+                        model="m1",
+                        effort="medium",
+                        turn2_sub_deadline_cap_s=bad_val,  # type: ignore[arg-type]
+                    )
+
+        # CLI main() forwards --turn2-sub-deadline-cap-s
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt_file = Path(tmp) / "prompt.txt"
+            prompt_file.write_text("Write result.", encoding="utf-8")
+            seen: dict[str, Any] = {}
+
+            def fake_run(**kwargs: Any) -> tuple[dict[str, Any], bool]:
+                seen.update(kwargs)
+                return ({
+                    "session_id": "s1",
+                    "mode": "cc_evg",
+                    "usage_accounting_mode": "auto",
+                    "served_models": ["m1"],
+                    "served_model_verified_chk2": True,
+                    "telemetry": {"added_token_cost_pct": 0.0},
+                    "turn1": {"status": "ok", "turn_incomplete": False, "cancel_reason": None},
+                    "turn2": {"executed": False, "status": "skipped", "turn_incomplete": False, "cancel_reason": None},
+                    "post_turn2": {"validated": True, "rollback_attempted": False, "rollback_applied": False},
+                    "t1_export": {"requested": False, "ok": False, "toolbox_path": None, "sha256": None, "bytes": None, "error": None},
+                }, True)
+
+            with patch.object(acp_driver, "_run_acp_episode", side_effect=fake_run):
+                with redirect_stdout(io.StringIO()):
+                    rc = acp_driver.main([
+                        "--task-container", "tc-1", "--prompt-file", str(prompt_file),
+                        "--turn2-sub-deadline-cap-s", "600",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen["turn2_sub_deadline_cap_s"], 600.0)
+
+        # Default preservation (300s) vs decoupled Turn-2 cap (600s) with verifier pinned to 300s
+        for label, sub_cap, t2_cap, expected_cfg, expected_t2 in (
+            ("default_neutral_300", 300.0, None, 300.0, 300),
+            ("decoupled_600_verifier_300", 300.0, 600.0, 600.0, 600),
+            ("decoupled_600_verifier_120", 120.0, 600.0, 600.0, 600),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target = root / "work", root / "ctmp"
+                ws.mkdir()
+                target.mkdir()
+                v_timeouts: list[float] = []
+                t2_timeouts: list[float] = []
+
+                def _t1():
+                    (ws / "output").mkdir(exist_ok=True)
+                    (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+                def _t2():
+                    (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
+
+                receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                    ws, target,
+                    mode="cc_evg",
+                    prompt="Write total=42 in output/result.json",
+                    turn1_reply="Done.",
+                    verifier_reply=_result_total_verifier_payload(42),
+                    on_turn1=_t1,
+                    on_turn2=_t2,
+                    wall_clock_cap_s=3600.0,
+                    sub_deadline_cap_s=sub_cap,
+                    turn2_sub_deadline_cap_s=t2_cap,
+                    cancel_margin_s=60.0,
+                    verifier_timeouts=v_timeouts,
+                    turn2_timeouts=t2_timeouts,
+                )
+                self.assertEqual(len(v_timeouts), 1)
+                self.assertLessEqual(v_timeouts[0], sub_cap)
+                self.assertGreater(v_timeouts[0], sub_cap - 10.0)
+                self.assertEqual(t2_timeouts, [expected_t2])
+                self.assertEqual(receipt["turn2"]["turn2_sub_deadline_cap_s"], expected_cfg)
+                self.assertEqual(receipt["turn2"]["sub_deadline_s"], expected_t2)
+                self.assertTrue(receipt["post_turn2"]["validated"])
+
+        # Post-repair reserve clamping (without and with T2 candidate export) and starvation refusal
+        for label, wall_cap, with_t2_export, expected_exec, expected_sub in (
+            ("clamped_without_t2_export", 600.0, False, True, 459),
+            ("clamped_with_t2_export", 600.0, True, True, 329),
+            ("refused_when_export_reserve_leaves_lt_1s", 200.0, True, False, None),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, target, fake_work = root / "work", root / "ctmp", root / "toolbox_work"
+                ws.mkdir()
+                target.mkdir()
+                fake_work.mkdir()
+                t2_timeouts = []
+                clock = Mock(wraps=acp_driver.time)
+                clock.monotonic.return_value = 0.0
+
+                def _t1():
+                    (ws / "output").mkdir(exist_ok=True)
+                    (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+                def _t2():
+                    (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
+
+                with patch.object(acp_driver, "time", clock):
+                    receipt, _prompts, _sessions = self._run_fake_acp_episode(
+                        ws, target,
+                        mode="cc_evg",
+                        prompt="Write total=42 in output/result.json",
+                        turn1_reply="Done.",
+                        verifier_reply=_result_total_verifier_payload(42),
+                        on_turn1=_t1,
+                        on_turn2=_t2 if expected_exec else (lambda: self.fail("Turn 2 must be refused")),
+                        wall_clock_cap_s=wall_cap,
+                        sub_deadline_cap_s=300.0,
+                        turn2_sub_deadline_cap_s=600.0,
+                        cancel_margin_s=60.0,
+                        export_t2_candidate_archive=(
+                            "/work/w20/exports/t2_reserve.tar.gz" if with_t2_export else None
+                        ),
+                        toolbox_exec=self._fake_toolbox_exporter(fake_work) if with_t2_export else None,
+                        turn2_timeouts=t2_timeouts,
+                    )
+                self.assertEqual(receipt["turn2"]["turn2_sub_deadline_cap_s"], 600.0)
+                self.assertEqual(receipt["turn2"]["executed"], expected_exec)
+                self.assertEqual(receipt["turn2"]["sub_deadline_s"], expected_sub)
+                if expected_exec:
+                    self.assertEqual(t2_timeouts, [expected_sub])
+                    self.assertTrue(receipt["post_turn2"]["validated"])
+                else:
+                    self.assertFalse(receipt["interlude"]["trigger_fired"])
+                    self.assertEqual(receipt["interlude"]["trigger_reason"], "insufficient_verification_budget")
+                    self.assertEqual(receipt["cc_evg"]["reason"], "insufficient_verification_budget")
+                    self.assertEqual(receipt["cc_evg"]["before_reason"], "assertions_failed")
+                    self.assertIsNone(receipt["cc_evg"]["after_reason"])
+
+    def test_pr8_cc_evg_before_and_after_reason_persistence_and_sanitization(self) -> None:
+        # 1. Direct format_cc_evg_receipt & format_cc_evg_log_line closed-enum sanitization
+        rec_none = cc_evg.format_cc_evg_receipt(
+            status="FAIL",
+            reason="cc_evg_shadow",
+            before_reason=None,
+            after_reason=None,
+        )
+        self.assertIsNone(rec_none["before_reason"])
+        self.assertIsNone(rec_none["after_reason"])
+        self.assertNotIn("after_reason=", cc_evg.format_cc_evg_log_line(rec_none))
+
+        rec_inc = cc_evg.format_cc_evg_receipt(
+            status="FAIL",
+            reason="post_repair_inconclusive",
+            after_status="INCONCLUSIVE",
+            before_reason="assertions_failed",
+            after_reason="script_runtime_error",
+            repair_attempted=True,
+            accepted=False,
+            rollback=True,
+            rollback_complete=True,
+        )
+        self.assertEqual(rec_inc["reason"], "post_repair_inconclusive")
+        self.assertEqual(rec_inc["before_reason"], "assertions_failed")
+        self.assertEqual(rec_inc["after_reason"], "script_runtime_error")
+        self.assertIn("after_reason=script_runtime_error", cc_evg.format_cc_evg_log_line(rec_inc))
+
+        rec_unknown = cc_evg.format_cc_evg_receipt(
+            status="FAIL",
+            reason="post_repair_inconclusive",
+            before_reason="PRIVATE_BEFORE_TEXT_9911",
+            after_reason="PRIVATE_AFTER_TEXT_8822",
+        )
+        self.assertEqual(rec_unknown["before_reason"], "unknown")
+        self.assertEqual(rec_unknown["after_reason"], "unknown")
+        log_unknown = cc_evg.format_cc_evg_log_line(rec_unknown)
+        self.assertIn("after_reason=unknown", log_unknown)
+        self.assertNotIn("PRIVATE_BEFORE_TEXT_9911", json.dumps(rec_unknown) + log_unknown)
+        self.assertNotIn("PRIVATE_AFTER_TEXT_8822", json.dumps(rec_unknown) + log_unknown)
+
+        # 2. End-to-end ACP post_repair_inconclusive preserves after_reason="script_runtime_error"
+        crash_on_after_script = "\n".join([
+            "import json, pathlib, sys",
+            "p = pathlib.Path('output/result.json')",
+            "data = json.loads(p.read_text(encoding='utf-8'))",
+            "if data.get('total') == -999:",
+            "    raise RuntimeError('simulated post-repair crash')",
+            "ok = data.get('total') == 42",
+            "print(json.dumps({'results': [{'id': 'total_42', 'passed': ok, 'code': 'OK' if ok else 'VALUE_MISMATCH', 'detail': f'got={data.get(\"total\")}'}]}))",
+        ])
+        crash_verifier_payload = json.dumps({
+            "checklist": [{"id": "total_42", "requirement": "output/result.json total == 42"}],
+            "verification_script": crash_on_after_script,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+            def _t2_crash_after():
+                (ws / "output" / "result.json").write_bytes(b'{"total": -999}\n')
+
+            receipt_inc, _, _ = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=crash_verifier_payload,
+                on_turn1=_t1,
+                on_turn2=_t2_crash_after,
+            )
+            self.assertEqual(receipt_inc["cc_evg"]["status"], "FAIL")
+            self.assertEqual(receipt_inc["cc_evg"]["reason"], "post_repair_inconclusive")
+            self.assertEqual(receipt_inc["cc_evg"]["before_reason"], "assertions_failed")
+            self.assertEqual(receipt_inc["cc_evg"]["after_status"], "INCONCLUSIVE")
+            self.assertEqual(receipt_inc["cc_evg"]["after_reason"], "script_runtime_error")
+            self.assertTrue(receipt_inc["post_turn2"]["rollback_applied"])
+
+        # 3. End-to-end accepted repair (all_assertions_passed) & skipped repair (after_reason=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, target = root / "work", root / "ctmp"
+            ws.mkdir()
+            target.mkdir()
+
+            def _t1():
+                (ws / "output").mkdir(exist_ok=True)
+                (ws / "output" / "result.json").write_bytes(b'{"total": 10}\n')
+
+            def _t2_fix():
+                (ws / "output" / "result.json").write_bytes(b'{"total": 42}\n')
+
+            receipt_ok, _, _ = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+                on_turn2=_t2_fix,
+            )
+            self.assertTrue(receipt_ok["post_turn2"]["validated"])
+            self.assertEqual(receipt_ok["cc_evg"]["reason"], "all_assertions_passed")
+            self.assertEqual(receipt_ok["cc_evg"]["before_reason"], "assertions_failed")
+            self.assertEqual(receipt_ok["cc_evg"]["after_reason"], "all_assertions_passed")
+
+            receipt_shadow, _, _ = self._run_fake_acp_episode(
+                ws, target,
+                mode="cc_evg_shadow",
+                prompt="Write total=42 in output/result.json",
+                turn1_reply="Done.",
+                verifier_reply=_result_total_verifier_payload(42),
+                on_turn1=_t1,
+            )
+            self.assertFalse(receipt_shadow["turn2"]["executed"])
+            self.assertEqual(receipt_shadow["cc_evg"]["reason"], "cc_evg_shadow")
+            self.assertEqual(receipt_shadow["cc_evg"]["before_reason"], "assertions_failed")
+            self.assertIsNone(receipt_shadow["cc_evg"]["after_reason"])
 
 
 class PR6ColdVerifierAndTelemetryTests(unittest.IsolatedAsyncioTestCase):

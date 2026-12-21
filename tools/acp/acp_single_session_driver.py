@@ -1938,12 +1938,15 @@ def _summarize_events_slice(
     complete = True
     route_complete = True
     closed = False
+    closed_frames = 0
+    completed_verified_frames = 0
     unattributed_frames = 0
     last_frame_has_usage = False
     unverified_usage_observed = False
     malformed_evidence_observed = False
     turn_id = None
     frame_has_usage = False
+    frame_saw_usage_event = False
     frame_has_model = False
     per_call_usage: list[dict[str, Any]] = []
     tool_call_count = 0
@@ -1981,12 +1984,15 @@ def _summarize_events_slice(
             active = True
             turn_id = data.get("turnId")
             frame_has_usage = False
+            frame_saw_usage_event = False
             last_frame_has_usage = False
             frame_has_model = bool(ev_models)
         elif etype in ("assistant.usage", "assistant.turn_end"):
             malformed_evidence_observed |= strict_route and not active and (
                 etype == "assistant.turn_end" or not closed
             )
+            if etype == "assistant.usage" and active:
+                frame_saw_usage_event = True
             event_turn_id = data.get("turnId")
             conflicting_id = event_turn_id not in (None, turn_id)
             if (
@@ -2010,6 +2016,9 @@ def _summarize_events_slice(
                 route_complete = route_complete and not route_conflict
                 complete = complete and frame_has_usage
                 unattributed_frames += not frame_has_model
+                closed_frames += 1
+                if not route_conflict and frame_has_usage and last_frame_has_usage and frame_has_model:
+                    completed_verified_frames += 1
                 active = False
                 closed = True
                 continue
@@ -2033,6 +2042,8 @@ def _summarize_events_slice(
             elif is_cancelled and "modelMetrics" in data:
                 malformed_evidence_observed = True
             if isinstance(u_obj, dict):
+                if active:
+                    frame_saw_usage_event = True
                 u_models, u_malformed = _inspect_event_models(u_obj, strict=is_cancelled)
                 models |= u_models
                 malformed_evidence_observed |= u_malformed
@@ -2062,6 +2073,9 @@ def _summarize_events_slice(
                 })
             elif is_cancelled and ("usage" in data or not isinstance(metrics, dict)):
                 malformed_evidence_observed = True
+        elif is_cancelled and etype == "assistant.message" and active:
+            if any(value not in (None, turn_id) for value in _explicit_turn_ids(ev)):
+                malformed_evidence_observed = True
         elif etype == "tool.execution_start":
             tool_call_count += 1
             targs = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
@@ -2071,11 +2085,31 @@ def _summarize_events_slice(
 
     models |= record_models
     if is_cancelled:
+        stop_reason = _stop_reason(acp_resp)
+        valid_open_with_usage = (
+            active
+            and last_frame_has_usage
+            and (acp_resp is None or stop_reason in ("end_turn", "cancelled"))
+        )
+        valid_closed = (
+            closed
+            and not active
+            and stop_reason in ("end_turn", "cancelled")
+            and completed_verified_frames >= 1
+            and last_frame_has_usage
+        )
+        valid_open_tail = (
+            active
+            and stop_reason == "cancelled"
+            and completed_verified_frames >= 1
+            and not frame_saw_usage_event
+            and (not followup or turn_id is not None)
+        )
         route_attributed = (
             shutdown_confirmed
             and route_complete
-            and (active or (closed and _stop_reason(acp_resp) == "end_turn"))
-            and last_frame_has_usage
+            and closed_frames == completed_verified_frames
+            and (valid_open_with_usage or valid_closed or valid_open_tail)
             and not unverified_usage_observed
             and unattributed_frames == 0
             and not malformed_evidence_observed
@@ -2270,6 +2304,29 @@ def build_episode_telemetry(
     return receipt
 
 
+def _validate_positive_finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return numeric
+
+
+def _positive_finite_float_arg(raw: str) -> float:
+    try:
+        numeric = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite positive number, got {raw!r}"
+        ) from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite positive number, got {raw!r}"
+        )
+    return numeric
+
+
 def run_acp_episode(
     *,
     task_container: str,
@@ -2283,6 +2340,7 @@ def run_acp_episode(
     toolbox: str = DEFAULT_TOOLBOX,
     wall_clock_cap_s: float = DEFAULT_WALL_CLOCK_CAP_S,
     sub_deadline_cap_s: float = DEFAULT_SUB_DEADLINE_CAP_S,
+    turn2_sub_deadline_cap_s: float | None = None,
     cancel_margin_s: float = DEFAULT_CANCEL_MARGIN_S,
     usage_accounting_mode: str = DEFAULT_USAGE_ACCOUNTING_MODE,
     gh_config_dir: str | None = None,
@@ -2303,6 +2361,7 @@ def run_acp_episode(
         toolbox=toolbox,
         wall_clock_cap_s=wall_clock_cap_s,
         sub_deadline_cap_s=sub_deadline_cap_s,
+        turn2_sub_deadline_cap_s=turn2_sub_deadline_cap_s,
         cancel_margin_s=cancel_margin_s,
         usage_accounting_mode=usage_accounting_mode,
         gh_config_dir=gh_config_dir,
@@ -2420,6 +2479,7 @@ def _run_acp_episode(
     export_t2_candidate_archive: str | None = None,
     verifier_effort: str = DEFAULT_VERIFIER_EFFORT,
     task_instruction: str | None = None,
+    turn2_sub_deadline_cap_s: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {mode!r} (expected one of {VALID_MODES})")
@@ -2434,6 +2494,13 @@ def _run_acp_episode(
             f"Unsupported verifier_effort: {verifier_effort!r} "
             f"(expected one of {VALID_VERIFIER_EFFORTS})"
         )
+    effective_turn2_cap_s = (
+        float(sub_deadline_cap_s)
+        if turn2_sub_deadline_cap_s is None
+        else _validate_positive_finite_float(
+            "turn2_sub_deadline_cap_s", turn2_sub_deadline_cap_s
+        )
+    )
     validated_export_path = (
         validate_t1_export_path(export_t1_archive)
         if export_t1_archive is not None
@@ -2934,10 +3001,26 @@ def _run_acp_episode(
                     t2_start = time.monotonic()
                     time_left = t_end - t2_start
                     trigger_bool, trigger_reason = _check_turn2_trigger(time_left)
-                    remaining = min(sub_deadline_cap_s, time_left - cancel_margin_s)
+                    remaining = min(effective_turn2_cap_s, time_left - cancel_margin_s)
                     if cc_evg_mode:
+                        post_repair_deadline = min(
+                            cc_deadline, t_end - 2 * _CONTAINER_CHECK_TIMEOUT_S,
+                        )
+                        after_verifier_reserve_s = (
+                            1.0  # cancel_grace_s
+                            + 5.0  # ACP client.close timeout
+                            + cc_evg.DEFAULT_SCRIPT_TIMEOUT_S
+                            + _CC_EVG_EXEC_OVERHEAD_S
+                            + _CONTAINER_CHECK_TIMEOUT_S  # after_d_evg check
+                            + (
+                                _T1_EXPORT_TIMEOUT_S + _EXPORT_EXIT_RESERVE_S
+                                if validated_t2_export_path is not None
+                                else 0.0
+                            )
+                        )
                         remaining = min(
-                            remaining, cc_deadline - t2_start - (cc_evg.SCRIPT_CLEANUP_S + 12),
+                            remaining,
+                            post_repair_deadline - t2_start - after_verifier_reserve_s,
                         )
                     if trigger_bool and remaining < 1:
                         trigger_bool, trigger_reason = False, "insufficient_verification_budget"
@@ -3283,6 +3366,7 @@ def _run_acp_episode(
                 "status": turn2_status,
                 "turn_incomplete": turn2_status == "cancelled",
                 "cancel_reason": turn2_cancel_reason,
+                "turn2_sub_deadline_cap_s": effective_turn2_cap_s,
                 "sub_deadline_s": turn2_sub_deadline_s,
                 "elapsed_s": turn2_elapsed_s,
                 "cancel_latency_s": turn2_cancel_lat,
@@ -3362,6 +3446,8 @@ def _run_acp_episode(
                 after_passed_count=(cc_evg_after or {}).get("passed_count") if cc_evg_after is not None else None,
                 after_failed_count=(cc_evg_after or {}).get("failed_count") if cc_evg_after is not None else None,
                 script_sha256=(cc_evg_before or {}).get("script_sha256"),
+                before_reason=(cc_evg_before or {}).get("reason") if cc_evg_before is not None else None,
+                after_reason=(cc_evg_after or {}).get("reason") if cc_evg_after is not None else None,
             )
             cc_receipt["verifier_session_id"] = cc_evg_verifier_session_id or None
             cc_receipt["cold_session_distinct"] = bool(
@@ -3398,6 +3484,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--task-instruction-file", default=None)
     ap.add_argument("--wall-clock-cap-s", type=float, default=DEFAULT_WALL_CLOCK_CAP_S)
     ap.add_argument("--sub-deadline-cap-s", type=float, default=DEFAULT_SUB_DEADLINE_CAP_S)
+    ap.add_argument(
+        "--turn2-sub-deadline-cap-s",
+        type=_positive_finite_float_arg,
+        default=None,
+    )
     ap.add_argument("--cancel-margin-s", type=float, default=DEFAULT_CANCEL_MARGIN_S)
     ap.add_argument(
         "--usage-accounting-mode",
@@ -3431,6 +3522,7 @@ def main(argv: list[str] | None = None) -> int:
         toolbox=args.toolbox,
         wall_clock_cap_s=args.wall_clock_cap_s,
         sub_deadline_cap_s=args.sub_deadline_cap_s,
+        turn2_sub_deadline_cap_s=args.turn2_sub_deadline_cap_s,
         cancel_margin_s=args.cancel_margin_s,
         usage_accounting_mode=args.usage_accounting_mode,
         gh_config_dir=args.gh_config_dir,
