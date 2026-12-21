@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-21 (Wave 20 PR-8 ACP review).**
+**Last updated: 2026-12-21 (Wave 20 PR-8 ACP follow-up review).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -40,8 +40,9 @@ Issues; each work item below becomes one Issue when it starts.
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** verifies cancelled
-  terminal shapes and reserves attribution and reinspection time when setting
-  the independent Turn-2 deadline. See the [local driver guide](../tools/acp/README.md)
+  terminal shapes without conflating model proof and token accounting and
+  reserves attribution and reinspection time when setting the independent
+  Turn-2 deadline. See the [local driver guide](../tools/acp/README.md)
   and [opt-in Stage-2 settings](competition-notes.md#opt-in-harness-features).
 - **This PC:** Docker Desktop 4.101.0 is installed and its engine works
   (Hyper-V engine; `docker run hello-world` passed, 3 Dec). Its VM has
@@ -468,3 +469,6 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 20 PR-8 review kept late Turn-1 replies out of cancelled
   Turn-2 proof, rejected ambiguous frames and foreign unassigned models, and
   applied the Turn-1 export deadline extension to post-repair checks.
+- 2026-12-21: Wave 20 PR-8 follow-up fixed metrics-only model checks and
+  late reply ownership without losing attributable telemetry, and exercised
+  both prompt timeouts through the CLI.

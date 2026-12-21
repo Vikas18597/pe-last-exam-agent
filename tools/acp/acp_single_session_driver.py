@@ -1762,7 +1762,7 @@ def _attribute_late_turn1_usage(
     late_usage = []
     followup_events = []
     excluded_events = []
-    active_frame: dict[str, Any] | None = None
+    frame_id: Any = None
     for ev in route_events:
         if _is_late_turn1_usage(ev, distinct_turn1_ids):
             late_usage.append(ev)
@@ -1772,17 +1772,16 @@ def _attribute_late_turn1_usage(
             followup_events.append(ev)
             continue
         if ev.get("type") == "assistant.turn_start":
-            active_frame = data
-        frame_id = active_frame.get("turnId") if active_frame is not None else None
-        if ev.get("type") == "assistant.turn_end":
-            active_frame = None
-        if (active_frame is None and _is_late_turn1_reply(ev, distinct_turn1_ids)) or any(
+            frame_id = data.get("turnId")
+        if _is_late_turn1_reply(ev, distinct_turn1_ids) or any(
             isinstance(turn_id, str) and turn_id in reused_ids
             for turn_id in (frame_id, *_explicit_turn_ids(ev))
         ):
             excluded_events.append(ev)
         else:
             followup_events.append(ev)
+        if ev.get("type") == "assistant.turn_end":
+            frame_id = None
     return late_usage, followup_events, excluded_events
 
 
@@ -1862,8 +1861,9 @@ def _scan_raw_event_models(
         required_model = data if kind == "assistant.usage" else (
             nested if kind == "session.usage_record" and isinstance(usage, dict) else None
         )
+        use_nested_model = nested_session_usage_models and required_model is nested
         for record in (ev, data, nested):
-            if not (nested_session_usage_models and kind == "session.usage_record" and record is not nested):
+            if not use_nested_model or record is nested:
                 names, invalid = _inspect_event_models(record, strict=True)
                 observed.update(names)
                 malformed |= invalid or (record is required_model and not names)
@@ -1961,7 +1961,7 @@ def _summarize_events_slice(
     unbound_usage_outside_frame = False
     malformed_evidence_observed = False
     turn_id = None
-    frame_has_usage = False
+    frame_has_complete_usage = False
     frame_saw_usage_event = False
     frame_has_unbound_usage = False
     frame_has_model = False
@@ -2009,7 +2009,7 @@ def _summarize_events_slice(
             route_complete = route_complete and not active
             active = True
             turn_id = data.get("turnId")
-            frame_has_usage = False
+            frame_has_complete_usage = False
             frame_saw_usage_event = False
             frame_has_unbound_usage = False
             last_frame_has_usage = False
@@ -2037,10 +2037,10 @@ def _summarize_events_slice(
                 continue
             frame_has_model = frame_has_model or bool(ev_models)
             if etype == "assistant.turn_end":
-                complete = complete and frame_has_usage
+                complete = complete and frame_has_complete_usage
                 unattributed_frames += not frame_has_model
                 closed_frames += 1
-                if frame_has_usage and last_frame_has_usage and frame_has_model and not frame_has_unbound_usage:
+                if last_frame_has_usage and frame_has_model and not frame_has_unbound_usage:
                     completed_verified_frames += 1
                 active = False
                 closed = True
@@ -2051,7 +2051,7 @@ def _summarize_events_slice(
             if usage is None or any(value is None for key, value in usage.items() if key != "total_tokens"):
                 complete = False
                 continue
-            frame_has_usage = True
+            frame_has_complete_usage = True
             per_call_usage.append({
                 "call_index": len(per_call_usage) + 1,
                 **usage,
@@ -2082,7 +2082,7 @@ def _summarize_events_slice(
                 ):
                     complete = False
                     continue
-                frame_has_usage = True
+                frame_has_complete_usage = True
                 per_call_usage.append({
                     "call_index": len(per_call_usage) + 1,
                     **usage,
@@ -2174,16 +2174,14 @@ def _summarize_followup(
                 _with_late_turn1_usage(turn1_events, late_usage), turn1_resp, requested_model=model,
             )
     cancelled = turn2_status == "cancelled"
-    if cancelled and any(
-        ev.get("type") in ("assistant.turn_start", "assistant.turn_end") for ev in excluded_events
-    ):
-        turn2_events = []
     turn2_summary = _summarize_events_slice(
         turn2_events, turn2_resp, followup=True, turn_status=turn2_status,
         requested_model=model, shutdown_confirmed=shutdown_confirmed and bool(route_events),
     )
     legacy_turn2_summary = turn2_summary
     if cancelled:
+        if any(ev.get("type") in ("assistant.turn_start", "assistant.turn_end") for ev in excluded_events):
+            turn2_summary.update(served_models=[], route_verified=False)
         has_boundary = any(isinstance(ev, dict) and ev.get("type") == "user.message" for ev in events)
         legacy_turn2_summary = _summarize_events_slice(
             turn2_events if has_boundary else legacy_events or [],

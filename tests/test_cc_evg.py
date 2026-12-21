@@ -1550,6 +1550,7 @@ exec(compile(script, '<container-check>', 'exec'),
         turn2_timeouts: list[float] | None = None,
         call_log: list[str] | None = None,
         detailed_call_log: list[str] | None = None,
+        cli_options: list[str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
         sent_prompts: list[tuple[str, str]] = []
         created_sessions: list[str] = []
@@ -1809,23 +1810,37 @@ exec(compile(script, '<container-check>', 'exec'),
             patch.object(acp_driver, "DEFAULT_SNAPSHOT_DIR", str(target.parent / "rollback")),
             toolbox_ctx,
         ):
-            receipt = acp_driver.run_acp_episode(
-                task_container="tc-1",
-                workdir=str(ws),
-                turn1_prompt=prompt,
-                mode=mode,
-                model="m1",
-                effort="medium",
-                toolbox=acp_driver.DEFAULT_TOOLBOX,
-                wall_clock_cap_s=wall_clock_cap_s,
-                sub_deadline_cap_s=sub_deadline_cap_s,
-                turn2_sub_deadline_cap_s=turn2_sub_deadline_cap_s,
-                cancel_margin_s=cancel_margin_s,
-                usage_accounting_mode="auto",
-                out_receipt_path=target.parent / f"receipt_{mode}.json",
-                export_t1_archive=export_t1_archive,
-                export_t2_candidate_archive=export_t2_candidate_archive,
-            )
+            receipt_path = target.parent / f"receipt_{mode}.json"
+            if cli_options is None:
+                receipt = acp_driver.run_acp_episode(
+                    task_container="tc-1",
+                    workdir=str(ws),
+                    turn1_prompt=prompt,
+                    mode=mode,
+                    model="m1",
+                    effort="medium",
+                    toolbox=acp_driver.DEFAULT_TOOLBOX,
+                    wall_clock_cap_s=wall_clock_cap_s,
+                    sub_deadline_cap_s=sub_deadline_cap_s,
+                    turn2_sub_deadline_cap_s=turn2_sub_deadline_cap_s,
+                    cancel_margin_s=cancel_margin_s,
+                    usage_accounting_mode="auto",
+                    out_receipt_path=receipt_path,
+                    export_t1_archive=export_t1_archive,
+                    export_t2_candidate_archive=export_t2_candidate_archive,
+                )
+            else:
+                prompt_file = target.parent / "prompt.txt"
+                prompt_file.write_text(prompt, encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    exit_code = acp_driver.main([
+                        "--task-container", "tc-1", "--workdir", str(ws),
+                        "--mode", mode, "--model", "m1", "--effort", "medium",
+                        "--prompt-file", str(prompt_file), "--out-receipt", str(receipt_path),
+                        *cli_options,
+                    ])
+                self.assertEqual(exit_code, 0)
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         return receipt, sent_prompts, created_sessions
 
     def test_acp_cc_evg_shadow_cold_session_canary_and_zero_repair(self) -> None:
@@ -3433,41 +3448,13 @@ exec(source)
                         )
                     client.assert_not_called()
 
-        # CLI main() forwards --turn2-sub-deadline-cap-s
-        with tempfile.TemporaryDirectory() as tmp:
-            prompt_file = Path(tmp) / "prompt.txt"
-            prompt_file.write_text("Write result.", encoding="utf-8")
-            seen: dict[str, Any] = {}
-
-            def fake_run(**kwargs: Any) -> tuple[dict[str, Any], bool]:
-                seen.update(kwargs)
-                return ({
-                    "session_id": "s1",
-                    "mode": "cc_evg",
-                    "usage_accounting_mode": "auto",
-                    "served_models": ["m1"],
-                    "served_model_verified_chk2": True,
-                    "telemetry": {"added_token_cost_pct": 0.0},
-                    "turn1": {"status": "ok", "turn_incomplete": False, "cancel_reason": None},
-                    "turn2": {"executed": False, "status": "skipped", "turn_incomplete": False, "cancel_reason": None},
-                    "post_turn2": {"validated": True, "rollback_attempted": False, "rollback_applied": False},
-                    "t1_export": {"requested": False, "ok": False, "toolbox_path": None, "sha256": None, "bytes": None, "error": None},
-                }, True)
-
-            with patch.object(acp_driver, "_run_acp_episode", side_effect=fake_run):
-                with redirect_stdout(io.StringIO()):
-                    rc = acp_driver.main([
-                        "--task-container", "tc-1", "--prompt-file", str(prompt_file),
-                        "--turn2-sub-deadline-cap-s", "600",
-                    ])
-            self.assertEqual(rc, 0)
-            self.assertEqual(seen["turn2_sub_deadline_cap_s"], 600.0)
-
-        # Default preservation (300s) vs decoupled Turn-2 cap (600s) with verifier pinned to 300s
-        for label, sub_cap, t2_cap, expected_cfg, expected_t2 in (
-            ("default_neutral_300", 300.0, None, 300.0, 300),
-            ("decoupled_600_verifier_300", 300.0, 600.0, 600.0, 600),
-            ("decoupled_600_verifier_120", 120.0, 600.0, 600.0, 600),
+        for label, options, verifier_cap, expected_t2 in (
+            ("default_neutral_300", {}, 300, 300),
+            ("decoupled_600_verifier_300", {"turn2_sub_deadline_cap_s": 600.0}, 300, 600),
+            ("cli_600_verifier_120", {"cli_options": [
+                "--wall-clock-cap-s", "3600", "--cancel-margin-s", "60",
+                "--sub-deadline-cap-s", "120", "--turn2-sub-deadline-cap-s", "600",
+            ]}, 120, 600),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -3492,18 +3479,15 @@ exec(source)
                     verifier_reply=_result_total_verifier_payload(42),
                     on_turn1=_t1,
                     on_turn2=_t2,
-                    wall_clock_cap_s=3600.0,
-                    sub_deadline_cap_s=sub_cap,
-                    turn2_sub_deadline_cap_s=t2_cap,
-                    cancel_margin_s=60.0,
                     verifier_timeouts=v_timeouts,
                     turn2_timeouts=t2_timeouts,
+                    **options,
                 )
                 self.assertEqual(len(v_timeouts), 1)
-                self.assertLessEqual(v_timeouts[0], sub_cap)
-                self.assertGreater(v_timeouts[0], sub_cap - 10.0)
+                self.assertLessEqual(v_timeouts[0], verifier_cap)
+                self.assertGreater(v_timeouts[0], verifier_cap - 10.0)
                 self.assertEqual(t2_timeouts, [expected_t2])
-                self.assertEqual(receipt["turn2"]["turn2_sub_deadline_cap_s"], expected_cfg)
+                self.assertEqual(receipt["turn2"]["turn2_sub_deadline_cap_s"], expected_t2)
                 self.assertEqual(receipt["turn2"]["sub_deadline_s"], expected_t2)
                 self.assertTrue(receipt["post_turn2"]["validated"])
 

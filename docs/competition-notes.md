@@ -444,7 +444,10 @@ library in Stage-2 and the [local ACP driver](../tools/acp/README.md#default-off
 
 The [local ACP driver guide](../tools/acp/README.md#served-model-verification-chk-2)
 covers how resetting turn IDs are attributed and which cancelled terminal
-shapes can verify without ambiguous frames or foreign unassigned models.
+shapes can verify without ambiguous frames or foreign model evidence.
+Turn attribution remains separate from token accounting: missing counters
+do not invalidate model proof, and ambiguous frames do not erase separately
+attributed telemetry.
 Its [Turn-2 budget](../tools/acp/README.md#default-off-turn-2-posture)
 reserves time for log attribution and reinspection, including when a
 pre-rollback candidate export is requested. The cutoff reflects any

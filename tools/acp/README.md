@@ -280,7 +280,10 @@ ID. Untagged token records inside a tagged frame prevent it from counting
 as a verified closed frame, even when they count toward accounting. An empty
 tail in an attributed slice need not carry an ID. Missing, ambiguous,
 malformed, or conflicting route evidence leaves the cancelled turn's
-`summary.served_models` empty.
+`summary.served_models` empty. Missing token counters leave event accounting
+incomplete without invalidating otherwise attributable model evidence.
+Metrics-only records cannot hide conflicting model declarations in their
+envelopes; for token records, the call model comes from `data.usage`.
 
 Copilot CLI 1.0.128+ may restart turn IDs (`"0"`, `"1"`, ...) for Turn 2. The
 driver uses the Turn-2 `user.message` as the prompt boundary. Before it, usage
@@ -288,8 +291,9 @@ and replies tagged with a Turn-1 ID belong to Turn 1, a reused Turn-1
 `assistant.turn_start` fails attribution, and other usage stays out of Turn-2
 route and token evidence; a foreign or malformed model in that usage still
 fails CHK-2. From the boundary on, reset IDs belong to Turn 2. Without a
-boundary, only distinct IDs are attributed; reused-ID frames prevent a
-cancelled Turn 2 from verifying.
+boundary, a distinct Turn-1 ID still owns its late usage and replies, even
+inside a Turn-2 frame. Reused-ID frames prevent a cancelled Turn 2 from
+verifying without discarding separately attributed Turn-2 telemetry.
 Malformed, conflicting, nested, or unclosed turn evidence fails attribution.
 
 The receipt keeps `status: "cancelled"` and sets `turn_incomplete: true` and

@@ -2627,6 +2627,35 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                         )
                         self.assertEqual(summary["served_models"], [model] if expected else [])
 
+    def test_cancelled_frame_route_does_not_require_complete_accounting(self) -> None:
+        model = "gemini-4-neon"
+        start = {"type": "assistant.turn_start", "data": {"turnId": "0"}}
+        end = {"type": "assistant.turn_end", "data": {"turnId": "0"}}
+        next_start = {"type": "assistant.turn_start", "data": {"turnId": "1"}}
+        next_usage = {"type": "assistant.usage", "data": _usage(model=model, turnId="1")}
+        partial = {"model": model, "turnId": "0", "inputTokens": 100, "outputTokens": 20}
+        cancel_resp = {"result": {"stopReason": "cancelled"}}
+
+        for usage_event in (
+            {"type": "assistant.usage", "data": partial},
+            {"type": "session.usage_record", "data": {"usage": partial}},
+        ):
+            for shape, tail, response, complete_calls in (
+                ("open_with_usage", [next_start, next_usage], None, 1),
+                ("closed", [], cancel_resp, 0),
+                ("empty_tail", [next_start], cancel_resp, 0),
+            ):
+                for followup in (False, True):
+                    with self.subTest(kind=usage_event["type"], shape=shape, followup=followup):
+                        summary = driver._summarize_events_slice(
+                            [start, usage_event, end, *tail], response,
+                            followup=followup, turn_status="cancelled", requested_model=model,
+                        )
+                        self.assertEqual(summary["served_models"], [model])
+                        self.assertTrue(summary["route_verified"])
+                        self.assertFalse(summary["event_frames_complete"])
+                        self.assertEqual(summary["usage_event_count"], complete_calls)
+
     def test_cancelled_followup_allows_idless_empty_tail_after_user_boundary(self) -> None:
         model = "gemini-4-neon"
         turn1 = [
@@ -3501,10 +3530,13 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
 
         turn1 = frame("0")
         turn1_summary = driver._summarize_events_slice(turn1, end_resp, requested_model=model)
-        late_usage = turn1[1]
+        late_usage = {"type": "session.usage_record", "data": {
+            "model": "ignored-envelope-model", "usage": turn1[1]["data"],
+        }}
         late_reply = {"type": "assistant.message", "turnId": "0", "data": {"content": "Done."}}
         boundary = {"type": "user.message", "data": {"content": "Repair."}}
         frame2 = frame("1")
+        empty_tail = {"type": "assistant.turn_start", "data": {"turnId": "2"}}
 
         def summarize(events):
             t1, t2, _, unassigned_ok = driver._summarize_followup(
@@ -3518,7 +3550,7 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
         for shape, events in (
             ("open_with_usage", frame2[:2]),
             ("closed", frame2),
-            ("empty_tail", [*frame2, {"type": "assistant.turn_start", "data": {"turnId": "2"}}]),
+            ("empty_tail", [*frame2, empty_tail]),
         ):
             for prompt in ([], [boundary]):
                 with self.subTest(shape=shape, explicit_boundary=bool(prompt)):
@@ -3527,31 +3559,46 @@ class TestCancelledTurnChk2RouteVerification(unittest.TestCase):
                     self.assertTrue(summary["route_verified"])
                     self.assertEqual(summary["usage_event_count"], 1)
                     summary, _ = summarize([late_usage, *prompt, events[0], late_reply, *events[1:]])
-                    self.assertFalse(summary["route_verified"])
+                    self.assertEqual(summary["route_verified"], not prompt)
 
-        for reused in (turn1[:1], turn1):
-            for tail in ([], [{"type": "assistant.turn_start", "data": {"turnId": "2"}}]):
-                with self.subTest(reused_frame_closed=len(reused) == 3, open_tail=bool(tail)):
-                    events = [*reused, *frame2, *tail]
+        reused_tool = {"type": "tool.execution_start", "data": {"arguments": {"command": "ls"}}}
+        distinct_tool = {"type": "tool.execution_start", "data": {"arguments": {"command": "python check.py"}}}
+        for reused_tail in ([], turn1[1:]):
+            for tail in ([], [empty_tail]):
+                with self.subTest(reused_frame_closed=bool(reused_tail), open_tail=bool(tail)):
+                    events = [turn1[0], reused_tool, *reused_tail, *frame2[:2], distinct_tool, frame2[2], *tail]
                     _, summary, _, _ = driver._summarize_followup(
                         turn1_summary, turn1, events, events,
                         end_resp, cancel_resp, turn2_status="cancelled", model=model,
                         shutdown_confirmed=True,
                     )
                     self.assertFalse(summary["route_verified"])
+                    self.assertEqual(summary["served_models"], [])
+                    self.assertEqual(summary["usage_event_count"], 1)
+                    self.assertEqual(summary["per_call_usage"][0]["input_tokens"], 100)
+                    self.assertEqual(summary["event_frames_complete"], not tail)
+                    self.assertEqual(summary["tool_call_count"], 1)
+                    self.assertTrue(summary["python_executed"])
 
         for key in ("model", "modelId", "selectedModel", "newModel", "previousModel"):
             for envelope in ("event", "data"):
-                with self.subTest(key=key, envelope=envelope):
+                for name in (model, "foreign-model", ""):
                     metrics = {"type": "session.usage_record", "data": {"modelMetrics": {model: {}}}}
                     if envelope == "event":
-                        metrics[key] = "foreign-model"
+                        metrics[key] = name
                     else:
-                        metrics["data"][key] = "foreign-model"
-                    summary, unassigned_ok = summarize([late_usage, metrics, boundary, *frame2])
-                    self.assertTrue(summary["route_verified"])
-                    self.assertEqual(summary["usage_event_count"], 1)
-                    self.assertFalse(unassigned_ok)
+                        metrics["data"][key] = name
+                    for placement, events in (
+                        ("unassigned", [metrics, boundary, *frame2]),
+                        ("open", [boundary, *frame2[:2], metrics]),
+                        ("closed", [boundary, *frame2, metrics]),
+                        ("before_empty_tail", [boundary, *frame2, metrics, empty_tail]),
+                    ):
+                        with self.subTest(key=key, envelope=envelope, name=name, placement=placement):
+                            summary, unassigned_ok = summarize([late_usage, *events])
+                            self.assertEqual(summary["route_verified"], name == model or placement == "unassigned")
+                            self.assertEqual(unassigned_ok, name == model or placement != "unassigned")
+                            self.assertEqual(summary["usage_event_count"], 1)
 
     def test_pr8_hrlcc_cancelled_turn2_chk2_attribution_and_negative_controls(self) -> None:
         model = "gemini-4-neon"
