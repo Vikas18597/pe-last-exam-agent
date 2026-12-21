@@ -152,6 +152,155 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["model"], "gemini-4-neon")
         self.assertEqual(body["reasoning_effort"], "high")
 
+    async def test_openai_client_captures_and_replays_nested_thought_signature_and_reasoning_usage(
+        self,
+    ) -> None:
+        import httpx2
+        from openai import AsyncOpenAI
+
+        nested_sig = "sig-nested-turn-1-base64"
+        msg_sig = "sig-message-turn-2-base64"
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Run bash",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                },
+            }
+        ]
+        base_messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "Use bash to run echo 2+2"},
+        ]
+
+        responses = iter(
+            [
+                {
+                    "id": "turn-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "gemini-4-neon",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_live_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "bash",
+                                            "arguments": '{"command":"echo 2+2"}',
+                                        },
+                                        "extra_content": {
+                                            "google": {
+                                                "thought_signature": nested_sig,
+                                            }
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 740,
+                        "completion_tokens": 21,
+                        "total_tokens": 785,
+                    },
+                },
+                {
+                    "id": "turn-2",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gemini-4-neon",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Output: `4`",
+                                "extra_content": {
+                                    "google": {
+                                        "thought_signature": msg_sig,
+                                    }
+                                },
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 804,
+                        "completion_tokens": 6,
+                        "total_tokens": 842,
+                    },
+                },
+            ]
+        )
+        sent: list[httpx2.Request] = []
+
+        def capture(outbound: httpx2.Request) -> httpx2.Response:
+            sent.append(outbound)
+            return httpx2.Response(200, json=next(responses))
+
+        async with AsyncOpenAI(
+            api_key="offline-test",
+            base_url="https://model.invalid/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(capture)),
+            max_retries=0,
+        ) as sdk:
+            client = OpenAIModelClient()
+            with patch.object(client, "_get_client", return_value=sdk):
+                req1 = build_request(
+                    "gemini-4-neon", base_messages, tools, effort="high"
+                )
+                reply1 = await client.complete(req1)
+
+                self.assertEqual(
+                    reply1.raw_message["tool_calls"][0]["extra_content"]["google"][
+                        "thought_signature"
+                    ],
+                    nested_sig,
+                )
+                self.assertEqual(reply1.usage.input_tokens, 740)
+                self.assertEqual(reply1.usage.output_tokens, 45)
+
+                turn2_messages = [
+                    *base_messages,
+                    reply1.raw_message,
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_live_1",
+                        "content": "4",
+                    },
+                ]
+                req2 = build_request(
+                    "gemini-4-neon", turn2_messages, tools, effort="high"
+                )
+                reply2 = await client.complete(req2)
+
+        self.assertEqual(len(sent), 2)
+        turn2_body = json.loads(sent[1].content)
+        self.assertEqual(
+            turn2_body["messages"][2]["tool_calls"][0]["extra_content"]["google"][
+                "thought_signature"
+            ],
+            nested_sig,
+        )
+        self.assertEqual(
+            reply2.raw_message["extra_content"]["google"]["thought_signature"],
+            msg_sig,
+        )
+        self.assertEqual(reply2.usage.input_tokens, 804)
+        self.assertEqual(reply2.usage.output_tokens, 38)
+
 
 if __name__ == "__main__":
     unittest.main()

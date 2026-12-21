@@ -455,6 +455,140 @@ class PromptCachingTests(unittest.TestCase):
         self.assertEqual(u_dict, Usage(1000, 50, 750, 250))
         self.assertEqual(parse_usage(None), Usage(0, 0, 0, 0))
 
+    def test_parse_usage_counts_hidden_gemini_reasoning_remainder_as_output(self) -> None:
+        # Real Gemini OpenAI-compat usage shapes from W21-1a v2 (no completion_tokens_details).
+        self.assertEqual(
+            parse_usage({"prompt_tokens": 740, "completion_tokens": 21, "total_tokens": 785}),
+            Usage(740, 45, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage({"prompt_tokens": 804, "completion_tokens": 6, "total_tokens": 842}),
+            Usage(804, 38, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage({"prompt_tokens": 177, "completion_tokens": 40, "total_tokens": 330}),
+            Usage(177, 153, 0, 0),
+        )
+        # SDK-style object with completion_tokens_details=None also counts remainder.
+        sdk_obj = SimpleNamespace(
+            prompt_tokens=740,
+            completion_tokens=21,
+            total_tokens=785,
+            completion_tokens_details=None,
+        )
+        self.assertEqual(parse_usage(sdk_obj), Usage(740, 45, 0, 0))
+
+        # When reasoning_tokens detail is already present, do not double-count remainder.
+        self.assertEqual(
+            parse_usage(
+                {
+                    "prompt_tokens": 740,
+                    "completion_tokens": 21,
+                    "total_tokens": 785,
+                    "completion_tokens_details": {"reasoning_tokens": 24},
+                }
+            ),
+            Usage(740, 21, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage(
+                SimpleNamespace(
+                    prompt_tokens=740,
+                    completion_tokens=21,
+                    total_tokens=785,
+                    completion_tokens_details=SimpleNamespace(reasoning_tokens=0),
+                )
+            ),
+            Usage(740, 21, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage(
+                {
+                    "input_tokens": 740,
+                    "output_tokens": 21,
+                    "total_tokens": 785,
+                    "output_tokens_details": {"reasoning_tokens": 24},
+                }
+            ),
+            Usage(740, 21, 0, 0),
+        )
+
+        # Zero, negative, or incomplete totals leave output_tokens untouched.
+        self.assertEqual(
+            parse_usage({"prompt_tokens": 740, "completion_tokens": 21, "total_tokens": 761}),
+            Usage(740, 21, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage({"prompt_tokens": 740, "completion_tokens": 21, "total_tokens": 700}),
+            Usage(740, 21, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage({"completion_tokens": 21, "total_tokens": 785}),
+            Usage(0, 21, 0, 0),
+        )
+        self.assertEqual(
+            parse_usage(
+                {
+                    "prompt_tokens": 740,
+                    "completion_tokens": 21,
+                    "total_tokens": float("nan"),
+                }
+            ),
+            Usage(740, 21, 0, 0),
+        )
+
+    def test_gemini_nested_tool_call_thought_signature_preserved_verbatim(self) -> None:
+        nested_sig = "sig-nested-tool-call-324b"
+        raw_assistant = {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_nested_1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": '{"command":"echo 2+2"}'},
+                    "extra_content": {"google": {"thought_signature": nested_sig}},
+                }
+            ],
+        }
+        from harness.model_client import ModelReply
+
+        turn1 = ModelReply(
+            content="",
+            tool_calls=list(raw_assistant["tool_calls"]),
+            raw_message=raw_assistant,
+            finish_reason="tool_calls",
+            usage=Usage(input_tokens=740, output_tokens=45),
+        )
+        turn2 = make_text_reply(
+            "Output: 4",
+            usage=Usage(input_tokens=804, output_tokens=38),
+        )
+        session = _StubSession(instruction="Run echo 2+2")
+        client = ScriptedModelClient([turn1, turn2])
+        gate = SimpleNamespace(
+            snapshot=AsyncMock(return_value={}),
+            inspect=AsyncMock(return_value=(True, [], None, {})),
+        )
+        answer = asyncio.run(
+            Agent(
+                session,
+                client,
+                Settings(model="gemini-4-neon", effort="high"),
+                gate_bridge=gate,
+            ).run()
+        )
+        self.assertEqual(answer, "Output: 4")
+        self.assertEqual(len(client.requests), 2)
+        replayed_msg = client.requests[1]["messages"][2]
+        self.assertEqual(
+            replayed_msg["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            nested_sig,
+        )
+        self.assertEqual(
+            cache_prefix_digest(client.requests[1], message_count=2),
+            cache_prefix_digest(client.requests[0]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
