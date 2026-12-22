@@ -1,6 +1,6 @@
 # Readiness checklist
 
-**Last updated: 2026-12-22.** One row per gate between us and a scored
+**Last updated: 2026-12-23.** One row per gate between us and a scored
 dev run or a valid submission. It replaces the old plan's "Phase 0" and
 "Questions for the captain". Plan steps are in [`plan.md`](plan.md);
 facts and sources in [`competition-notes.md`](competition-notes.md).
@@ -67,13 +67,14 @@ rule: no paid API calls without written repo-owner approval.
 ## `submission-release`
 
 The repo owner authorizes the licence, the App access, going public at
-close and the submission itself. Licence approval and the App install are
-recorded below; the remaining decisions still need authorization.
+close and the submission itself. Licence approval, the App install and
+approval to go public are recorded below; the remaining decisions still
+need authorization.
 
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
 | Licence: Apache-2.0 or MIT | **confirmed** | Owner approved **Apache-2.0** on 2026-12-15; root `LICENSE` committed ([notes §1](competition-notes.md#1-timeline-and-entry-rules)) | Nothing now |
-| ple-submission GitHub App installed for this repo only | **confirmed** | The owner reported installing it on this repo on 2026-12-22; our token cannot list app installs. Needed because the repo is private ([notes §2](competition-notes.md#2-what-we-must-submit)) | Nothing now |
-| Repo made public when the competition closes | **held** | Owner decision (notes §2) | Release |
+| ple-submission GitHub App installed for this repo only | **confirmed** | Installed on 2026-12-22; the owner's screenshot shows this as the only selected repo. Needed because the repo is private ([notes §2](competition-notes.md#2-what-we-must-submit)) | Nothing now |
+| Repo made public when the competition closes | **confirmed** (approval only; not done yet) | Owner approved it on 2026-12-23, only after the close at 2027-01-05 23:59 UTC and never before. First scan the full git history for secrets and gated exam text; if anything is found, stop and tell the owner (notes §2) | The switch itself waits for the close and a clean scan |
 | Team and prize eligibility | **held** | Owner confirmation needed if relevant. Joining does not prove prize eligibility (notes §1) | Release |
 | Final submission SHA in the Writeup and on Kaggle | **held** | No final commit yet. The owner authorizes the submission; the SHA is checked on 3 Jan | Release |

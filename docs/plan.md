@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-22 (W21-7 result; submission app installed).**
+**Last updated: 2026-12-23 (paid route closed; date for going public approved).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -250,6 +250,11 @@ capped verification canaries only (`W21-1` used about USD 3.87 estimated
 actual / USD 4.52 metered); about USD 11 remains and is held in reserve
 ([readiness](readiness.md#model-access-budget)). Electricity and storage
 still have a cost.
+
+**Dev artifacts use the free local-model route.** The paid route is closed:
+on 2026-12-22 (UTC) Google refused our one approved paid handshake to
+`gemini-2.5-flash-lite` ([notes §9](competition-notes.md#using-a-model-of-our-own-local-runs-only)).
+No task ran. The bill for that call is not yet confirmed.
 
 **Resource arithmetic (estimates, not promises).** One dev slot, run
 serially: 6 CPUs and 16.25 GB RAM. Images: about 10 GB of base images
@@ -508,6 +513,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-23: Closed the paid route for dev artifacts after the refused
+  handshake ([§7](#7-budget-and-resources)); they use the free local-model
+  route. The owner approved making the repo public, only after the competition
+  closes ([readiness](readiness.md#submission-release)).
 - 2026-12-22: W21-7 decided: keep `N0`, do not adopt `T1D`, and drop the claim
   that Neon dominates Opus 5.5. The owner also installed the ple-submission
   GitHub App ([readiness](readiness.md#submission-release)). No cash spent, and

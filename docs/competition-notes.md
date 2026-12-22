@@ -735,6 +735,11 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   disclose it in the writeup ([`eval/README.md`][ple-eval]).
 - `kit/model_proxy/start.sh` is a LiteLLM proxy on Vertex AI. It bills
   **our own** Google Cloud project.
+- Our one approved paid test call to `gemini-2.5-flash-lite` (Gemini API,
+  2026-12-22 20:21 UTC) was refused with HTTP 404, "no longer available to
+  new users". No task ran, and the bill is not yet confirmed. This tells us
+  nothing about other models. What we do instead is in
+  [plan §7](plan.md#7-budget-and-resources).
 
 ### Organizer rulings on dev models
 
