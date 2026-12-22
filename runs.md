@@ -55,9 +55,9 @@ for the token counter discrepancy and how the harness handles it.
 
 ## W21-7: T1D on Opus 5.5
 
-`T1D` is the 71-word Turn-1 checklist that did not help Gemini 4 Neon on Dec 18 (`W19-B-T1D`). These runs test the same prompt on `claude-opus-5.5`. They used Copilot's loop, not the submitted agent, on four deterministic tasks. Neon was not re-run.
+`T1D` is the 71-word Turn-1 checklist that did not help Gemini 4 Neon on Dec 18 (`W19-B-T1D`). This four-task practice screen used the same prompt on `claude-opus-5.5` in Copilot's loop. Neon was not re-run.
 
-**Result: no detectable gain.** We did not establish that any change helped both models.
+**Result: no detectable gain.**
 
 Rules fixed before the runs. The baseline is the mean of a task's three `N0` runs.
 
@@ -96,5 +96,5 @@ Every new run, in schedule order. All 12 are valid: each was served only by `cla
 - **Cache:** the combined `N0` cache hit rate is `94.8%` by input tokens (90,338,019 cached of 95,288,090 input tokens); the older `W19-A1` row's `92.1%` averages per-run rates, while that cohort's token-weighted rate is `94.5%`.
 - **Control drift:** the new `N0` mean is `0.6735` against `0.5600` on Dec 17. Nearly all of it is one `HRLCC` run. Against the Dec 17 controls alone the gain is `+0.0365`, still under `0.07`.
 - **Credits:** `8,259.3` included Copilot credits with the smoke call, from each session's own usage. The cap was `12,000`. The shared account counter showed a smaller drop (`5,785`) just after the last run; we have not proved why.
-- **Settings judgment:** the fixed rules name a missing memory cap and a different CLI version as changed settings. They do not name rebuilt task images or uneven pair starts. Before any scores, we recorded that three task images had been rebuilt as a possible source of control drift. Pair 2 began 75 s apart because the laptop was low on memory, so we judged that gap after it happened. We counted neither difference as a settings change. Counting either one would make the outcome **Cannot tell**.
+- **Settings judgment:** the fixed rules name a missing memory cap and a different CLI version as changed settings. They do not name rebuilt task images or uneven pair starts. Before any scores, we recorded that three task images had been rebuilt as a possible source of control drift. Pair 2 began 75 s apart because the laptop was low on memory, so we judged that gap after it happened. We counted neither difference as a settings change. Counting either one would make the outcome **Cannot tell**. The late start did not meet [the general paired-launch rule](docs/experiment-architecture.md#1-threat-model-and-isolation-guarantees); this verdict applies only to the W21-7 practice screen.
 - **After-the-fact checks:** leaving out both pair 2 runs gives `-0.0036` with seven valid `T1D` runs and two remaining `MVCS` controls. Using only the Dec 22 controls from the same session as `T1D` gives `-0.0770`. Neither check replaces the fixed baseline.

@@ -2,7 +2,7 @@
 
 - **Submission Commit SHA:** `[TBD: FINAL-40-CHAR-SUBMISSION-SHA]` *(audited Wave 21 baseline: `955103379ff73f980be9ae08121141f7a14b8f32`)*
 - **Repository:** `https://github.com/Vikas18597/pe-last-exam-agent` (Apache-2.0) | **Stage-2 Model:** `google-cloud/gemini-4-neon` (`REASONING_EFFORT="high"`)
-- **Draft Status:** Stage-1 draft (`2026-12-21`); live Vertex canary, remaining dev coverage, and final figures are pending before the 2027-01-03 freeze.
+- **Draft Status:** Stage-1 draft (`2026-12-21`); remaining dev coverage and final figures are pending before the 2027-01-03 freeze.
 
 ---
 
@@ -97,14 +97,14 @@ We ran two models on four deterministic tasks with the same `N0` prompt at `high
 
 The Neon and Opus scores were within noise. Neither model met `CWFP` `H03`/`H12`/`H17` or `MVCS` `H07`.
 
-**One change, two models.** `T1D`, the Turn-1 checklist, is the only change we tested on both. We fixed the rules first: model and settings checks take precedence. It helps Opus if the mean gain is at least `0.07` and two tasks beat their baseline in both seeds.
+**One change, two models.** `T1D`, the Turn-1 checklist, is the only change we tested on both. The [rules fixed before the Opus runs](../runs.md#w21-7-t1d-on-opus-55) put validity before gain.
 
-| Model | `N0` | `T1D` (8 runs) | Gain | Ref USD | Wall |
+| Model | `N0` | `T1D` (8 runs) | Gain | Ref cost vs `N0` | Time vs `N0` |
 |---|---:|---:|---:|---:|---:|
 | Neon (Dec 18, not re-run) | `0.5817` | `0.5538` | `-0.0279` | `+30.2%` | `+55.8%` |
 | Opus 5.5 (Dec 22) | `0.5978` | `0.5965` | `-0.0013` | `+6.7%` | `+5.6%` |
 
-On Opus, the model and settings checks passed. The gain fell short and only one task passed the two-seed test: **no detectable gain**. We did not establish that any change helped both models. `HRLCC` alone ranged from `0.39` to `1.00` across Opus controls. The [run log](../runs.md#w21-7-t1d-on-opus-55) lists every run and explains how we treated the rebuilt images and late start.
+All eight Opus treatment runs were valid, and the model and settings checks passed. The gain fell short and only one task beat its baseline in both seeds: **no detectable gain**. We did not establish that any change helped both models. `HRLCC` alone ranged from `0.39` to `1.00` across Opus controls.
 
 ---
 
@@ -125,7 +125,7 @@ On Opus, the model and settings checks passed. The gain fell short and only one 
 
 `[TBD: Figure 3 — Score-vs-Cost Pareto Frontier Plot]`
 
-Output tokens drive **`53.3%`** of `W18-N0` cost, uncached input **`32.0%`**, cached input **`14.7%`** (`90.2%` hit). The Turn-1 checklist cost `+30.2%` and scored `-0.0279`. Against historical multi-seed `N0`, `xhigh` Seed 1 cost `+102.2%` for an unpaired `+0.0030`, not an effort-effect estimate. The cheaper `W18-B2` also scored lower than its control. On a smaller slice, `N0` cost **`~0.45x`** the organizer's `hermes` dev reference per task.
+Output tokens drive **`53.3%`** of `W18-N0` cost, uncached input **`32.0%`**, cached input **`14.7%`** (`90.2%` hit). The Turn-1 checklist raised reference costs on both models (see Criterion 3). Against historical multi-seed `N0`, `xhigh` Seed 1 cost `+102.2%` for an unpaired `+0.0030`, not an effort-effect estimate. The cheaper `W18-B2` also scored lower than its control. On a smaller slice, `N0` cost **`~0.45x`** the organizer's `hermes` dev reference per task.
 
 ---
 
@@ -134,5 +134,5 @@ Output tokens drive **`53.3%`** of `W18-N0` cost, uncached input **`32.0%`**, ca
 1. **Dev vs. Stage-2 Boundary:** `W18`–`W20` and `W21-7` scores ran at `₹0` via our local personal GitHub Copilot CLI ACP driver (`tools/acp/acp_single_session_driver.py`), **not** Stage-2 `serve.py` against Vertex AI. Per organizer ruling ([Kaggle `discussion/757726`](https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/757726)), personal subscriptions and alternate models are allowed for dev iteration and Criterion 3 when disclosed. All `checks` runs used `judge = none` (`gemini-4-neon` judged only the falsified `W19-B-Dlite` test).
 2. **`artifacts/` Integrity (`W21-0`):** Historical `W18-N0` ACP deliverables were deleted post-grading; we **never** commit ACP outputs as Stage-1 `artifacts/` or forge `manifest.json` `harness.tree`. Our `W21-0` 1-task canary (`DCSM`) passed `kit artifacts` (`exit 0`, `accepted: true`); official final-commit `artifacts/` will be generated natively by `eval/run.py` running `serve.py`.
 3. **Pre-Freeze Milestones (by 2027-01-03):**
-   - **`[TBD: W21-1 — Live Vertex Canary]`:** Verify live `thought_signature` replay, bare `{"type": "object"}` `mcp_call_tool.arguments` acceptance on a real MCP task, observed implicit cache rate, and `max_output_tokens=32_000` headroom.
+   - **Live Vertex canary deferred:** The [current dev plan](plan.md#7-budget-and-resources) does not schedule another paid canary. The planned checks were live `thought_signature` replay, bare `{"type": "object"}` `mcp_call_tool.arguments` acceptance on a real MCP task, implicit cache rate, and `max_output_tokens=32_000` headroom.
    - **`[TBD: W21-2 — Official 29/29 Dev Artifacts]`:** Run `eval/run.py` on all 29 dev tasks for `gemini-4-neon`, including confirmation-only `roof-deck-design` and `frame-extension-method`. Opus coverage for Criterion 3 is four tasks, not 29. Pass `kit artifacts` within the [submission limits](competition-notes.md#2-what-we-must-submit), watch Solar `nextcloud_browser` ([google-research/ple#14](https://github.com/google-research/ple/issues/14)), disclose `JUDGE_MODEL`, and freeze the final 40-char commit SHA.

@@ -116,6 +116,5 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
   the final submission. The [capped canary](runs.md) is documented without
   its artifacts.
-- The Writeup itself: only its outline exists
-  ([`docs/writeup-outline.md`](docs/writeup-outline.md)).
+- The final Writeup: see the [Stage 1 draft](docs/stage1-writeup-draft.md).
 - Dev task data: never committed (see `AGENTS.md`).
