@@ -264,21 +264,25 @@ From the [Guide][guide], the [Agents][agents] page and the
   `5xx`) log `transient model error` on every retry and back off with each
   sleep capped at 60 s, honoring numeric `Retry-After` headers within that
   cap. Remaining episode time bounds the sleep and is checked again just
-  before dispatch. The retry line records an actual dispatch, not a planned
-  retry that ran out of time. A solver retry is sent only while
+  before dispatch. An admitted retry starts with its log line; the log send
+  and model call share one deadline. A refused retry emits no retry line.
+  A solver retry is sent only while
   more than the wrap-up reserve plus 5 s remains; when that budget runs out
   the harness enters wrap-up (carrying any pending `Retry-After`) instead of
   failing. This handoff and subsequent wrap-up retries require at least
   15 s at dispatch; the wrap-up phase allows up to six transient retries
-  after its first call. When wrap-up retries run out, only the ordinary
-  solver can return its latest nonempty assistant summary; a repair with no
-  fresh final ends with an error. Without a
+  after its first call. Wrap-up exhaustion logs exactly one
+  `wrap_up_exhausted` line with `reason=count` or `reason=deadline`, distinct
+  from solver retry-budget exhaustion. Only the ordinary solver can return
+  its latest nonempty assistant summary in this case; an empty summary or a
+  repair with no fresh final ends with an error. Without a
   deadline the six-step schedule ends with an error. Non-transient statuses
   (such as `400` and `402`) fail fast, with one exception: when the opt-in
   `HARNESS_OVERFLOW_ELISION` is on, a context-overflow `400` that frees
   history re-sends the request after a `context_elision` log line (stages 1-3
   only), subject to the same deadline check and retry logging. A refused or
-  exhausted elision replay stays terminal. Each model call is bounded by
+  exhausted elision replay stays terminal without exposing upstream error
+  text. Each model call is bounded by
   the remaining episode time, so the harness cannot overrun the deadline.
   Optional `CC-EVG` cold verification remains a single fail-open attempt
   without retries.

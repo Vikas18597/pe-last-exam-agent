@@ -62,6 +62,10 @@ WRAP_UP_NOTE = (
 )
 
 
+class _WrapUpRetryLimit(asyncio.TimeoutError):
+    pass
+
+
 def load_system_prompt() -> str:
     """Loads the frozen Wave 11 system prompt and verifies its SHA-256."""
     data = SYSTEM_PROMPT_PATH.read_bytes()
@@ -761,12 +765,15 @@ class Agent:
 
             try:
                 reply = await self._call_with_recovery(messages, wrap_up=wrap_up)
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as exc:
                 if not wrap_up:
                     self._wrap_up_forced = True
                     continue
+                reason = "count" if isinstance(exc, _WrapUpRetryLimit) else "deadline"
+                await self.session.log(f"wrap_up_exhausted: reason={reason}")
                 if require_final or not self.last_text.strip():
-                    raise ModelError(None, "no final model output before deadline") from None
+                    detail = "after wrap-up retry limit" if reason == "count" else "before deadline"
+                    raise ModelError(None, f"no final model output {detail}") from None
                 return self.last_text
             self.turns += 1
             self.usage.add(reply.usage)
@@ -894,10 +901,12 @@ class Agent:
                 status = retry_error.status
                 if self._retry_window_closed(self._retry_budget(left, wrap_up), wrap_up):
                     if status == 400:
-                        raise retry_error
+                        raise retry_error from None
                     if not wrap_up:
                         self._wrap_up_retry = retry_error, not_before_left, waited
-                    await self.session.log(f"model error (status={status}): retry budget exhausted")
+                        await self.session.log(
+                            f"model error (status={status}): retry budget exhausted"
+                        )
                     raise asyncio.TimeoutError() from retry_error
                 dispatched_retries += 1
                 retry_log = (
@@ -924,7 +933,7 @@ class Agent:
                             raise ModelError(
                                 400,
                                 "model context overflow; stopping without rewriting history",
-                            ) from exc
+                            ) from None
                         recovered = False
                         while applied_stage < 3:
                             applied_stage += 1
@@ -939,11 +948,14 @@ class Agent:
                                 recovered = True
                                 break
                         if recovered:
+                            retry_error = ModelError(
+                                400, "model context overflow; replay stopped at deadline"
+                            )
                             continue
                         raise ModelError(
                             400,
                             "model context overflow; unrecoverable after stage 3 elision",
-                        ) from exc
+                        ) from None
                     await self.session.log(
                         "non-retryable model error (status=400)"
                         if self.settings.enable_d_evg or self.settings.enable_cc_evg
@@ -965,13 +977,11 @@ class Agent:
                 retry_after = exc.retry_after
                 left = self.session.time_left()
                 budget = self._retry_budget(left, wrap_up)
-                if wrap_up and budget is not None and (
-                    budget <= 0 or retry_count >= len(RETRY_WAITS)
-                ):
-                    await self.session.log(
-                        f"model error (status={status}): retry budget exhausted"
-                    )
-                    raise asyncio.TimeoutError() from exc
+                if wrap_up and budget is not None:
+                    if budget <= 0:
+                        raise asyncio.TimeoutError() from exc
+                    if retry_count >= len(RETRY_WAITS):
+                        raise _WrapUpRetryLimit() from exc
                 if left is None and retry_count >= len(RETRY_WAITS):
                     await self.session.log(f"model error (status={status}): stopping after retries")
                     raise
@@ -1006,12 +1016,24 @@ class Agent:
                 raise asyncio.TimeoutError()
             timeout = budget
 
-        call_task = asyncio.create_task(self.client.complete(request))
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+
+        async def attempt() -> ModelReply:
+            if retry_log is not None:
+                await self.session.log(retry_log)
+                if deadline is not None and loop.time() >= deadline:
+                    raise asyncio.TimeoutError()
+                if self.session.cancelled.is_set():
+                    raise taskbridge.Cancelled()
+            return await self.client.complete(request)
+
+        call_task = asyncio.create_task(attempt())
         cancel_task = asyncio.create_task(self.session.cancelled.wait())
         try:
             done, _ = await asyncio.wait(
                 {call_task, cancel_task},
-                timeout=timeout,
+                timeout=None if deadline is None else deadline - loop.time(),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
@@ -1028,8 +1050,6 @@ class Agent:
                 call_task.add_done_callback(
                     lambda t: None if t.cancelled() else t.exception()
                 )
-            if retry_log is not None:
-                await self.session.log(retry_log)
 
 
 def make_handler(

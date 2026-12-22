@@ -336,7 +336,7 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 self.assertEqual(result["type"], "error")
                 transient_wrap_up = phase == "wrap_up" and (status is None or status == 503)
                 self.assertIn(
-                    "no final model output before deadline" if transient_wrap_up else message,
+                    "no final model output after wrap-up retry limit" if transient_wrap_up else message,
                     result["message"],
                 )
                 self.assertNotIn("final_message", result)
@@ -705,7 +705,20 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
             sleeps.append(seconds)
             clock["remaining"] -= seconds
 
-        def responder(_n: int, body: dict[str, Any]):
+        def responder(n: int, body: dict[str, Any]):
+            if n == 1:
+                return (
+                    200,
+                    _ok_completion_payload(
+                        "Progress before the outage.",
+                        tool_calls=[{
+                            "id": "t1",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command":"true"}'},
+                        }],
+                    ),
+                    {},
+                )
             phases.append("wrap_up" if "Time is almost up" in json.dumps(body) else "solver")
             return (503, {"error": {"message": "outage"}}, {})
 
@@ -715,7 +728,8 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         ):
             result, upstream, ev = await self._run_with_upstream(responder, settings=settings)
 
-        self.assertEqual(result["type"], "error")
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "Progress before the outage.")
         self.assertEqual(
             sleeps,
             [2.0, 4.0, 8.0, 16.0, 32.0] + [60.0] * 8 + [13.0]
@@ -724,17 +738,22 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         # The post-sleep dispatch at exactly wrap_up_sec + 5 s is refused, so the
         # 14th solver retry never reaches the upstream.
         self.assertEqual(phases, ["solver"] * 14 + ["wrap_up"] * 7)
-        self.assertEqual(upstream.attempts, 21)
+        self.assertEqual(upstream.attempts, 22)
         self.assertEqual(phases.count("wrap_up"), 7)
         self.assertAlmostEqual(clock["remaining"], reserve_threshold - 122.0, places=6)
         self.assertGreater(clock["remaining"], 0.0)
         retry_logs = [line for line in ev.logs if "transient model error" in line]
-        self.assertEqual(len(retry_logs), upstream.attempts - 1)
+        self.assertEqual(len(retry_logs), 20)
         self.assertIn("retrying in 13.0s (attempt=1)", retry_logs[13])
         self.assertEqual(
-            len([line for line in ev.logs if "retry budget exhausted" in line]), 2
+            [line for line in ev.logs if "retry budget exhausted" in line],
+            ["model error (status=503): retry budget exhausted"],
         )
-        self.assertFalse(any(line.startswith("turn ") for line in ev.logs), ev.logs)
+        self.assertEqual(
+            [line for line in ev.logs if line.startswith("wrap_up_exhausted:")],
+            ["wrap_up_exhausted: reason=count"],
+        )
+        self.assertEqual(sum(line.startswith("turn ") for line in ev.logs), 1)
 
     async def test_persistent_503_in_wrap_up_keeps_min_window_and_fails_without_final(self) -> None:
         # Spec: a wrap-up retry is dispatched only if live time_left >= 15 s.
@@ -755,6 +774,11 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
         # No prior assistant text exists, so the empty fallback is a failure.
         self.assertEqual(result["type"], "error")
+        self.assertIn("ModelError: no final model output", result["message"])
+        self.assertEqual(
+            [line for line in ev.logs if line.startswith("wrap_up_exhausted:")],
+            ["wrap_up_exhausted: reason=deadline"],
+        )
         self.assertEqual(sleeps, [2.0, 4.0, 1.0])
         self.assertEqual(upstream.attempts, 4)
         self.assertAlmostEqual(clock["remaining"], 15.0, places=6)
@@ -1028,15 +1052,87 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
             patch.object(taskbridge.Session, "log", timed_log),
             patch.object(MockEvaluator, "_handle_exec", exec_then_enter_wrap_up),
         ):
-            result, upstream, _ev = await self._run_with_upstream(slow_wrap_up)
+            result, upstream, ev = await self._run_with_upstream(slow_wrap_up)
 
         self.assertEqual(result["type"], "done")
         self.assertEqual(result["final_message"], "Progress summary before wrap-up.")
         self.assertEqual(upstream.attempts, 2)
+        self.assertEqual(
+            [line for line in ev.logs if line.startswith("wrap_up_exhausted:")],
+            ["wrap_up_exhausted: reason=deadline"],
+        )
         # The wrap-up call stops at the deadline set on wrap-up entry; 0.2 s covers
         # event-loop scheduling, not a minimum per-call timeout.
         self.assertEqual(len(summary_at), 1)
         self.assertLessEqual(summary_at[0], turn_deadline["wrap_up_deadline"] + 0.2)
+
+    async def test_wrap_up_retry_log_and_model_share_the_deadline(self) -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        real_log = taskbridge.Session.log
+        for stall_log in (False, True):
+            with self.subTest(stall_log=stall_log):
+                offset = 0.0
+                logged = False
+                logged_at_model_dispatch = []
+                log_cancelled = False
+
+                def clock() -> float:
+                    return real_time() + offset
+
+                deadline = clock() + 32.0
+
+                async def fake_sleep(_session: Any, seconds: float) -> None:
+                    nonlocal offset
+                    offset += seconds
+
+                async def log(session: Any, text: str) -> None:
+                    nonlocal offset, logged, log_cancelled
+                    if text.startswith("transient model error"):
+                        offset += 31.0 if stall_log else 16.0
+                        if stall_log:
+                            try:
+                                await asyncio.sleep(0.5)
+                            except asyncio.CancelledError:
+                                log_cancelled = True
+                                raise
+                        await real_log(session, text)
+                        logged = True
+                        return
+                    await real_log(session, text)
+
+                async def slow_retry(_request: dict[str, Any]):
+                    nonlocal offset
+                    logged_at_model_dispatch.append(logged)
+                    offset += 15.0
+                    await asyncio.sleep(0.5)
+                    return make_text_reply("Arrived after the deadline.")
+
+                client = ScriptedModelClient([ModelError(503, "outage"), slow_retry])
+                server, url = await _run_server(make_handler(client, Settings()))
+                ev = MockEvaluator()
+                with (
+                    patch.object(loop, "time", clock),
+                    patch.object(loop, "slow_callback_duration", 60.0),
+                    patch.object(taskbridge.Session, "time_left", lambda _: deadline - clock()),
+                    patch.object(taskbridge.Session, "log", log),
+                    patch("harness.agent._sleep_cancelable", side_effect=fake_sleep),
+                ):
+                    try:
+                        result = await ev.run_task(url, "Complete task")
+                    finally:
+                        server.close()
+                        await server.wait_closed()
+
+                self.assertEqual(result["type"], "error")
+                self.assertIn("ModelError: no final model output", result["message"])
+                self.assertEqual(len(client.requests), 1 if stall_log else 2)
+                self.assertEqual(logged_at_model_dispatch, [] if stall_log else [True])
+                self.assertEqual(log_cancelled, stall_log)
+                self.assertEqual(
+                    [line for line in ev.logs if line.startswith("wrap_up_exhausted:")],
+                    ["wrap_up_exhausted: reason=deadline"],
+                )
 
     async def test_optional_cold_verification_stays_single_attempt_and_fails_open(self) -> None:
         def responder(n: int, _body: dict[str, Any]):
