@@ -1019,16 +1019,11 @@ class Agent:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
 
-        async def attempt() -> ModelReply:
-            if retry_log is not None:
-                await self.session.log(retry_log)
-                if deadline is not None and loop.time() >= deadline:
-                    raise asyncio.TimeoutError()
-                if self.session.cancelled.is_set():
-                    raise taskbridge.Cancelled()
-            return await self.client.complete(request)
-
-        call_task = asyncio.create_task(attempt())
+        call_task = asyncio.create_task(self.client.complete(request))
+        log_task = (
+            asyncio.create_task(self.session.log(retry_log))
+            if retry_log is not None else None
+        )
         cancel_task = asyncio.create_task(self.session.cancelled.wait())
         try:
             done, _ = await asyncio.wait(
@@ -1050,6 +1045,9 @@ class Agent:
                 call_task.add_done_callback(
                     lambda t: None if t.cancelled() else t.exception()
                 )
+            if log_task is not None:
+                log_task.cancel()
+                await asyncio.gather(log_task, return_exceptions=True)
 
 
 def make_handler(

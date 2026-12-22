@@ -261,11 +261,12 @@ From the [Guide][guide], the [Agents][agents] page and the
   `OpenAIModelClient` defaults to `max_retries=0` so `Agent._call_with_recovery`
   is the sole retry owner ([model client](../harness/model_client.py);
   [agent](../harness/agent.py)). Transient errors (`None`, `408`, `409`, `429`,
-  `5xx`) log `transient model error` on every retry and back off with each
+  `5xx`) retry with a `transient model error` log and back off with each
   sleep capped at 60 s, honoring numeric `Retry-After` headers within that
   cap. Remaining episode time bounds the sleep and is checked again just
-  before dispatch. An admitted retry starts with its log line; the log send
-  and model call share one deadline. A refused retry emits no retry line.
+  before dispatch. The model call starts before its best-effort retry log;
+  any pending log send is cancelled and reaped when the attempt ends. A
+  refused retry emits no retry line.
   A solver retry is sent only while
   more than the wrap-up reserve plus 5 s remains; when that budget runs out
   the harness enters wrap-up (carrying any pending `Retry-After`) instead of
