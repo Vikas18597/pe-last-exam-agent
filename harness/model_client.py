@@ -7,7 +7,17 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import re
 from typing import Any, Protocol
+
+CONTEXT_FULL_RE = re.compile(
+    r"context.{0,40}(length|limit|window|too long|exceed|overflow)"
+    r"|prompt is too long"
+    r"|maximum context"
+    r"|token limit"
+    r"|too many tokens",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -233,19 +243,83 @@ def _stream_error_status(body: Any) -> int | None:
     return None
 
 
+# In-stream error `type` or `code` values that mark a bad request (organizer's set).
+_BAD_REQUEST = frozenset(
+    {"invalid_request_error", "context_length_exceeded", "invalid_value", "invalid_prompt"}
+)
+
+
+def _stream_error(body: Any) -> ModelError:
+    """Classifies an in-stream error event without repeating its text."""
+    status = _stream_error_status(body)
+    fields = body if isinstance(body, dict) else {}
+    names = {value for value in (fields.get("type"), fields.get("code")) if isinstance(value, str)}
+    if status is None and names & _BAD_REQUEST:
+        status = 400
+    message = fields.get("message")
+    if "context_length_exceeded" in names or (
+        isinstance(message, str) and CONTEXT_FULL_RE.search(message)
+    ):
+        return ModelError(status, "model stream reported a context overflow")
+    return ModelError(status, "model stream reported an error")
+
+
+# Token counts `_parse_usage` reads, by container (None is the usage object).
+_USAGE_COUNTS: dict[str | None, tuple[str, ...]] = {
+    None: (
+        "prompt_tokens", "input_tokens", "completion_tokens", "output_tokens",
+        "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+    ),
+    "prompt_tokens_details": ("cached_tokens", "cache_creation_tokens", "cache_write_tokens"),
+    "input_tokens_details": ("cached_tokens", "cache_creation_tokens"),
+    "completion_tokens_details": ("reasoning_tokens",),
+    "output_tokens_details": ("reasoning_tokens",),
+}
+_REASONING_COUNTS = frozenset(
+    {"completion_tokens_details.reasoning_tokens", "output_tokens_details.reasoning_tokens"}
+)
+
+
+def _usage_counts(usage: dict[str, Any]) -> set[str] | None:
+    """Names the token counts a usage report supplies, or None if one is malformed."""
+    supplied = set()
+    for container, names in _USAGE_COUNTS.items():
+        part = usage if container is None else usage.get(container)
+        if part is None:
+            continue
+        if not isinstance(part, dict):
+            return None
+        for name in names:
+            value = part.get(name)
+            if value is None:
+                continue
+            if not _is_token_count(value):
+                return None
+            supplied.add(name if container is None else f"{container}.{name}")
+    return supplied
+
+
+def _usage_complete(counts: set[str]) -> bool:
+    return bool(counts & {"prompt_tokens", "input_tokens"}) and bool(
+        counts & {"completion_tokens", "output_tokens"}
+    )
+
+
 # How long a finished reply waits for trailing usage or the end of the stream.
 STREAM_TAIL_SEC = 5.0
 # Head start on the caller's deadline, so a finished reply is never cancelled.
 STREAM_RETURN_MARGIN_SEC = 0.5
 
-# Text the API sends in fragments. Any other repeated string is an opaque value
-# (signature, id, name) that joining would corrupt, so its last value wins.
-_FRAGMENT_KEYS = frozenset(
-    {"content", "refusal", "reasoning", "reasoning_content", "arguments"}
-)
+# Text the API sends in fragments, joined only at their documented place. Any
+# other repeated string is an opaque value (signature, id, name, vendor data)
+# that joining would corrupt, so its last value wins.
+_JOINED_KEYS = {
+    "message": frozenset({"content", "refusal", "reasoning", "reasoning_content"}),
+    "function": frozenset({"arguments"}),
+}
 _SIGNATURE_KEY = "thought_signature"
 # What the finish reason completes; only extras such as signatures may follow it.
-_FROZEN_KEYS = _FRAGMENT_KEYS | {"role", "id", "type", "name"}
+_FROZEN_KEYS = frozenset().union(*_JOINED_KEYS.values()) | {"role", "id", "type", "name"}
 
 
 class _MalformedChunk(ValueError):
@@ -267,11 +341,14 @@ class _StreamAssembler:
 
     def __init__(self) -> None:
         self.finish_reason = ""
-        self.usage: Any = None
+        self.usage: dict[str, Any] | None = None
+        self._usage_counts: set[str] = set()
+        self._usage_rejected = False
         self._message: dict[str, Any] = {}
         self._calls: list[dict[str, Any]] = []
         self._call_indexes: list[int | None] = []
         self._by_index: dict[int, int] = {}
+        self._last: int | None = None
         self._replaced_signatures: list[tuple[int, int]] = []
         self._late_output = False
 
@@ -302,12 +379,26 @@ class _StreamAssembler:
             _expect(function.get("arguments"), str)
 
         if usage and any(value is not None for value in usage.values()):
-            self.usage = chunk.usage
-        self._merge(self._message, delta)
+            self._take_usage(usage)
+        self._merge(self._message, delta, "message")
         for fragment in fragments:
             self._add_call_fragment(fragment)
         if finish_reason and not self.finish_reason:
             self.finish_reason = finish_reason
+
+    def _take_usage(self, usage: dict[str, Any]) -> None:
+        # A good report is only replaced by an equally complete, valid one;
+        # a malformed count is never taken as a verified zero.
+        counts = _usage_counts(usage)
+        if self.usage is not None and (
+            counts is None
+            or (_usage_complete(self._usage_counts) and not _usage_complete(counts))
+            or ("total_tokens" in self._usage_counts and "total_tokens" not in counts)
+            or (self._usage_counts & _REASONING_COUNTS and not counts & _REASONING_COUNTS)
+        ):
+            self._usage_rejected = True
+        elif counts is not None:
+            self.usage, self._usage_counts = usage, counts
 
     def message(self) -> dict[str, Any]:
         message = {"role": "assistant", **_without_none(self._message)}
@@ -336,34 +427,58 @@ class _StreamAssembler:
             )
         if self._late_output:
             notes.append("ignored output sent after the finish reason")
+        if self._usage_rejected:
+            notes.append("ignored a later usage report that was incomplete or malformed")
         return tuple(notes)
 
-    def _find_call(self, index: int | None, call_id: str) -> int | None:
+    def _find_call(
+        self, index: int | None, call_id: str, function: dict[str, Any]
+    ) -> int | None:
+        position = None
         if index is None:
             if not call_id:
-                return len(self._calls) - 1 if self._calls else None
+                position = self._last
         else:
             position = self._by_index.get(index)
-            if position is not None:
+            if position is not None and call_id:
                 known_id = self._calls[position].get("id")
-                if not call_id or not known_id or call_id == known_id:
-                    return position
-        if not call_id:
+                if known_id and call_id != known_id:
+                    position = None
+        if position is None and call_id:
+            for candidate in reversed(range(len(self._calls))):
+                # The same id under another free index is a separate call.
+                if self._calls[candidate].get("id") == call_id and (
+                    index is None
+                    or index in self._by_index
+                    or self._call_indexes[candidate] is None
+                ):
+                    return candidate
+        if position is not None and not call_id and self._another_call(position, function):
             return None
-        for position in reversed(range(len(self._calls))):
-            # The same id under another free index is a separate call.
-            if self._calls[position].get("id") == call_id and (
-                index is None
-                or index in self._by_index
-                or self._call_indexes[position] is None
-            ):
-                return position
-        return None
+        return position
+
+    def _another_call(self, position: int, function: dict[str, Any]) -> bool:
+        """Whether an id-less fragment naming a function starts a new call."""
+        name = function.get("name")
+        known = (self._calls[position].get("function") or {}).get("name")
+        if not name or not known:
+            return False
+        if name != known:
+            return True
+        if not (function.get("arguments") or "").strip():
+            return False
+        try:
+            arguments = json.loads(self._calls[position]["function"].get("arguments") or "")
+        except (ValueError, RecursionError):
+            return False
+        return isinstance(arguments, dict)
 
     def _add_call_fragment(self, fragment: dict[str, Any]) -> None:
         fragment = dict(fragment)
         index = fragment.pop("index", None)
-        position = self._find_call(index, fragment.get("id") or "")
+        position = self._find_call(
+            index, fragment.get("id") or "", fragment.get("function") or {}
+        )
         if position is None:
             if self.finish_reason:
                 self._late_output = True
@@ -375,30 +490,32 @@ class _StreamAssembler:
             self._by_index[index] = position
             if self._call_indexes[position] is None:
                 self._call_indexes[position] = index
-        self._merge(self._calls[position], fragment)
+        self._last = position
+        self._merge(self._calls[position], fragment, "call")
 
     def _merge(
-        self, target: dict[str, Any], update: dict[str, Any], *, extra: bool = False
+        self, target: dict[str, Any], update: dict[str, Any], level: str = "extra"
     ) -> None:
+        joined = _JOINED_KEYS.get(level, frozenset())
         for key, value in update.items():
             current = target.get(key)
-            nested_extra = extra or key != "function"
-            if self.finish_reason and not extra and key in _FROZEN_KEYS:
+            child = "function" if level == "call" and key == "function" else "extra"
+            if self.finish_reason and level != "extra" and key in _FROZEN_KEYS:
                 self._late_output |= bool(value) and value != current
             elif current is None:
                 if isinstance(value, dict):
                     target[key] = {}
-                    self._merge(target[key], value, extra=nested_extra)
+                    self._merge(target[key], value, child)
                 else:
                     target[key] = value
             elif value is None or value == "":
                 continue
-            elif key in _FRAGMENT_KEYS and isinstance(current, str) and isinstance(value, str):
+            elif key in joined and isinstance(current, str) and isinstance(value, str):
                 target[key] = current + value
             elif value == current:
                 continue
             elif isinstance(current, dict) and isinstance(value, dict):
-                self._merge(current, value, extra=nested_extra)
+                self._merge(current, value, child)
             elif isinstance(current, list) and isinstance(value, list):
                 current.extend(value)
             else:
@@ -486,16 +603,14 @@ class OpenAIModelClient:
         except openai.APIStatusError as exc:
             raise _http_status_error(exc) from exc
         except (openai.APIError, ValueError, TimeoutError) as exc:
-            if stream is None and not isinstance(exc, openai.APIError):
+            if stream is None:
+                if isinstance(exc, openai.APIError):
+                    raise ModelError(None, str(exc)) from exc
                 raise
             # Once finished, the reply stands however its stream ends.
             if not assembler.finish_reason:
                 if isinstance(exc, openai.APIError):
-                    raise ModelError(
-                        _stream_error_status(exc.body),
-                        str(exc),
-                        body=json.dumps(exc.body, default=str) if exc.body else "",
-                    ) from exc
+                    raise _stream_error(exc.body) from None
                 raise ModelError(None, "malformed model stream chunk") from None
         finally:
             if stream is not None:

@@ -439,14 +439,22 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   the non-streamed call returns. The finish reason is the dividing line:
   - Before it, a disconnect, early end or malformed chunk is a transient
     error, and the partial reply is discarded. An error event keeps its 4xx or
-    5xx status.
+    5xx status; without one, an organizer bad-request `type` or `code` (such
+    as `context_length_exceeded`) counts as 400. Its text is never logged or
+    returned; only a context overflow is noted, so overflow recovery still
+    runs.
   - After it, the reply is kept however the stream ends. The client waits at
     most 5 s, and never past the call's deadline, for usage or the end of the
     stream. It does not retry for missing usage.
 
-  A repeated `thought_signature` is replaced, never joined. Content-free
+  A repeated `thought_signature` is replaced, never joined; an empty one
+  counts as absent. Tool calls sent without an id split the way the
+  [organizer's sample](https://github.com/google-research/ple/blob/main/sample_submissions/custom-openai/serve.py)
+  does. A later usage report replaces an earlier one only
+  if it is valid and at least as complete. Content-free
   `model stream warning:` lines report unknown usage (not a verified zero), a
-  changed signature, or output ignored after the finish reason. There is no
+  rejected later usage report, a changed signature, or output ignored after
+  the finish reason. There is no
   idle limit: the existing request and episode deadlines cover the whole
   stream.
 

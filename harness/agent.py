@@ -10,7 +10,6 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import hashlib
 from pathlib import Path
-import re
 from typing import Any
 
 from harness import VENDOR_DIR  # noqa: F401
@@ -26,7 +25,7 @@ from harness.gate_bridge import (
     PreExitGateBridge,
     verify_pre_exit_gate_hash,
 )
-from harness.model_client import ModelClient, ModelError, ModelReply, Usage
+from harness.model_client import CONTEXT_FULL_RE, ModelClient, ModelError, ModelReply, Usage
 from harness.model_rules import build_request, cache_mode_for
 from harness.snapshot import rollback_via_session, session_inputs_unchanged, snapshot_via_session
 from harness.tools import ToolRunner
@@ -43,14 +42,6 @@ RETRY_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
 MAX_RETRY_WAIT_SEC = 60.0
 RETRY_SAFETY_MARGIN_SEC = 5.0
 WRAP_UP_MIN_RETRY_WINDOW_SEC = 15.0
-CONTEXT_FULL_RE = re.compile(
-    r"context.{0,40}(length|limit|window|too long|exceed|overflow)"
-    r"|prompt is too long"
-    r"|maximum context"
-    r"|token limit"
-    r"|too many tokens",
-    re.IGNORECASE,
-)
 TIME_PACING_NOTE = (
     "Time pacing notice: approximately 20% of the episode wall-time budget "
     "remains. Prioritize finishing and verifying your final deliverables "
