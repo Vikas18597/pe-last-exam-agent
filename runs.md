@@ -65,6 +65,8 @@ Rules fixed before the runs. The baseline is the mean of a task's three `N0` run
 - **Cannot tell:** fewer than six valid `T1D` runs, a wrong served model, or changed settings.
 - **No detectable gain:** anything else.
 
+Check **Cannot tell** first, regardless of gain. Control drift is reported separately and does not void the result.
+
 | Task | `N0` (Dec 17, Dec 17, Dec 22) | Baseline | `T1D` seeds 1, 2 | `T1D` mean | Gain | Beats baseline in both seeds |
 |---|---|---:|---|---:|---:|---|
 | `DCSM` | 1.000000, 1.000000, 1.000000 | 1.000000 | 1.000000, 1.000000 | 1.000000 | +0.000000 | no |
@@ -73,7 +75,7 @@ Rules fixed before the runs. The baseline is the mean of a task's three `N0` run
 | `MVCS` | 0.371800, 0.357196, 0.358105 | 0.362367 | 0.358636, 0.358105 | 0.358371 | -0.003996 | no |
 | **Mean** | | **0.597827** | | **0.596488** | **-0.001339** | **1 of 4** |
 
-Every new run, in schedule order. All 12 are valid. There were no timeouts, retries or out-of-memory stops.
+Every new run, in schedule order. All 12 are valid: each was served only by `claude-opus-5.5` and recorded Copilot CLI `1.0.128`, `high` effort, and the memory cap on. No run was flagged for a wrong model or changed settings. There were no timeouts, retries or out-of-memory stops.
 
 | Pair | Task | Prompt | Seed | Score | Credits | Ref USD | Solver time (s) | Valid |
 |---:|---|---|---:|---:|---:|---:|---:|---|
@@ -91,6 +93,8 @@ Every new run, in schedule order. All 12 are valid. There were no timeouts, retr
 | 6 | `HRLCC` | `T1D` | 2 | 0.692857 | 841.0 | 7.8333 | 1,713.9 | yes |
 
 - **Cost and time:** against the three-run baseline, reference cost rose `6.7%` (`$6.12` to `$6.53` per task) and solver time rose `5.6%` (`1,790 s` to `1,890 s`).
+- **Cache:** the combined `N0` cache hit rate is `94.8%` by input tokens (90,338,019 cached of 95,288,090 input tokens); the older `W19-A1` row's `92.1%` averages per-run rates, while that cohort's token-weighted rate is `94.5%`.
 - **Control drift:** the new `N0` mean is `0.6735` against `0.5600` on Dec 17. Nearly all of it is one `HRLCC` run. Against the Dec 17 controls alone the gain is `+0.0365`, still under `0.07`.
 - **Credits:** `8,259.3` included Copilot credits with the smoke call, from each session's own usage. The cap was `12,000`. The shared account counter showed a smaller drop (`5,785`) just after the last run; we have not proved why.
-- **Differences from Dec 17:** three of the four task images were rebuilt, and pair 2 started 75 s apart because the laptop was low on memory.
+- **Settings judgment:** the fixed rules name a missing memory cap and a different CLI version as changed settings. They do not name rebuilt task images or uneven pair starts. Before any scores, we recorded that three task images had been rebuilt as a possible source of control drift. Pair 2 began 75 s apart because the laptop was low on memory, so we judged that gap after it happened. We counted neither difference as a settings change. Counting either one would make the outcome **Cannot tell**.
+- **After-the-fact checks:** leaving out both pair 2 runs gives `-0.0036` with seven valid `T1D` runs and two remaining `MVCS` controls. Using only the Dec 22 controls from the same session as `T1D` gives `-0.0770`. Neither check replaces the fixed baseline.

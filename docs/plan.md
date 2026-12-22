@@ -71,8 +71,9 @@ Issues; each work item below becomes one Issue when it starts.
 - **`W21-7` prompt test on a second model:** the `T1D` checklist, which did
   not help Neon, gave no detectable gain on Opus 5.5 either (`-0.0013` over
   four tasks). We did not establish that any change helped both models. The
-  runs used Copilot's loop, not the submitted agent
-  ([run log](../runs.md#w21-7-t1d-on-opus-55)).
+  runs used Copilot's loop, not the submitted agent. Model and settings
+  checks passed; the [run log](../runs.md#w21-7-t1d-on-opus-55) explains how
+  we treated the rebuilt images and late start.
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
