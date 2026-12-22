@@ -20,6 +20,8 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2026-12-21 | `W21-0-KitAudit` | `9551033` | `google-cloud/gemini-4-neon` *(mock HTTP)* | `kit check --cancel-test` (Arms D/S/B) + 6 wire checks | `smoke`, `mcp`, `cancel`, `DCSM` *(canary)* | `none` | 3 | conformance | — | 0.00 | ₹0 | mock (0 live) | 65.3 s/arm | PASS |
 | 2026-12-21 | `W21-1` | `7712cca` | `google-cloud/gemini-4-neon` | `eval/run.py` *(capped live canary)* / `high` | `data-center-site-model` (`DCSM`) | `none` | 1 | practice (canary) | 1.0000 | 3.87 | $4.52 metered (~$3.87 est.) | 1,120,713 / 22.4% | 4,234.0 | CAPPED |
 | 2026-12-22 | `W21-8` | `a0bd69c` | `google-cloud/gemini-4-neon` *(mock HTTP)* | `kit check --cancel-test` / `high` | `smoke`, `mcp`, `cancel` | `none` | 1 | conformance | — | 0.00 | ₹0 | mock (0 live) | — | PASS |
+| 2026-12-22 | `W21-7-T1D` | `4aa0795` | `google-cloud/claude-opus-5-5` | `t1d` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 8 | screen | 0.5965 | 6.5286 | ₹0 | 68,400,341 / 94.9% | 1,890.4 | NO DETECTABLE GAIN |
+| 2026-12-22 | `W21-7-N0` | `4aa0795` | `google-cloud/claude-opus-5-5` | `control` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 4 | screen (control) | 0.6735 | 6.0731 | ₹0 | 33,592,410 / 95.4% | 1,745.0 | BASELINE |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -50,3 +52,49 @@ tool result, and trailing user `WRAP_UP_NOTE`, with `wrap_up=True`,
 with `finish_reason="stop"` and zero tool calls. P2 was skipped.
 See [Gemini usage accounting](docs/competition-notes.md#gemini-usage-accounting)
 for the token counter discrepancy and how the harness handles it.
+
+## W21-7: T1D on Opus 5.5
+
+`T1D` is the 71-word Turn-1 checklist that did not help Gemini 4 Neon on Dec 18 (`W19-B-T1D`). This four-task practice screen used the same prompt on `claude-opus-5.5` in Copilot's loop. Neon was not re-run.
+
+**Result: no detectable gain.**
+
+Rules fixed before the runs. The baseline is the mean of a task's three `N0` runs.
+
+- **Helps Opus:** the four-task mean gain is at least `0.07`, and at least two tasks beat their baseline in both seeds.
+- **Cannot tell:** fewer than six valid `T1D` runs, a wrong served model, or changed settings.
+- **No detectable gain:** anything else.
+
+Check **Cannot tell** first, regardless of gain. Control drift is reported separately and does not void the result.
+
+| Task | `N0` (Dec 17, Dec 17, Dec 22) | Baseline | `T1D` seeds 1, 2 | `T1D` mean | Gain | Beats baseline in both seeds |
+|---|---|---:|---|---:|---:|---|
+| `DCSM` | 1.000000, 1.000000, 1.000000 | 1.000000 | 1.000000, 1.000000 | 1.000000 | +0.000000 | no |
+| `HRLCC` | 0.385714, 0.692857, 0.997139 | 0.691903 | 0.692857, 0.692857 | 0.692857 | +0.000954 | yes |
+| `CWFP` | 0.344444, 0.327778, 0.338889 | 0.337037 | 0.341667, 0.327778 | 0.334723 | -0.002314 | no |
+| `MVCS` | 0.371800, 0.357196, 0.358105 | 0.362367 | 0.358636, 0.358105 | 0.358371 | -0.003996 | no |
+| **Mean** | | **0.597827** | | **0.596488** | **-0.001339** | **1 of 4** |
+
+Every new run, in schedule order. All 12 are valid: each was served only by `claude-opus-5.5` and recorded Copilot CLI `1.0.128`, `high` effort, and the memory cap on. No run was flagged for a wrong model or changed settings. There were no timeouts, retries or out-of-memory stops.
+
+| Pair | Task | Prompt | Seed | Score | Credits | Ref USD | Solver time (s) | Valid |
+|---:|---|---|---:|---:|---:|---:|---:|---|
+| 1 | `HRLCC` | `T1D` | 1 | 0.692857 | 782.3 | 7.2919 | 1,623.7 | yes |
+| 1 | `DCSM` | `N0` | 3 | 1.000000 | 193.6 | 1.8256 | 583.1 | yes |
+| 2 | `CWFP` | `T1D` | 1 | 0.341667 | 715.9 | 6.8202 | 2,797.0 | yes |
+| 2 | `MVCS` | `N0` | 3 | 0.358105 | 877.5 | 8.2584 | 2,038.2 | yes |
+| 3 | `HRLCC` | `N0` | 3 | 0.997139 | 721.7 | 6.7137 | 2,058.4 | yes |
+| 3 | `DCSM` | `T1D` | 1 | 1.000000 | 190.7 | 1.8046 | 572.1 | yes |
+| 4 | `CWFP` | `N0` | 3 | 0.338889 | 789.6 | 7.4947 | 2,300.4 | yes |
+| 4 | `MVCS` | `T1D` | 1 | 0.358636 | 1,194.4 | 10.5871 | 2,386.4 | yes |
+| 5 | `MVCS` | `T1D` | 2 | 0.358105 | 946.4 | 8.9579 | 2,319.5 | yes |
+| 5 | `CWFP` | `T1D` | 2 | 0.327778 | 780.6 | 6.7794 | 2,881.2 | yes |
+| 6 | `DCSM` | `T1D` | 2 | 1.000000 | 223.4 | 2.1546 | 829.8 | yes |
+| 6 | `HRLCC` | `T1D` | 2 | 0.692857 | 841.0 | 7.8333 | 1,713.9 | yes |
+
+- **Cost and time:** against the three-run baseline, reference cost rose `6.7%` (`$6.12` to `$6.53` per task) and solver time rose `5.6%` (`1,790 s` to `1,890 s`).
+- **Cache:** the combined `N0` cache hit rate is `94.8%` by input tokens (90,338,019 cached of 95,288,090 input tokens); the older `W19-A1` row's `92.1%` averages per-run rates, while that cohort's token-weighted rate is `94.5%`.
+- **Control drift:** the new `N0` mean is `0.6735` against `0.5600` on Dec 17. Nearly all of it is one `HRLCC` run. Against the Dec 17 controls alone the gain is `+0.0365`, still under `0.07`.
+- **Credits:** `8,259.3` included Copilot credits with the smoke call, from each session's own usage. The cap was `12,000`. The shared account counter showed a smaller drop (`5,785`) just after the last run; we have not proved why.
+- **Settings judgment:** the fixed rules name a missing memory cap and a different CLI version as changed settings. They do not name rebuilt task images or uneven pair starts. Before any scores, we recorded that three task images had been rebuilt as a possible source of control drift. Pair 2 began 75 s apart because the laptop was low on memory, so we judged that gap after it happened. We counted neither difference as a settings change. Counting either one would make the outcome **Cannot tell**. The late start did not meet [the general paired-launch rule](docs/experiment-architecture.md#1-threat-model-and-isolation-guarantees); this verdict applies only to the W21-7 practice screen.
+- **After-the-fact checks:** leaving out both pair 2 runs gives `-0.0036` with seven valid `T1D` runs and two remaining `MVCS` controls. Using only the Dec 22 controls from the same session as `T1D` gives `-0.0770`. Neither check replaces the fixed baseline.

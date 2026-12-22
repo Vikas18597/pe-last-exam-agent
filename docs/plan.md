@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-22 (W21-8 kit recheck).**
+**Last updated: 2026-12-23 (paid route closed; date for going public approved).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -68,6 +68,9 @@ Issues; each work item below becomes one Issue when it starts.
   ([notes §5](competition-notes.md#gemini-effort-levels)) and moved most rules
   to Kaggle ([notes, top](competition-notes.md)). Still open: someone must
   read the Kaggle rules page.
+- **`W21-7`:** `T1D` gave no detectable gain on Opus 5.5 (`-0.0013` over
+  four tasks). Model and settings checks passed under the
+  [fixed practice rules](../runs.md#w21-7-t1d-on-opus-55).
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
@@ -245,6 +248,10 @@ capped verification canaries only (`W21-1` used about USD 3.87 estimated
 actual / USD 4.52 metered); about USD 11 remains and is held in reserve
 ([readiness](readiness.md#model-access-budget)). Electricity and storage
 still have a cost.
+
+**Dev artifacts use the free local-model route.** The paid route is closed
+after the [2026-12-22 UTC handshake refusal](competition-notes.md#using-a-model-of-our-own-local-runs-only).
+The [endpoint authorization gate](readiness.md#model-access-budget) still applies.
 
 **Resource arithmetic (estimates, not promises).** One dev slot, run
 serially: 6 CPUs and 16.25 GB RAM. Images: about 10 GB of base images
@@ -503,6 +510,12 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-23: Switched the [dev artifact plan](#7-budget-and-resources) and
+  recorded the owner's [conditional approval to go public](readiness.md#submission-release).
+- 2026-12-22: W21-7 decided: keep `N0`, do not adopt `T1D`, and report the
+  Neon and Opus scores as within noise. W21-7 cost no cash and changed no
+  submission default. See [readiness](readiness.md#submission-release) for
+  the App installation.
 - 2026-12-22: W21-8 rechecked the entry and docs against upstream `40357c9`.
   Each opt-in context-overflow re-send logs only its `context_elision` line;
   an unrecovered overflow still ends with the same final error.

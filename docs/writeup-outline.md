@@ -1,6 +1,7 @@
 # Writeup outline
 
-**Last updated: 2026-12-03. Status: outline only; no section is started.**
+**Planning snapshot: 2026-12-03.** Current text and evidence are in the
+[Stage 1 draft](stage1-writeup-draft.md).
 
 The Stage 1 Writeup is scored on five criteria worth 100 points
 ([notes §3](competition-notes.md#3-stage-1-the-writeup-rubric-100-points)).
@@ -24,7 +25,7 @@ These are required or decided, whatever the results
 | Failure breakdown on the 29 dev tasks | Required figure | not started |
 | Score-versus-cost plot | Required figure | not started |
 | Ablation table | Our evidence for criterion 1 | not started |
-| Cross-model table | Our evidence for criterion 3 | not started |
+| Cross-model table | Our evidence for criterion 3 | See the [Stage 1 draft](stage1-writeup-draft.md) |
 | One engineering walkthrough task | Our evidence for criterion 2 | not started |
 | Every dev model and judge named | Required when dev runs used other models or a local judge (notes §9) | not started |
 | Repo URL | Under Project Links | not started |
@@ -55,15 +56,9 @@ These are required or decided, whatever the results
 
 ## 3. Cross-model generalizability (15 points)
 
-- **Claim we hope to make:** the same change helps on at least two models,
-  or we show honestly where it does not.
-- **Evidence:** the same protocol on the 29 dev tasks with at least two
-  models. Any incomplete coverage is disclosed. Practice tests on invented
-  problems do not count.
-- **Figure or table:** cross-model table (model, tasks covered, mean score,
-  cost per task, judge).
-- **Plan step:** second-model comparison, 13-19 Dec.
-- **Status:** not started.
+See the [rubric](competition-notes.md#3-stage-1-the-writeup-rubric-100-points)
+for the coverage target and the [Stage 1 draft](stage1-writeup-draft.md)
+for the comparison and its limits.
 
 ## 4. Efficiency and scaling (20 points)
 

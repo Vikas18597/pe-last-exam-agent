@@ -735,6 +735,11 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   disclose it in the writeup ([`eval/README.md`][ple-eval]).
 - `kit/model_proxy/start.sh` is a LiteLLM proxy on Vertex AI. It bills
   **our own** Google Cloud project.
+- Our one approved paid test call to `gemini-2.5-flash-lite` (Gemini API,
+  2026-12-22 20:21 UTC) was refused with HTTP 404, "no longer available to
+  new users". No task ran, and the bill is not yet confirmed. This tells us
+  nothing about other models. What we do instead is in
+  [plan §7](plan.md#7-budget-and-resources).
 
 ### Organizer rulings on dev models
 
@@ -940,7 +945,7 @@ lawful compatible endpoint is the `model-access-budget` gate in
 
 | Option | Cost to us | Notes |
 |---|---|---|
-| Gemini API, paid key (`gemini/<m>`) | List price: Flash about $2.4-3.2 a task, Hydrogen about $3.8-7.7 | Simplest supported route. Needs captain approval |
+| Gemini API, paid key (`gemini/<m>`) | List price: Flash about $2.4-3.2 a task, Hydrogen about $3.8-7.7 | Needs captain approval. See the current [dev route decision](plan.md#7-budget-and-resources) |
 | Google Cloud free trial ($300 for 90 days) | Not usable for our model calls | For trial signups or paid upgrades on or after 16 Nov 2026, the credit excludes Vertex AI/Gemini services. Managed partner models and Gemini API costs are also excluded. It cannot fund our Vertex AI-backed `kit/model_proxy`; paid billing needs captain approval ([GCP free trial][gcp-free], "During the Free Trial"; [proxy backend][ple-models]) |
 | Gemini API free tier | $0 | Google uses unpaid-tier prompts and outputs to improve products, with human review ([Gemini API terms][gemini-terms]). That clashes with the organizers' toggle request and the dataset pledge. **Not for task data** |
 | Open-weight model on the 8 GB RTX 5060 laptop GPU | $0 | Plumbing tests only. Gemma 4 26B is one sponsored option; it scores about 0.05 on dev ([models][ple-models]; [Leaderboard][lb-dev]). Whether it fits in 8 GB is untested |
