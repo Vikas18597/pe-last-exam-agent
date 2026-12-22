@@ -1275,6 +1275,34 @@ class ToolReserveTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual("timed out after 60 s" in header, timed_out)
                     self.assertEqual(is_error_tool_output(out), timed_out)
 
+    async def test_cut_bash_timeout_is_reported_on_evaluator_rejection(self) -> None:
+        session = _TimedSession(300.0)
+        error = "staging the request in /tmp: no space left on device\ncopy failed"
+        session.failures = {"bash": error}
+        out = await self._run(
+            session, "bash", {"command": "make", "timeout_sec": 600}
+        )
+        self.assertEqual(session.sent, [("bash", 60)])
+        header = out.splitlines()[0]
+        self.assertTrue(header.startswith("error: "), out)
+        self.assertIn(
+            "time limit cut from 600 s to 60 s to keep time for the final answer",
+            header,
+        )
+        self.assertIn(error, out)
+        self.assertNotIn("timed out after", header)
+
+    async def test_uncut_bash_rejection_preserves_the_error(self) -> None:
+        for left, timeout in ((300.0, 30), (None, 600)):
+            with self.subTest(left=left, timeout=timeout):
+                session = _TimedSession(left)
+                session.failures = {"bash": "evaluator refused the command"}
+                out = await self._run(
+                    session, "bash", {"command": "make", "timeout_sec": timeout}
+                )
+                self.assertEqual(session.sent, [("bash", timeout)])
+                self.assertEqual(out, "error: evaluator refused the command")
+
     async def test_bash_timeout_that_fits_or_has_no_deadline_is_unchanged(self) -> None:
         for left, timeout in ((300.0, 60), (300.0, 30), (None, 600)):
             with self.subTest(left=left, timeout=timeout):

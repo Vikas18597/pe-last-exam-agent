@@ -14,7 +14,7 @@
 #
 # Modified by the pe-last-exam-agent authors: deterministic tool schema caching
 # for prompt-prefix stability, Wave 11 output limits, MCP tools, and tool time
-# limits that keep the wrap-up reserve.
+# limits based on the wrap-up reserve.
 
 """Container tool definitions and execution over `taskbridge.Session`."""
 
@@ -207,8 +207,8 @@ class _ReserveMCPClient(taskbridge.MCPClient):
 class ToolRunner:
     """Executes tool calls against a `taskbridge.Session` with stable schemas.
 
-    `bash` and MCP requests may only use the time before the last `wrap_up_sec`
-    seconds of the episode. File tools always run.
+    `bash` and MCP execution timeouts are capped at the time before the last
+    `wrap_up_sec` seconds of the episode. File tools always run.
     """
 
     def __init__(
@@ -316,16 +316,22 @@ class ToolRunner:
             )
             command = self._text(args, "command")
             timeout = self._limit_timeout(requested)
-            result = await self.session.exec(command, timeout)
+            cut_notice = (
+                f" (time limit cut from {requested} s to {timeout} s to keep"
+                " time for the final answer)"
+                if timeout < requested
+                else ""
+            )
+            try:
+                result = await self.session.exec(command, timeout)
+            except taskbridge.TaskError as exc:
+                if not cut_notice:
+                    raise
+                return f"error:{cut_notice} {exc}"
             head = f"exit code {result.get('exit_code')}"
             if result.get("timed_out"):
                 head += f" (timed out after {timeout} s)"
-            if timeout < requested:
-                # context_elision.py reads "timed out after" as an error.
-                head += (
-                    f" (time limit cut from {requested} s to {timeout} s to keep"
-                    " time for the final answer)"
-                )
+            head += cut_notice
             evaluator_truncated = result.get("truncated")
             if evaluator_truncated:
                 head += " (output truncated by the evaluator)"
