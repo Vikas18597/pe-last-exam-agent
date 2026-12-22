@@ -274,9 +274,8 @@ From the [Guide][guide], the [Agents][agents] page and the
   15 s at dispatch; the wrap-up phase allows up to six transient retries
   after its first call. Wrap-up exhaustion logs exactly one
   `wrap_up_exhausted` line with `reason=count` or `reason=deadline`, distinct
-  from solver retry-budget exhaustion. Count exhaustion preserves the
-  terminal model error. On deadline exhaustion, only the ordinary solver
-  can return its latest nonempty assistant summary; an empty summary or a
+  from solver retry-budget exhaustion. Only the ordinary solver can return
+  its latest nonempty assistant summary in this case; an empty summary or a
   repair with no fresh final ends with an error. Without a
   deadline the six-step schedule ends with an error. Non-transient statuses
   (such as `400` and `402`) fail fast, with one exception: when the opt-in
