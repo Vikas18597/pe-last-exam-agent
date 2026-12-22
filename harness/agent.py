@@ -62,10 +62,6 @@ WRAP_UP_NOTE = (
 )
 
 
-class _WrapUpRetryLimit(asyncio.TimeoutError):
-    pass
-
-
 def load_system_prompt() -> str:
     """Loads the frozen Wave 11 system prompt and verifies its SHA-256."""
     data = SYSTEM_PROMPT_PATH.read_bytes()
@@ -765,15 +761,13 @@ class Agent:
 
             try:
                 reply = await self._call_with_recovery(messages, wrap_up=wrap_up)
-            except asyncio.TimeoutError as exc:
+            except asyncio.TimeoutError:
                 if not wrap_up:
                     self._wrap_up_forced = True
                     continue
-                reason = "count" if isinstance(exc, _WrapUpRetryLimit) else "deadline"
-                await self.session.log(f"wrap_up_exhausted: reason={reason}")
+                await self.session.log("wrap_up_exhausted: reason=deadline")
                 if require_final or not self.last_text.strip():
-                    detail = "after wrap-up retry limit" if reason == "count" else "before deadline"
-                    raise ModelError(None, f"no final model output {detail}") from None
+                    raise ModelError(None, "no final model output before deadline") from None
                 return self.last_text
             self.turns += 1
             self.usage.add(reply.usage)
@@ -981,7 +975,8 @@ class Agent:
                     if budget <= 0:
                         raise asyncio.TimeoutError() from exc
                     if retry_count >= len(RETRY_WAITS):
-                        raise _WrapUpRetryLimit() from exc
+                        await self.session.log("wrap_up_exhausted: reason=count")
+                        raise
                 if left is None and retry_count >= len(RETRY_WAITS):
                     await self.session.log(f"model error (status={status}): stopping after retries")
                     raise

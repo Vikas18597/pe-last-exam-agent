@@ -334,11 +334,7 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 with patch("harness.agent.RETRY_WAITS", (0.0,)):
                     result = await MockEvaluator().run_task(url, "Complete deliverables", limits=limits)
                 self.assertEqual(result["type"], "error")
-                transient_wrap_up = phase == "wrap_up" and (status is None or status == 503)
-                self.assertIn(
-                    "no final model output after wrap-up retry limit" if transient_wrap_up else message,
-                    result["message"],
-                )
+                self.assertIn(message, result["message"])
                 self.assertNotIn("final_message", result)
                 self.assertEqual(len(client.requests), len(steps))
                 self.assertEqual(gate.inspect.await_count, 1 if phase == "repair" else 0)
@@ -728,8 +724,9 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         ):
             result, upstream, ev = await self._run_with_upstream(responder, settings=settings)
 
-        self.assertEqual(result["type"], "done")
-        self.assertEqual(result["final_message"], "Progress before the outage.")
+        self.assertEqual(result["type"], "error")
+        self.assertIn("503", result["message"])
+        self.assertNotIn("Progress before the outage.", result["message"])
         self.assertEqual(
             sleeps,
             [2.0, 4.0, 8.0, 16.0, 32.0] + [60.0] * 8 + [13.0]

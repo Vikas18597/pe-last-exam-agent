@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-22 (Wave 21 Phase 2 retry dispatch review).**
+**Last updated: 2026-12-22 (Wave 21 Phase 2 localhost retry validation).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -498,6 +498,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   exhaustion by count or deadline from a fresh final.
 - 2026-12-22: W21-2 review made retry logging best-effort: an admitted model
   call dispatches first, and pending retry logs are reaped on attempt exit.
+- 2026-12-22: W21-2 localhost validation reproduced a stale success on
+  wrap-up retry-count exhaustion. The harness now returns the terminal
+  model error even if it has a progress summary; only deadline exhaustion
+  can use that summary.
 - 2026-12-21: Wave 21 Phase 2 (`W21-2`) disabled hidden OpenAI SDK retries
   (`OpenAIModelClient` defaults to `max_retries=0`), made
   `Agent._call_with_recovery` the sole deadline-aware logged retry owner
