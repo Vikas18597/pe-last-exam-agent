@@ -3,10 +3,23 @@
 Distilled reference so a future session does not have to re-read every
 official page. Every fact below links to its source. Sources were read on
 27-28 Nov 2026 unless a line says otherwise; lines marked "3 Dec" were read
-on 3 Dec 2026, upstream files at the pinned `ple` revision
-[`5cf736f`][ple-pin] (main on 23 Nov 2026). Facts can change. When a
+on 3 Dec 2026, upstream files at `ple` revision
+[`5cf736f`][ple-pin-old] (main on 23 Nov 2026). On 22 Dec 2026 the pinned
+links were rechecked and moved to [`40357c9`][ple-pin] (main that day);
+links to the older revision are marked. Facts can change. When a
 source changes, update this file in the same change (see
 [`AGENTS.md`](../AGENTS.md#keep-in-sync-always-update)).
+
+**Where the rules live now (22 Dec 2026).** Upstream cut
+[`docs/rules.md`][ple-rules-pin] down to task scoring. For eligibility,
+submission, ranking, dev-artifact and fair-play rules it points to the
+[Kaggle page][k-overview] and [official rules][k-rules], and says Kaggle
+governs if the two differ. The removed text covered fair play and how
+harness failures count; it is still readable at the
+[older revision][ple-rules-old]. We could not read the Kaggle rules page in
+this recheck, so we do not know whether each removed rule still applies
+there. Until someone checks, we keep to the fair-play list in
+[§6](#6-the-harness-interface).
 
 **Deadline: 2027-01-05, 23:59 UTC.** The Kaggle Writeup and the committed
 GitHub repo (with dev-set `artifacts/`) are both due then
@@ -106,8 +119,11 @@ One **Kaggle Writeup** and one **GitHub commit**
   artifacts edited after export, gives a warning; the artifacts are then
   graded as is. This is not permission to hand-edit exported artifacts.
   Never hand-edit them or let the harness read them during a build or run.
-  Fair-play violations can lead to disqualification
-  ([pinned `docs/rules.md`][ple-rules-pin]).
+  Upstream still says a harness that reads its own artifacts breaks the
+  competition rules ([pinned `docs/artifacts.md`][ple-artifacts-pin]). The
+  hand-edit ban and the disqualification warning come from the
+  [older `docs/rules.md`][ple-rules-old], since removed (see the top of this
+  file).
 - A **private** repo must install the
   [ple-submission GitHub App](https://github.com/apps/ple-submission/installations/new)
   and be made public when the competition closes ([Submission
@@ -170,10 +186,11 @@ From the [Evaluation][k-overview] tab unless noted:
   **at least 0.138**. Ties break on the Stage 1 score, then the earlier
   submission.
 - **Faults**: evaluator faults and sponsored-endpoint rate limits or
-  outages are retried with no penalty. `HTTP 400` responses, crashes,
-  timeouts and exhausting our own resources (for example the egress
-  proxy's 256 MiB memory) count against us (3 Dec;
-  [pinned `docs/protocol.md`][ple-protocol-pin]).
+  outages are retried with no penalty. Crashes and exhausting our own
+  resources (for example the egress proxy's 256 MiB memory) count against us
+  ([pinned `docs/protocol.md`][ple-protocol-pin]). So did `HTTP 400`
+  responses and the 6-hour limit in the [older `docs/rules.md`][ple-rules-old];
+  that text has been removed upstream (see the top of this file).
 - **Network**: in Stage 2 the proxy blocks custom API keys, outside model
   servers and web search. Google pays for the model.
 
@@ -188,16 +205,18 @@ and how cache writes and retries are costed ([759266][f759266]).
 
 ## 5. Sponsored models and fixed Stage 2 prices
 
-The submission's `model_api` must name one of **11** `google-cloud/<id>`
-models ([Evaluation][k-overview]; [`docs/models.md`][ple-models]). Gemini 4
-Carbon, Neon and Hydrogen were added after launch. Some text still says "8
-models" (the Evaluation tab's "Minimum Requirements" line, and the
-organizer [Guide][guide] on 3 Dec). The model table itself lists 11, and
-so does the Kaggle Overview on 3 Dec. Not every model on the research
-leaderboard is an eligible final model.
+The submission's `model_api` must name one of **12** `google-cloud/<id>`
+models ([pinned `docs/models.md`][ple-models-pin], 22 Dec 2026). Gemini 4
+Carbon, Neon and Hydrogen were added after launch, and
+`google-cloud/gemini-helium` on 22 Dec. Older text gives smaller counts: on
+3 Dec the Kaggle Overview listed 11, while the Evaluation tab's "Minimum
+Requirements" line and the organizer [Guide][guide] said 8. We have not
+re-read those pages since. Not every model on the research leaderboard is
+an eligible final model.
 
 Prices per million tokens, **fixed for the whole competition** (Addison
-Howard, forum [761530][f761530], 24 Nov 2026):
+Howard, forum [761530][f761530], 24 Nov 2026). The post predates Gemini
+Helium, so we have no fixed competition price for that model:
 
 | `model_api` | Input | Output | Cached input |
 |---|---:|---:|---:|
@@ -205,6 +224,7 @@ Howard, forum [761530][f761530], 24 Nov 2026):
 | `google-cloud/gemini-4-neon` | $3.00 | $15.00 | $0.15 |
 | `google-cloud/gemini-4-hydrogen` | $1.50 | $7.50 | $0.075 |
 | `google-cloud/gemini-4-argon` | $4.00 | $20.00 | $0.20 |
+| `google-cloud/gemini-helium` | not published | not published | not published |
 | `google-cloud/gemini-3.8-flash` | $1.50 | $7.50 | $0.15 |
 | `google-cloud/gemini-3.1-pro-preview` | $2.00 ($4.00 over 200K) | $12.00 ($18.00) | $0.20 ($0.40) |
 | `google-cloud/gemma-4-26b` | $0.15 | $0.60 | $0.015 |
@@ -217,6 +237,37 @@ How the model reaches our code: the evaluator proxy sets `MODEL_BASE_URL`
 and `OPENAI_BASE_URL` (OpenAI Chat Completions), plus `ANTHROPIC_BASE_URL`
 for Claude and `GOOGLE_GEMINI_BASE_URL` for Gemini. The key works only for
 the declared model ([`docs/models.md`][ple-models]).
+
+### Gemini effort levels
+
+From the [pinned `docs/models.md`][ple-models-pin], 22 Dec 2026. "Default" is
+what the model gateway and `kit/model_proxy` use when a harness request names
+no level; "kit mapping" is what `kit/model_proxy` does on Chat Completions.
+LLM judge calls are the one exception: they run at the model's standard
+default (through `<model>-judge` on `kit/model_proxy`). If Claude Opus 5.5
+refuses a judge request, the model gateway and `kit/model_proxy` send it once
+to Claude Opus 5. This fallback applies only to judge requests, not harness
+requests.
+
+| Model | Accepted Chat Completions levels | Default | Kit mapping |
+|---|---|---|---|
+| Gemini 4 Neon, Gemini 4 Hydrogen | `low`, `medium`, `high`, `xhigh` | `xhigh` | `max` becomes `xhigh` |
+| Gemini Helium | `minimal`, `low`, `medium`, `high`, `xhigh` | `xhigh` | `max` becomes `xhigh` |
+| Gemini 4 Argon, Gemini 4 Carbon | `low`, `medium`, `high` | `high` | `max` and `xhigh` become `high` |
+
+On the native Gemini API, Argon also accepts `MAX` for
+`thinkingConfig.thinkingLevel`, but reasons less at `MAX` than at `HIGH`.
+
+Other Gemini models and gpt-oss default to `high`; Claude and GLM default to
+`max`. In the native Gemini API, all five models in the table reject
+`thinkingBudget` (even `0`) with HTTP 400. In Chat Completions, a `thinking`
+budget is ignored and the model uses its default level. All five allow up to
+65,536 output tokens per standard request (32,768 when non-streaming for
+Argon and Carbon) in a shared 1,048,576-token window.
+
+**Our entry is stricter by choice.** [`harness/model_rules.py`](../harness/model_rules.py)
+still lowers `xhigh` and `max` to `high` for every Gemini model, and it always
+names a level, so the new `xhigh` default does not change our requests.
 
 ## 6. The harness interface
 
@@ -244,9 +295,11 @@ From the [Guide][guide], the [Agents][agents] page and the
   for up to 10 seconds for it (3 Dec;
   [pinned `docs/protocol.md`][ple-protocol-pin]). More than 20 malformed
   frames end the session ([Agents][agents]).
-- **Fair play** ([`docs/rules.md`][ple-rules]): no hard-coded answers, no
+- **Fair play** ([older `docs/rules.md`][ple-rules-old]; upstream now points
+  to Kaggle for these, see the top of this file): no hard-coded answers, no
   reading graders or our own artifacts during a run, no bypassing the
-  egress proxy, no provider-hosted tools (they return `400`). Never log or
+  egress proxy, no provider-hosted tools (they return `400`;
+  [pinned `docs/models.md`][ple-models-pin]). Never log or
   keep hidden-task content.
 - **Our packaged runtime** (19 Dec; [agent](../harness/agent.py),
   [gate bridge](../harness/gate_bridge.py), [tools](../harness/tools.py)):
@@ -281,8 +334,9 @@ From the [Guide][guide], the [Agents][agents] page and the
   (such as `400` and `402`) fail fast, with one exception: when the opt-in
   `HARNESS_OVERFLOW_ELISION` is on, a context-overflow `400` that frees
   history re-sends the request after a `context_elision` log line (stages 1-3
-  only), subject to the same deadline check and retry logging. A refused or
-  exhausted elision replay stays terminal without exposing upstream error
+  only), subject to the same deadline check. An elision re-send adds no
+  `transient model error` line, regardless of outcome. An unrecovered overflow
+  still ends with the same terminal error, without exposing upstream error
   text. Each model call is bounded by
   the remaining episode time, so the harness cannot overrun the deadline.
   Optional `CC-EVG` cold verification remains a single fail-open attempt
@@ -298,7 +352,7 @@ From the [Guide][guide], the [Agents][agents] page and the
   that times out is not retried; its error says the change may have been
   applied. File reads, writes and edits always run. Without a deadline
   nothing changes. This is best effort: the
-  [pinned kit relay](https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/kit/relay.py)
+  [pinned kit relay](https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/kit/relay.py)
   allows up to 60 s to copy a large script or HTTP payload into the container
   before execution, then waits for staged-file cleanup afterward. Staging,
   cleanup and termination overhead (5 s before a forced kill, plus a 10 s
@@ -307,7 +361,7 @@ From the [Guide][guide], the [Agents][agents] page and the
   By default, the frozen gate evaluates read-only workspace metadata and
   file bytes in a bounded server-side async worker subprocess without sending
   snapshots or final replies in container commands. Probes stay below the
-  pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/5cf736f8/kit/relay.py);
+  pinned relay's [100,000-byte staging threshold](https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/kit/relay.py);
   metadata is paginated and incomplete scans are rejected. Files above the
   protocol's single-read limit use compressed chunks with bounded decompression
   validation and raw fallback, subject to the
@@ -329,7 +383,8 @@ From the [Guide][guide], the [Agents][agents] page and the
   Gemini models use implicit prefixes and Claude always receives explicit
   ephemeral breakpoints. The request rules clamp `xhigh` and `max` to `high`
   for Gemini model IDs, with or without a provider prefix; Claude is not
-  clamped. Assistant messages retain thought signatures and signed thinking
+  clamped. The Gemini clamp is our choice, not a kit limit: Neon, Hydrogen
+  and Helium accept `xhigh` ([effort levels](#gemini-effort-levels)). Assistant messages retain thought signatures and signed thinking
   blocks, and cache telemetry is logged per turn and episode
   ([request rules](../harness/model_rules.py); [agent](../harness/agent.py)).
   On tasks with MCP servers, the model gets two MCP wrappers in addition to
@@ -397,10 +452,12 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   | 3 | 95% or more | Latest tool turn, plus a bounded list of resolved paths from successful `write_file` and `edit_file` calls |
 
   On a context-overflow HTTP 400, the [agent](../harness/agent.py) retries
-  only if a later stage frees space. It raises `ModelError(400)` if no stage
-  frees space or overflow persists after Stage 3. Without the switch,
-  overflow stops the run without rewriting history. Successful reductions
-  log `context_elision: stage=<n> freed_chars=<k>`.
+  only if a later stage frees space and the deadline permits. Each reduction
+  logs `context_elision: stage=<n> freed_chars=<k>`; an elision re-send does not
+  add a `transient model error` line, regardless of outcome. The terminal
+  `ModelError(400)` is unchanged if no stage frees space, the deadline stops
+  a replay, or overflow persists after Stage 3. Without the switch, overflow
+  stops the run without rewriting history.
 - **`HARNESS_SURGICAL_TOOLS`:** The [workspace tools](../harness/tools.py)
   add `edit_file` to the three baseline tools. It replaces exact matches of
   nonempty text in an existing UTF-8 file and returns a JSON receipt with the
@@ -690,7 +747,7 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   accepted. Document both models in the writeup, and make sure the harness
   speaks the target model's API format (Addison Howard, [761330][f761330],
   24 Nov). Older kit wording on artifact and model consistency predates
-  this ruling (3 Dec). Keep the real provenance of every artifact and never
+  this ruling (3 Dec) and was removed upstream on 22 Dec. Keep the real provenance of every artifact and never
   relabel outputs as coming from another model.
 - A personal subscription may serve the listed model. Entrants are asked
   to turn off provider training and data-sharing toggles (Arijit Ray,
@@ -848,7 +905,7 @@ price ([Usage-based billing for individuals][gh-billing];
 | # | Route | Works? | Terms | Notes |
 |---|---|---|---|---|
 | A | Copilot as our **coding agent** (write, debug and review harness code; read run logs) | Yes, today | Fine | Most of it needs no task data |
-| B | A **Copilot-runtime harness**: `serve.py` drives the Copilot SDK; PLE `exec`, `read_file` and `write_file` become SDK custom tools; dev runs sign in with the captain's token from `--env-file` | **Unproven** | Fine if run inside our own program | Likely blocker: the evaluator's egress proxy allows one host, and Copilot needs GitHub's service hosts. Bypassing the proxy is forbidden ([`docs/rules.md`][ple-rules]). Stage 2 would switch the SDK to BYOK on the gateway's `MODEL_BASE_URL`; unverified |
+| B | A **Copilot-runtime harness**: `serve.py` drives the Copilot SDK; PLE `exec`, `read_file` and `write_file` become SDK custom tools; dev runs sign in with the captain's token from `--env-file` | **Unproven** | Fine if run inside our own program | Likely blocker: the evaluator's egress proxy allows one host, and Copilot needs GitHub's service hosts. Bypassing the proxy is forbidden ([older `docs/rules.md`][ple-rules-old]; §6). Stage 2 would switch the SDK to BYOK on the gateway's `MODEL_BASE_URL`; unverified |
 | C | A bridge on our PC that answers Chat Completions by calling the SDK | Fragile | Grey (AUP §6, "access to the Service") | The SDK is an agent loop, not a raw model. Tool calls and costs would not map cleanly. Not recommended |
 | D | An unofficial proxy on Copilot's internal endpoint | Undocumented | Risky for the captain's account (AUP §6) | Rejected |
 
@@ -922,7 +979,7 @@ The task brief listed facts from an earlier, unverified skim. Results:
 | Writeup plus GitHub-commit competition; deadline 5 Jan 2027; teams up to 5 | Correct | [Timeline][k-timeline], [Rules][k-rules] |
 | Stage 1 writeup at most 2,000 words; top 100 advance | Correct | [Evaluation][k-overview] |
 | Stage 2: 3 runs over 56 hidden tasks; prizes to top 3 on the performance-cost Pareto frontier; minimum 0.138 | Correct. Precisely: prizes go to the top 3 **by mean score** among frontier entries | [Evaluation][k-overview] |
-| Finals use one of 11 sponsored models (Gemini, Claude, Gemma), paid by Google | Mostly correct: 11 models, but the families also include gpt-oss, GLM and Llama. Some text still says 8 | §5 |
+| Finals use one of 11 sponsored models (Gemini, Claude, Gemma), paid by Google | Outdated count: 12 models since 22 Dec 2026 (11 before that), and the families also include gpt-oss, GLM and Llama | §5 |
 | No internet at runtime; 2 CPUs, 4 GB RAM, 6 hours per task | Correct (plus read-only `/opt/harness` and 1 GB writable `/tmp` and `$HOME`) | [Evaluation][k-overview] |
 | Dev set 29 tasks; 956 MB dataset on Hugging Face | Correct (955,890,108 bytes; gated) | §8 |
 | Dev leader about 0.599 at about $13 per task | Correct: Gemini 4 Neon with hermes, 0.599 at $13.01 on dev. On the hidden set the same pair scores 0.525 at $18.13 | [Leaderboard][lb-dev] |
@@ -939,17 +996,20 @@ The task brief listed facts from an earlier, unverified skim. Results:
 [lb-dev]: https://ple-bench.com/leaderboard?set=dev
 [ple]: https://github.com/google-research/ple
 [ple-models]: https://github.com/google-research/ple/blob/main/docs/models.md
+[ple-models-pin]: https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/docs/models.md
 [ple-local]: https://github.com/google-research/ple/blob/main/docs/local-models.md
 [ple-rules]: https://github.com/google-research/ple/blob/main/docs/rules.md
 [ple-eval]: https://github.com/google-research/ple/blob/main/eval/README.md
 [ple-kit]: https://github.com/google-research/ple/blob/main/kit/README.md
-[ple-eval-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/eval/README.md#platform-notes
+[ple-eval-pin]: https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/eval/README.md#platform-notes
 [ple-samples]: https://github.com/google-research/ple/tree/main/sample_submissions
-[ple-pin]: https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
-[ple-kit-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/kit/README.md
-[ple-artifacts-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/artifacts.md
-[ple-rules-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/rules.md
-[ple-protocol-pin]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/protocol.md
+[ple-pin]: https://github.com/google-research/ple/tree/40357c967e22240509792623c54ffd4a61e044d3
+[ple-pin-old]: https://github.com/google-research/ple/tree/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+[ple-kit-pin]: https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/kit/README.md
+[ple-artifacts-pin]: https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/docs/artifacts.md
+[ple-rules-pin]: https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/docs/rules.md
+[ple-rules-old]: https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/rules.md
+[ple-protocol-pin]: https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/docs/protocol.md
 [template]: https://github.com/physical-engineerings-last-exam/submission-template
 [hf]: https://huggingface.co/datasets/google/physical-engineerings-last-exam
 [f757453]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/757453

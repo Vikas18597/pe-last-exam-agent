@@ -13,7 +13,7 @@ into a 3D model. A model on its own cannot do this work. It needs a
 **harness**: the program around the model that gives it tools (run a
 command, read a file, write a file) and decides when it is done.
 
-We write the harness. Stage 2 requires one of 11 sponsored models.
+We write the harness. Stage 2 requires one of 12 sponsored models.
 Local dev runs can use our own model (see
 [development model options](docs/competition-notes.md#using-a-model-of-our-own-local-runs-only)).
 

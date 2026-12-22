@@ -775,6 +775,7 @@ class Agent:
                 if require_final or not self.last_text.strip():
                     detail = "after wrap-up retry limit" if reason == "count" else "before deadline"
                     raise ModelError(None, f"no final model output {detail}") from None
+                # Deliberate: an error outcome would drop the final message graders read.
                 return self.last_text
             self.turns += 1
             self.usage.add(reply.usage)
@@ -910,10 +911,12 @@ class Agent:
                         )
                     raise asyncio.TimeoutError() from retry_error
                 dispatched_retries += 1
-                retry_log = (
-                    f"transient model error (status={status}); "
-                    f"retrying in {waited:.1f}s (attempt={dispatched_retries})"
-                )
+                # A 400 only gets here as an elision replay, already logged as context_elision.
+                if status != 400:
+                    retry_log = (
+                        f"transient model error (status={status}); "
+                        f"retrying in {waited:.1f}s (attempt={dispatched_retries})"
+                    )
             try:
                 return await self._call_cancelable(
                     request, wrap_up=wrap_up, left=left, retry_log=retry_log

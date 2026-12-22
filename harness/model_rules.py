@@ -7,7 +7,8 @@ Matches PLE `kit/model_proxy` and upstream `docs/models.md`:
 - Claude requires explicit `cache_control: {"type": "ephemeral"}` breakpoints
   on the static system prompt and newest non-assistant message (`breakpoints`
   mode; assistant turns stay untouched so signed thinking blocks survive).
-- Gemini clamps `xhigh`/`max` reasoning_effort to `"high"`.
+- We lower Gemini `xhigh`/`max` reasoning_effort to `"high"` by choice; the kit
+  accepts `xhigh` for Neon, Hydrogen and Helium.
 - Only `"function"` tools are ever emitted (`kit/model_proxy` rejects
   provider-hosted tools with HTTP 400).
 """

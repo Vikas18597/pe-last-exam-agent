@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-22 (W21-6 tool time limits review).**
+**Last updated: 2026-12-22 (W21-8 kit recheck).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -60,6 +60,14 @@ Issues; each work item below becomes one Issue when it starts.
   into the reserve. No recorded run is known to have lost final-answer
   time to slow tools; the history search was partial. Rules and limits are in
   [notes §6](competition-notes.md#6-the-harness-interface).
+- **`W21-8` kit recheck:** our entry passes every `kit check --cancel-test`
+  stage it can reach on upstream `40357c9`, using a local fake model at zero
+  cost ([run log](../runs.md)). The only warning is that `artifacts/` does
+  not exist yet; it comes from the dev pass. The vendored kit files did not
+  change. The update added a twelfth model, corrected the Gemini effort levels
+  ([notes §5](competition-notes.md#gemini-effort-levels)) and moved most rules
+  to Kaggle ([notes, top](competition-notes.md)). Still open: someone must
+  read the Kaggle rules page.
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
@@ -206,7 +214,7 @@ checks.
   writes), output, cache-read and cache-write tokens; score, elapsed time,
   API, format and validation errors; failure category. Uncached input is
   input minus cache reads
-  ([kit `usage` definition](https://github.com/google-research/ple/blob/5cf736f/sample_submissions/taskbridge.py)).
+  ([kit `usage` definition](https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/sample_submissions/taskbridge.py)).
   Keep cash spent separate from organizer or list-price cost.
 - **Settings:** set budgets and reasoning level explicitly; do not inherit
   a gateway's maximum. Never blindly retry an `HTTP 400`.
@@ -495,6 +503,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-22: W21-8 rechecked the entry and docs against upstream `40357c9`.
+  Each opt-in context-overflow re-send logs only its `context_elision` line;
+  an unrecovered overflow still ends with the same final error.
+  Offline tests and a local fake model only; no paid calls, and no readiness
+  gate or submission default changed.
 - 2026-12-22: W21-6 capped `bash` and MCP execution timeouts at the time left
   before the wrap-up reserve and skipped requests with less than 1 s left.
   Review made the `bash` cut notice visible on evaluator errors and clarified
