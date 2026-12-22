@@ -631,7 +631,8 @@ class ContextElisionTests(unittest.TestCase):
                     patch.object(taskbridge.Session, "log", log),
                 ):
                     result = await ev.run_task(url, "Run 6 steps and survive overflow")
-                retry_logs = [line for line in ev.logs if "transient model error" in line]
+                self.assertEqual([line for line in ev.logs if "model error" in line], [])
+                elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]
                 if outcome != "recovered":
                     self.assertEqual(result["type"], "error")
                     self.assertEqual(
@@ -640,17 +641,14 @@ class ContextElisionTests(unittest.TestCase):
                     self.assertNotIn(echoed, str(ev.frames))
                     started = int(outcome == "timed_out")
                     self.assertEqual(len(client.requests), 7 + started)
-                    self.assertEqual(len(retry_logs), started)
+                    self.assertEqual(len(elision_logs), 1)
                     return
 
                 self.assertEqual(result["type"], "done")
                 self.assertIn("Recovered cleanly", result["final_message"])
                 self.assertEqual(len(client.requests), 11)
-                self.assertEqual(len(retry_logs), 3)
-                self.assertTrue(all("status=400" in line for line in retry_logs))
 
                 # Logs record stages 1, 2, 3 with freed_chars > 0
-                elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]
                 self.assertEqual(len(elision_logs), 3)
                 self.assertRegex(elision_logs[0], r"context_elision: stage=1 freed_chars=[1-9]\d*")
                 self.assertRegex(elision_logs[1], r"context_elision: stage=2 freed_chars=[1-9]\d*")
@@ -720,8 +718,12 @@ class ContextElisionTests(unittest.TestCase):
                 )
                 res_a = await ev_a.run_task(url_a, "Always overflow")
                 self.assertEqual(res_a["type"], "error")
-                self.assertIn("context overflow", res_a["message"])
+                self.assertEqual(
+                    res_a["message"],
+                    "ModelError: model context overflow; unrecoverable after stage 3 elision",
+                )
                 self.assertEqual(len(client_a.requests), 10)
+                self.assertEqual(sum(l.startswith("context_elision:") for l in ev_a.logs), 3)
             finally:
                 server_a.close()
                 await server_a.wait_closed()

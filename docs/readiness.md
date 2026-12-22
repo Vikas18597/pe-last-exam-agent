@@ -1,6 +1,6 @@
 # Readiness checklist
 
-**Last updated: 2026-12-21.** One row per gate between us and a scored
+**Last updated: 2026-12-22.** One row per gate between us and a scored
 dev run or a valid submission. It replaces the old plan's "Phase 0" and
 "Questions for the captain". Plan steps are in [`plan.md`](plan.md);
 facts and sources in [`competition-notes.md`](competition-notes.md).
@@ -45,7 +45,7 @@ until then.
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
 | A working Docker engine on this PC | **confirmed** | Docker Desktop 4.101.0, Hyper-V engine; `docker run hello-world` passed, 3 Dec 2026 | Nothing now |
-| Linux environment for runs | **confirmed** | Linux toolbox container (`ple-practice` / `ple-toolbox:latest`) on Docker Desktop ran `W21-0-KitAudit` (`kit check --cancel-test`) and the live `W21-1` `eval/run.py` + `kit artifacts` canary on `data-center-site-model` (WSL 2 not installed) | Nothing for single-task canaries; full 29-task host sizing still waits on memory/storage below |
+| Linux environment for runs | **confirmed** | Linux toolbox container (`ple-practice` / `ple-toolbox:latest`) on Docker Desktop ran `W21-0-KitAudit` (`kit check --cancel-test`) and the live `W21-1` `eval/run.py` + `kit artifacts` canary on `data-center-site-model`; `W21-8` repeated `kit check --cancel-test` on the newer kit `40357c9` (WSL 2 not installed) | Nothing for single-task canaries; full 29-task host sizing still waits on memory/storage below |
 | Memory for one slot (6 CPUs, 16.25 GB) | **held** | Single-task `data-center-site-model` ran in `ple-practice`, but Docker Desktop's VM defaults remain below full 6-CPU / 16.25 GB slot sizing. Owner decides how much Docker may take for larger tasks | Full dev pass and heavy rubric images |
 | Storage location for images (about 214-300 GB) | **held** | This PC has only `C:`. Owner decides the location ([plan §7](plan.md#7-budget-and-resources)) | Full 29-task pass and 12 rubric world images |
 | Install `uv`, Harbor and the upstream `ple` checkout | **confirmed** | Installed inside the `ple-practice` Linux toolbox container (nothing installed on Windows); executed `W21-0-KitAudit` and `W21-1` ([run log](../runs.md)) | Nothing now |
@@ -61,7 +61,7 @@ rule: no paid API calls without written repo-owner approval.
 | Copilot additional-usage budget at $0, stopping at the limit | **unknown** | Owner confirmation needed ([notes §11.3](competition-notes.md#113-models-prices-and-allowances)) | Practice tests that use Copilot credits |
 | A lawful dev model endpoint the repo owner may use | **held** | Serial capped verification canaries used the prepaid Gemini API wallet; full 29-task dev-run endpoint authorization still waits on owner confirmation. Copilot is not a proven PLE endpoint (notes §11) | Full dev pass |
 | Endpoint speaks OpenAI Chat Completions with tool calls, streamed and not streamed | **unknown** | `W21-1` exercised non-streamed OpenAI Chat Completions with tool calls and thought-signature replay end-to-end via `eval/run.py` on `google-cloud/gemini-4-neon` ([run log](../runs.md)); streaming mode remains untested/unused | Streaming-mode changes (not used today) |
-| Harness reaches only the one model host, through the evaluator proxy | **confirmed** | `W21-0-KitAudit` passed `kit check --cancel-test` (`15` allowed, `0` refused egress connections) and `W21-1` passed live `eval/run.py` single-host egress (`18` allowed, `0` refused) and `kit artifacts` (`accepted: true`, `harness=same`, `dev_set=same`, `edited=[]`) | Nothing now |
+| Harness reaches only the one model host, through the evaluator proxy | **confirmed** | `W21-0-KitAudit` passed `kit check --cancel-test` (`15` allowed, `0` refused egress connections), `W21-8` passed it again on kit `40357c9`, and `W21-1` passed live `eval/run.py` single-host egress (`18` allowed, `0` refused) and `kit artifacts` (`accepted: true`, `harness=same`, `dev_set=same`, `edited=[]`) | Nothing now |
 | Prepaid wallet reserve tracked and spend cutoff enforced | **held** | Serial capped verification canaries run behind a host metering relay that refuses new model requests once the meter reaches the cutoff; the request in flight can still finish, so the metered total can slightly exceed it (`W21-1`: `$4.50` cutoff, `$4.52` metered, about USD 11 left in the ~USD 15.41 prepaid wallet, held in reserve). Any further paid canary or full 29-task dev pass requires explicit owner approval | Any further paid canary and every later dev run |
 
 ## `submission-release`
