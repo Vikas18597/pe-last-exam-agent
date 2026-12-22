@@ -12,6 +12,7 @@ from typing import Any, Callable
 from unittest.mock import AsyncMock, patch
 
 from harness import VENDOR_DIR  # noqa: F401
+from harness import cc_evg
 from harness.agent import make_handler
 from harness.config import Settings
 from harness.gate_bridge import PreExitGateBridge
@@ -529,12 +530,18 @@ def _offline_openai_env(base_url: str) -> dict[str, str]:
     return env
 
 
+DROP = object()
+STALL = object()
+STALL_BEFORE_HEADERS = object()
+
+
 class _FakeHTTPUpstream:
     """Localhost HTTP/1.1 mock OpenAI upstream counting exact HTTP attempts."""
 
     def __init__(self, responder: Callable[[int, dict[str, Any]], Any]):
         self._responder = responder
         self.attempts = 0
+        self.client_closed = 0
         self._server: asyncio.AbstractServer | None = None
         self._handlers: set[asyncio.Task[Any]] = set()
         self.base_url = ""
@@ -582,6 +589,10 @@ class _FakeHTTPUpstream:
             if outcome == "drop":
                 return
 
+            if isinstance(outcome, list):
+                await self._stream(outcome, reader, writer)
+                return
+
             status, payload, extra_headers = outcome
             resp_bytes = (
                 payload.encode("utf-8")
@@ -613,7 +624,36 @@ class _FakeHTTPUpstream:
                 pass
 
 
-class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def _stream(
+        self,
+        steps: list[Any],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Sends SSE steps: dict = event, str = raw data, or STALL / DROP."""
+        if steps != [STALL_BEFORE_HEADERS]:
+            writer.write(
+                b"HTTP/1.1 200 MOCK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+        for step in steps:
+            if step is DROP:
+                await writer.drain()
+                return
+            if step in (STALL, STALL_BEFORE_HEADERS):
+                await writer.drain()
+                # Returns only when the client closes its side.
+                await reader.read()
+                self.client_closed += 1
+                return
+            data = step if isinstance(step, str) else json.dumps(step)
+            event = f"data: {data}\n\n".encode()
+            writer.write(f"{len(event):x}\r\n".encode() + event + b"\r\n")
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+
+
+class _UpstreamTestCase(unittest.IsolatedAsyncioTestCase):
     async def _run_with_upstream(
         self,
         responder: Callable[[int, dict[str, Any]], Any],
@@ -622,6 +662,7 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
         limits: dict[str, Any] | None = None,
         client_kwargs: dict[str, Any] | None = None,
         gate: PreExitGateBridge | None = None,
+        cancel_after: float | None = None,
     ) -> tuple[dict[str, Any], _FakeHTTPUpstream, MockEvaluator]:
         async with _FakeHTTPUpstream(responder) as upstream:
             env = _offline_openai_env(upstream.base_url)
@@ -636,7 +677,9 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ev = MockEvaluator()
                 try:
-                    result = await ev.run_task(ws_url, "Complete task", limits=limits)
+                    result = await ev.run_task(
+                        ws_url, "Complete task", limits=limits, cancel_after=cancel_after
+                    )
                 finally:
                     server.close()
                     await server.wait_closed()
@@ -644,6 +687,8 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                         await client._client.close()
                 return result, upstream, ev
 
+
+class MockUpstreamRetryAndDeadlineTests(_UpstreamTestCase):
     async def test_openai_model_client_defaults_to_zero_sdk_retries(self) -> None:
         async with _FakeHTTPUpstream(
             lambda _n, _body: (503, {"error": {"message": "high demand"}}, {})
@@ -1189,6 +1234,464 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
             ),
             ev.logs,
         )
+
+
+
+def _delta(delta: dict[str, Any] | None = None, finish: str | None = None, **extra: Any):
+    return {
+        "id": "offline-resp",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "gemini-4-neon",
+        "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}],
+        **extra,
+    }
+
+
+def _usage_chunk(**usage: Any) -> dict[str, Any]:
+    chunk = _delta(usage=usage or {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110})
+    chunk["choices"] = []
+    return chunk
+
+
+def _call(call_id: str | None, args: str | None, *, index: int | None = None, **extra: Any):
+    fragment: dict[str, Any] = dict(extra)
+    if index is not None:
+        fragment["index"] = index
+    if call_id is not None:
+        fragment.update(id=call_id, type="function")
+    if args is not None:
+        fragment["function"] = {"arguments": args}
+        if call_id is not None:
+            fragment["function"]["name"] = "bash"
+    return fragment
+
+
+def _calls(*fragments: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
+    return _delta({"tool_calls": list(fragments)}, finish)
+
+
+def _sig(value: str) -> dict[str, Any]:
+    return {"extra_content": {"google": {"thought_signature": value}}}
+
+
+def _text_stream(text: str) -> list[Any]:
+    return [_delta({"role": "assistant", "content": text}), _delta(finish="stop"), _usage_chunk(), "[DONE]"]
+
+
+TOOL_TURN = [
+    _delta({"role": "assistant", "content": "Working."}),
+    _calls(_call("t1", '{"command":', index=0)),
+    _calls(_call(None, '"echo partial-marker"}', index=0)),
+]
+UNKNOWN_USAGE = "model stream warning: usage unknown for this reply (not a verified zero)"
+
+
+class StreamedModelReplyTests(_UpstreamTestCase):
+    settings = Settings.from_env({"HARNESS_STREAM_MODEL": "true"})
+
+    async def _run_with_upstream(self, *args: Any, **kwargs: Any):
+        # A lost deadline must fail the test, not hang the suite.
+        async with asyncio.timeout(20):
+            return await super()._run_with_upstream(*args, **kwargs)
+
+    async def _complete(self, outcome: Any, **kwargs: Any):
+        async with asyncio.timeout(20), _FakeHTTPUpstream(lambda _n, _body: outcome) as upstream:
+            with patch.dict(os.environ, _offline_openai_env(upstream.base_url), clear=True):
+                client = OpenAIModelClient()
+                request = {"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}
+                try:
+                    if isinstance(outcome, list):
+                        return await client.complete_streamed(request, **kwargs)
+                    return await client.complete(request)
+                finally:
+                    await client._client.close()
+
+    def _assert_no_model_task_left(self) -> None:
+        self.assertEqual(
+            [t for t in asyncio.all_tasks() if "complete_streamed" in repr(t.get_coro())], []
+        )
+
+    def _episode_clock(self, seconds: float):
+        end = time.monotonic() + seconds
+        return patch.object(taskbridge.Session, "time_left", lambda _: end - time.monotonic())
+
+    async def test_streamed_reply_equals_non_streamed_reply(self) -> None:
+        def call(call_id: str, args: str, **extra: Any) -> dict[str, Any]:
+            return {
+                "id": call_id, "type": "function",
+                "function": {"name": "bash", "arguments": args}, **extra,
+            }
+
+        hidden = {
+            "prompt_tokens": 740, "completion_tokens": 21, "total_tokens": 785,
+            "prompt_tokens_details": {"cached_tokens": 512},
+        }
+        explicit = {
+            "prompt_tokens": 740, "completion_tokens": 45, "total_tokens": 785,
+            "completion_tokens_details": {"reasoning_tokens": 24},
+        }
+        cases = {
+            "text": (
+                {"role": "assistant", "content": "Hello world"}, "stop", hidden,
+                [_delta({"role": "assistant", "content": ""}), _delta({"content": "Hello "}),
+                 _delta({"content": "world"}), _delta(finish="stop")],
+            ),
+            "length": (
+                {"role": "assistant", "content": "Cut"}, "length", explicit,
+                [_delta({"role": "assistant", "content": "Cut"}, "length")],
+            ),
+            "parallel_split_arguments": (
+                {"role": "assistant", "content": None,
+                 "tool_calls": [call("a", '{"command":"one"}'), call("b", '{"command":"two"}')]},
+                "tool_calls", explicit,
+                [_delta({"role": "assistant", "content": None}),
+                 _calls(_call("a", "", index=0)), _calls(_call(None, '{"command":', index=0)),
+                 _calls(_call(None, '"one"}', index=0)), _calls(_call("b", '{"comm', index=1)),
+                 _calls(_call(None, 'and":"two"}', index=1)), _delta(finish="tool_calls")],
+            ),
+            "signatures_and_unknown_fields": (
+                {"role": "assistant", "thought_signature": "sig-flat", "vendor": {"a": [1], "b": None},
+                 "reasoning_content": "think hard", **_sig("sig-message"),
+                 "tool_calls": [call("a", "{}", vendor_flag=True, **_sig("sig-call"))]},
+                "tool_calls", hidden,
+                [_delta({"role": "assistant", "reasoning_content": "think ", "vendor": {"a": [1], "b": None}}),
+                 _delta({"reasoning_content": "hard", "thought_signature": "sig-flat"}),
+                 _calls(_call("a", "{}", index=0, vendor_flag=True, **_sig("sig-call"))),
+                 _delta({"content": "", **_sig("sig-message")}, "tool_calls")],
+            ),
+        }
+        for name, (message, finish, usage, chunks) in cases.items():
+            with self.subTest(case=name):
+                payload = _ok_completion_payload()
+                payload["choices"][0].update(message=message, finish_reason=finish)
+                payload["usage"] = usage
+                plain = await self._complete((200, payload, {}))
+                streamed = await self._complete([*chunks, _usage_chunk(**usage), "[DONE]"])
+                self.assertEqual(streamed, plain)
+                self.assertEqual(streamed.usage.output_tokens, 45)
+
+    async def test_only_the_flag_adds_stream_fields_to_the_request(self) -> None:
+        bodies: list[dict[str, Any]] = []
+
+        def responder(_n: int, body: dict[str, Any]):
+            bodies.append(body)
+            return _text_stream("Done.") if body.get("stream") else (200, _ok_completion_payload(), {})
+
+        for settings in (Settings.from_env({}), self.settings):
+            result, upstream, _ = await self._run_with_upstream(responder, settings=settings)
+            self.assertEqual((result["type"], result["final_message"]), ("done", "Done."))
+            self.assertEqual(upstream.attempts, 1)
+        plain, streamed = bodies
+        self.assertNotIn("stream", plain)
+        self.assertNotIn("stream_options", plain)
+        self.assertEqual(
+            streamed, {**plain, "stream": True, "stream_options": {"include_usage": True}}
+        )
+
+    async def test_tool_call_fragments_are_routed_by_index_and_id(self) -> None:
+        one, two = '{"command":"one"}', '{"command":"two"}'
+        streams = {
+            "interleaved": [
+                _calls(_call("a", one[:5], index=0), _call("b", two[:5], index=1)),
+                _calls(_call(None, two[5:9], index=1)), _calls(_call(None, one[5:], index=0)),
+                _calls(_call(None, two[9:], index=1)),
+            ],
+            "higher_index_first": [
+                _calls(_call("b", two, index=1)), _calls(_call("a", one, index=0)),
+            ],
+            "reused_index": [
+                _calls(_call("a", one[:5], index=0)), _calls(_call(None, one[5:], index=0)),
+                _calls(_call("b", two[:5], index=0)), _calls(_call(None, two[5:], index=0)),
+            ],
+            "reused_index_interleaved_by_id": [
+                _calls(_call("a", one[:5], index=0)), _calls(_call("b", two[:5], index=0)),
+                _calls(_call("a", one[5:], index=0)), _calls(_call("b", two[5:], index=0)),
+            ],
+            "missing_index": [
+                _calls(_call("a", one[:5])), _calls(_call(None, one[5:])),
+                _calls(_call("b", two[:5])), _calls(_call(None, two[5:])),
+            ],
+        }
+        for name, chunks in streams.items():
+            with self.subTest(case=name):
+                reply = await self._complete([*chunks, _delta(finish="tool_calls"), _usage_chunk(), "[DONE]"])
+                self.assertEqual(
+                    reply.raw_message["tool_calls"],
+                    [
+                        {"id": i, "type": "function", "function": {"name": "bash", "arguments": a}}
+                        for i, a in (("a", one), ("b", two))
+                    ],
+                )
+                self.assertEqual(reply.warnings, ())
+
+    async def test_next_request_replays_the_last_signature_exactly(self) -> None:
+        for name, message_sigs, expected_warnings in (
+            ("late_empty_chunk", ["message-sig"], []),
+            ("sent_twice_unchanged", ["message-sig", "message-sig"], []),
+            (
+                "sent_twice_different",
+                ["old-secret", "message-sig"],
+                ["model stream warning: thought_signature changed; kept the last value "
+                 "(count=1 lengths=10->11)"],
+            ),
+        ):
+            with self.subTest(case=name):
+                bodies: list[dict[str, Any]] = []
+
+                def responder(n: int, body: dict[str, Any]):
+                    bodies.append(body)
+                    if n > 1:
+                        return _text_stream("Done.")
+                    return [
+                        *TOOL_TURN,
+                        *[_delta({"content": "", **_sig(value)}) for value in message_sigs[:-1]],
+                        _delta(finish="tool_calls"),
+                        _delta({"content": "", **_sig(message_sigs[-1])}),
+                        _calls(_call(None, "", index=0, **_sig("call-sig"))),
+                        _usage_chunk(), "[DONE]",
+                    ]
+
+                result, upstream, ev = await self._run_with_upstream(responder, settings=self.settings)
+                self.assertEqual(result["final_message"], "Done.")
+                self.assertEqual(upstream.attempts, 2)
+                self.assertEqual(
+                    [m for m in bodies[1]["messages"] if m["role"] == "assistant"],
+                    [{
+                        "role": "assistant", "content": "Working.", **_sig("message-sig"),
+                        "tool_calls": [{
+                            "id": "t1", "type": "function", **_sig("call-sig"),
+                            "function": {"name": "bash", "arguments": '{"command":"echo partial-marker"}'},
+                        }],
+                    }],
+                )
+                self.assertEqual(
+                    [line for line in ev.logs if "stream warning" in line], expected_warnings
+                )
+
+    async def test_stalled_stream_ends_at_existing_deadline_and_closes(self) -> None:
+        settings = Settings(stream_model=True, wrap_up_sec=0.6)
+        for name, steps in (
+            ("before_headers", [STALL_BEFORE_HEADERS]),
+            ("before_first_chunk", [STALL]),
+            ("mid_stream", [*TOOL_TURN, STALL]),
+        ):
+            with self.subTest(case=name):
+                bodies: list[dict[str, Any]] = []
+                started_at: list[float] = []
+
+                def responder(n: int, body: dict[str, Any]):
+                    bodies.append(body)
+                    started_at.append(time.monotonic())
+                    return steps if n == 1 else _text_stream("Wrapped up.")
+
+                with self._episode_clock(1.2):
+                    result, upstream, ev = await self._run_with_upstream(responder, settings=settings)
+
+                self.assertEqual((result["type"], result["final_message"]), ("done", "Wrapped up."))
+                self.assertEqual(upstream.attempts, 2)
+                self.assertEqual(upstream.client_closed, 1)
+                self.assertLess(started_at[1] - started_at[0], 1.0)
+                self.assertNotIn("partial-marker", json.dumps(bodies[1]) + json.dumps(ev.frames))
+                self.assertEqual(len(ev.usage_frames), 1)
+                self._assert_no_model_task_left()
+
+    async def test_cancel_closes_stream_promptly(self) -> None:
+        for name, steps in (
+            ("mid_stream", [*TOOL_TURN, STALL]),
+            ("waiting_for_usage", [*TOOL_TURN, _delta(finish="tool_calls"), STALL]),
+        ):
+            with self.subTest(case=name):
+                started = time.monotonic()
+                result, upstream, ev = await self._run_with_upstream(
+                    lambda _n, _body: steps, settings=self.settings, cancel_after=0.3
+                )
+                self.assertLess(time.monotonic() - started, 2.0)
+                self.assertEqual((result["type"], result["final_message"]), ("done", "(stopped: time is up)"))
+                self.assertEqual((upstream.attempts, upstream.client_closed), (1, 1))
+                self.assertFalse(any(f["type"] in ("exec", "usage") for f in ev.frames))
+                self._assert_no_model_task_left()
+
+    async def test_unfinished_reply_is_discarded_and_retried_once(self) -> None:
+        usage = {"prompt_tokens": 9, "completion_tokens": 9, "total_tokens": 18}
+        for name, ending, status in (
+            ("disconnect", [DROP], None),
+            ("missing_finish_reason", ["[DONE]"], None),
+            ("early_end", [], None),
+            ("malformed_json", ['{"choices": [partial-marker'], None),
+            ("malformed_shape", [{**_delta(), "choices": "partial-marker"}], None),
+            ("malformed_then_silent", [{**_delta(), "choices": "partial-marker"}, STALL], None),
+            ("in_stream_503", [{"error": {"code": 503, "message": "overloaded"}}], 503),
+        ):
+            with self.subTest(case=name):
+                bodies: list[dict[str, Any]] = []
+                sleeps: list[float] = []
+
+                async def fake_sleep(_session: Any, seconds: float) -> None:
+                    sleeps.append(seconds)
+
+                def responder(n: int, body: dict[str, Any]):
+                    bodies.append(body)
+                    if n == 1:
+                        return [*TOOL_TURN, _delta(usage=usage), *ending]
+                    return _text_stream("Recovered.")
+
+                with patch("harness.agent._sleep_cancelable", side_effect=fake_sleep):
+                    result, upstream, ev = await self._run_with_upstream(responder, settings=self.settings)
+
+                self.assertEqual((result["type"], result["final_message"]), ("done", "Recovered."))
+                self.assertEqual((upstream.attempts, sleeps), (2, [2.0]))
+                self.assertEqual(upstream.client_closed, int(STALL in ending))
+                self.assertEqual(
+                    [line for line in ev.logs if "transient model error" in line],
+                    [f"transient model error (status={status}); retrying in 2.0s (attempt=1)"],
+                )
+                self.assertEqual(bodies[1], bodies[0])
+                self.assertFalse(any(f["type"] == "exec" for f in ev.frames))
+                self.assertEqual([f["input_tokens"] for f in ev.usage_frames], [100])
+                self.assertNotIn("partial-marker", json.dumps(ev.frames))
+
+    async def test_in_stream_400_is_terminal_and_keeps_overflow_detail(self) -> None:
+        for code in (400, "400"):
+            result, upstream, ev = await self._run_with_upstream(
+                lambda _n, _body, c=code: [
+                    *TOOL_TURN, {"error": {"code": c, "message": "maximum context length exceeded"}}
+                ],
+                settings=self.settings,
+            )
+            self.assertEqual(result["type"], "error")
+            self.assertIn("model context overflow", result["message"])
+            self.assertEqual(upstream.attempts, 1)
+            self.assertFalse(any("transient model error" in line for line in ev.logs))
+
+    async def test_finished_reply_survives_a_broken_or_silent_tail(self) -> None:
+        finish = _delta(finish="tool_calls")
+        for name, ending, usage_in in (
+            ("disconnect", [finish, DROP], 0),
+            ("no_usage_chunk", [finish, "[DONE]"], 0),
+            ("null_usage", [finish, _delta(usage=None), "[DONE]"], 0),
+            ("stalled_usage", [finish, STALL], 0),
+            ("error_event", [finish, {"error": {"code": 503, "message": "late"}}], 0),
+            ("malformed_chunk", [finish, "{broken"], 0),
+            ("usage_then_disconnect", [finish, _usage_chunk(), DROP], 100),
+            ("usage_then_stall", [finish, _usage_chunk(), STALL], 100),
+            ("usage_then_malformed_usage", [finish, _usage_chunk(), _delta(usage="bad")], 100),
+        ):
+            with self.subTest(case=name):
+                bodies: list[dict[str, Any]] = []
+
+                def responder(n: int, body: dict[str, Any]):
+                    bodies.append(body)
+                    return [*TOOL_TURN, *ending] if n == 1 else _text_stream("Done.")
+
+                with patch("harness.model_client.STREAM_TAIL_SEC", 0.2):
+                    result, upstream, ev = await self._run_with_upstream(responder, settings=self.settings)
+
+                self.assertEqual((result["type"], result["final_message"]), ("done", "Done."))
+                self.assertEqual(upstream.attempts, 2)
+                self.assertEqual(upstream.client_closed, int(STALL in ending))
+                self.assertEqual(
+                    [f["command"] for f in ev.frames if f["type"] == "exec"], ["echo partial-marker"]
+                )
+                self.assertEqual([m["role"] for m in bodies[1]["messages"][2:]], ["assistant", "tool"])
+                self.assertEqual([f["input_tokens"] for f in ev.usage_frames], [usage_in, 100])
+                self.assertEqual(ev.logs.count(UNKNOWN_USAGE), int(usage_in == 0))
+                self.assertFalse(any("transient model error" in line for line in ev.logs))
+                self._assert_no_model_task_left()
+
+    async def test_output_after_finish_reason_cannot_change_the_reply(self) -> None:
+        reply = await self._complete([
+            *TOOL_TURN, _delta(finish="tool_calls"), _delta({"content": " more"}),
+            _calls(_call(None, "junk", index=0)), _calls(_call("t2", "{}", index=1)),
+            _delta(finish="stop"), _usage_chunk(), "[DONE]",
+        ])
+        self.assertEqual((reply.content, reply.finish_reason), ("Working.", "tool_calls"))
+        self.assertEqual(
+            [c["function"]["arguments"] for c in reply.tool_calls],
+            ['{"command":"echo partial-marker"}'],
+        )
+        self.assertEqual(reply.usage.input_tokens, 100)
+        self.assertEqual(reply.warnings, ("ignored output sent after the finish reason",))
+
+    async def test_finished_reply_is_returned_before_a_near_deadline(self) -> None:
+        # Under 5 s of call budget: 2.0 s episode - 0.5 s wrap-up reserve.
+        settings = Settings(stream_model=True, wrap_up_sec=0.5)
+        for name, tail, usage_in in (("usage_received", [_usage_chunk()], 100), ("usage_missing", [], 0)):
+            with self.subTest(case=name):
+                replied_at: list[float] = []
+                real_log = taskbridge.Session.log
+
+                async def log(session: Any, text: str) -> None:
+                    if text.startswith("turn 1:"):
+                        replied_at.append(session.time_left())
+                    await real_log(session, text)
+
+                steps = [_delta({"role": "assistant", "content": "Final."}), _delta(finish="stop"), *tail, STALL]
+                with self._episode_clock(2.0), patch.object(taskbridge.Session, "log", log):
+                    result, upstream, ev = await self._run_with_upstream(
+                        lambda _n, _body: steps, settings=settings
+                    )
+
+                self.assertEqual((result["type"], result["final_message"]), ("done", "Final."))
+                self.assertEqual((upstream.attempts, upstream.client_closed), (1, 1))
+                self.assertGreater(replied_at[0], settings.wrap_up_sec)
+                self.assertEqual([f["input_tokens"] for f in ev.usage_frames], [usage_in])
+                self.assertEqual(ev.logs.count(UNKNOWN_USAGE), int(usage_in == 0))
+
+    async def test_buffered_usage_is_kept_when_the_deadline_already_passed(self) -> None:
+        reply = await self._complete(
+            [_delta({"content": "Final."}, "stop"), _usage_chunk(), STALL], deadline=0.0
+        )
+        self.assertEqual((reply.content, reply.usage.input_tokens), ("Final.", 100))
+
+    async def test_cold_verifier_reply_survives_its_own_earlier_deadline(self) -> None:
+        gate = PreExitGateBridge()
+        gate.snapshot = AsyncMock(return_value={})
+        gate.inspect = AsyncMock(return_value=(True, [], "", {}))
+        gate.collect_cold_context = AsyncMock(
+            return_value={"ok": True, "inventory": [], "excerpts": {}, "roots": ["/app"]}
+        )
+        settings = Settings(stream_model=True, enable_cc_evg=True, wrap_up_sec=1.0)
+
+        def responder(n: int, _body: dict[str, Any]):
+            if n == 1:
+                return _text_stream("Final deliverable ready.")
+            return [_delta({"content": "not a verifier reply"}), _delta(finish="stop"), STALL]
+
+        with self._episode_clock(1.0 + cc_evg.SCRIPT_EXEC_RESERVE_S + 2.0):
+            result, upstream, ev = await self._run_with_upstream(responder, settings=settings, gate=gate)
+
+        self.assertEqual((result["type"], result["final_message"]), ("done", "Final deliverable ready."))
+        self.assertEqual((upstream.attempts, upstream.client_closed), (2, 1))
+        self.assertEqual(len(ev.usage_frames), 2)
+        self.assertEqual(ev.logs.count(UNKNOWN_USAGE), 1)
+        self.assertFalse(any("verifier_timeout" in line for line in ev.logs), ev.logs)
+
+    async def test_http_errors_match_the_non_streamed_path(self) -> None:
+        for status, headers, expected in (
+            (503, {"Retry-After": "17"}, (2, [17.0], "done")),
+            (400, {}, (1, [], "error")),
+        ):
+            with self.subTest(status=status):
+                logs = []
+                for settings in (Settings(), self.settings):
+                    sleeps: list[float] = []
+
+                    async def fake_sleep(_session: Any, seconds: float) -> None:
+                        sleeps.append(seconds)
+
+                    def responder(n: int, body: dict[str, Any]):
+                        if n == 1:
+                            return (status, {"error": {"message": "synthetic"}}, headers)
+                        if body.get("stream"):
+                            return _text_stream("Recovered.")
+                        return (200, _ok_completion_payload("Recovered."), {})
+
+                    with patch("harness.agent._sleep_cancelable", side_effect=fake_sleep):
+                        result, upstream, ev = await self._run_with_upstream(responder, settings=settings)
+                    self.assertEqual((upstream.attempts, sleeps, result["type"]), expected)
+                    logs.append(ev.logs)
+                self.assertEqual(logs[1], logs[0])
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary
 
-Our Stage-2 submission packages a deliberately minimal, prefix-cache-stable harness (`serve.py`, `harness/agent.py`) pinned to **`google-cloud/gemini-4-neon`** at **`REASONING_EFFORT="high"`**, with an 86-word frozen system prompt (`harness/prompts/system_baseline.txt`, SHA-256 `7e302627...`) and a bounded read-only mechanical pre-exit gate (`harness/pre_exit_gate.py`, SHA-256 `5df53d39...`). All optional extensions (`HARNESS_SURGICAL_TOOLS`, `HARNESS_OVERFLOW_ELISION`, `HARNESS_TIME_PACING`, `d_evg`, `cc_evg`) ship **OFF by default**.
+Our Stage-2 submission packages a deliberately minimal, prefix-cache-stable harness (`serve.py`, `harness/agent.py`) pinned to **`google-cloud/gemini-4-neon`** at **`REASONING_EFFORT="high"`**, with an 86-word frozen system prompt (`harness/prompts/system_baseline.txt`, SHA-256 `7e302627...`) and a bounded read-only mechanical pre-exit gate (`harness/pre_exit_gate.py`, SHA-256 `5df53d39...`). All optional extensions (`HARNESS_SURGICAL_TOOLS`, `HARNESS_OVERFLOW_ELISION`, `HARNESS_TIME_PACING`, `HARNESS_STREAM_MODEL`, `d_evg`, `cc_evg`) ship **OFF by default**.
 
 The local Copilot CLI ACP driver (`W18-N0`) measured the frozen **`N0` control**, not the packaged Stage-2 entry. The [run log](../runs.md) records the empirical results; costs use Stage-2 reference rates, not live Vertex spend:
 - **10-task `checks` slice:** **`0.5392`** at **`$5.91/task`** (`1.91x` Wave 14 `gemini-4-hydrogen` `0.2823`; `90.2%` weighted cache hit; `0` OOMs).

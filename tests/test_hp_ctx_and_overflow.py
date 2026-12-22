@@ -631,7 +631,7 @@ class ContextElisionTests(unittest.TestCase):
                     patch.object(taskbridge.Session, "log", log),
                 ):
                     result = await ev.run_task(url, "Run 6 steps and survive overflow")
-                retry_logs = [line for line in ev.logs if "transient model error" in line]
+                self.assertFalse(any("transient model error" in line for line in ev.logs))
                 if outcome != "recovered":
                     self.assertEqual(result["type"], "error")
                     self.assertEqual(
@@ -640,14 +640,11 @@ class ContextElisionTests(unittest.TestCase):
                     self.assertNotIn(echoed, str(ev.frames))
                     started = int(outcome == "timed_out")
                     self.assertEqual(len(client.requests), 7 + started)
-                    self.assertEqual(len(retry_logs), started)
                     return
 
                 self.assertEqual(result["type"], "done")
                 self.assertIn("Recovered cleanly", result["final_message"])
                 self.assertEqual(len(client.requests), 11)
-                self.assertEqual(len(retry_logs), 3)
-                self.assertTrue(all("status=400" in line for line in retry_logs))
 
                 # Logs record stages 1, 2, 3 with freed_chars > 0
                 elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]

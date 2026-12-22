@@ -48,6 +48,7 @@ class Settings:
     enable_d_evg: bool = False
     enable_cc_evg: bool = False
     cc_evg_shadow: bool = False
+    stream_model: bool = False
     cc_evg_verifier_effort: str = DEFAULT_CC_EVG_VERIFIER_EFFORT
     context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
 
@@ -72,6 +73,7 @@ class Settings:
             enable_d_evg=env.get("HARNESS_D_EVG") == "true",
             enable_cc_evg=env.get("HARNESS_CC_EVG") == "true",
             cc_evg_shadow=env.get("HARNESS_CC_EVG_SHADOW") == "true",
+            stream_model=env.get("HARNESS_STREAM_MODEL") == "true",
             cc_evg_verifier_effort=cc_evg_verifier_effort,
             context_budget_tokens=_parse_context_budget(
                 env.get("HARNESS_CONTEXT_BUDGET_TOKENS")

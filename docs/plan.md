@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-22 (Wave 21 Phase 2 retry dispatch review).**
+**Last updated: 2026-12-22 (W21-4 opt-in streaming, off by default).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -54,6 +54,11 @@ Issues; each work item below becomes one Issue when it starts.
   deadline-aware, logged retry owner with explicit wrap-up exhaustion and
   single-attempt fail-open optional `CC-EVG` verification
   ([notes §6](competition-notes.md#6-the-harness-interface)).
+- **W21-4 streaming:** [streamed model replies](competition-notes.md#opt-in-harness-features)
+  are built behind `HARNESS_STREAM_MODEL`, off by default and unproven on the
+  live endpoint. A separately approved paid probe must first show whether the
+  endpoint sends bytes while the model is thinking; an idle limit waits for
+  that result. Until then the entry ships non-streaming.
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
@@ -496,6 +501,13 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-22: W21-2 review kept overflow errors content-free, put retry
   logging and model calls under one deadline, and distinguished wrap-up
   exhaustion by count or deadline from a fresh final.
+- 2026-12-22: W21-4 added opt-in streamed model replies
+  (`HARNESS_STREAM_MODEL`, off by default, unproven on the live endpoint),
+  with offline localhost tests for stalls, disconnects, cancels, broken
+  chunks and missing usage. Overflow-elision replays no longer log a
+  `transient model error` line. Zero paid API calls; `submission.yaml`,
+  `REASONING_EFFORT`, the retry schedule, request `timeout` and frozen
+  artifacts are unchanged.
 - 2026-12-22: W21-2 review made retry logging best-effort: an admitted model
   call dispatches first, and pending retry logs are reaped on attempt exit.
 - 2026-12-21: Wave 21 Phase 2 (`W21-2`) disabled hidden OpenAI SDK retries

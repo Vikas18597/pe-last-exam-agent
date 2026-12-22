@@ -453,7 +453,10 @@ class Agent:
             # INCONCLUSIVE so transient errors never burn solver budget or drop final.
             async with asyncio.timeout_at(verifier_deadline):
                 reply = await self._call_cancelable(
-                    cold_request, wrap_up=False, left=self.session.time_left()
+                    cold_request,
+                    wrap_up=False,
+                    left=self.session.time_left(),
+                    outer_deadline=verifier_deadline,
                 )
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
@@ -475,6 +478,7 @@ class Agent:
             return final
 
         self.turns += 1
+        await self._log_reply_warnings(reply)
         self.usage.add(reply.usage)
         await self.session.usage(
             self.settings.model,
@@ -774,8 +778,11 @@ class Agent:
                 if require_final or not self.last_text.strip():
                     detail = "after wrap-up retry limit" if reason == "count" else "before deadline"
                     raise ModelError(None, f"no final model output {detail}") from None
+                # Deliberate: an error outcome would drop the final message that
+                # graders read, so return the last nonempty summary instead.
                 return self.last_text
             self.turns += 1
+            await self._log_reply_warnings(reply)
             self.usage.add(reply.usage)
             await self.session.usage(
                 self.settings.model,
@@ -908,11 +915,14 @@ class Agent:
                             f"model error (status={status}): retry budget exhausted"
                         )
                     raise asyncio.TimeoutError() from retry_error
-                dispatched_retries += 1
-                retry_log = (
-                    f"transient model error (status={status}); "
-                    f"retrying in {waited:.1f}s (attempt={dispatched_retries})"
-                )
+                # A 400 here is an overflow-elision replay, which already logged
+                # its context_elision line.
+                if status != 400:
+                    dispatched_retries += 1
+                    retry_log = (
+                        f"transient model error (status={status}); "
+                        f"retrying in {waited:.1f}s (attempt={dispatched_retries})"
+                    )
             try:
                 return await self._call_cancelable(
                     request, wrap_up=wrap_up, left=left, retry_log=retry_log
@@ -997,9 +1007,13 @@ class Agent:
                     waited = wait
                 retry_count += 1
 
+    async def _log_reply_warnings(self, reply: ModelReply) -> None:
+        for warning in reply.warnings:
+            await self.session.log(f"model stream warning: {warning}")
+
     async def _call_cancelable(
         self, request: dict[str, Any], *, wrap_up: bool, left: float | None,
-        retry_log: str | None = None,
+        retry_log: str | None = None, outer_deadline: float | None = None,
     ) -> ModelReply:
         if self.session.cancelled.is_set():
             raise taskbridge.Cancelled()
@@ -1019,7 +1033,16 @@ class Agent:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
 
-        call_task = asyncio.create_task(self.client.complete(request))
+        if self.settings.stream_model:
+            # A finished reply must be handed back before whichever deadline
+            # would cancel this call first.
+            limits = [d for d in (deadline, outer_deadline) if d is not None]
+            call = self.client.complete_streamed(
+                request, deadline=min(limits, default=None)
+            )
+        else:
+            call = self.client.complete(request)
+        call_task = asyncio.create_task(call)
         log_task = (
             asyncio.create_task(self.session.log(retry_log))
             if retry_log is not None else None

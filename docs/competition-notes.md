@@ -281,7 +281,8 @@ From the [Guide][guide], the [Agents][agents] page and the
   (such as `400` and `402`) fail fast, with one exception: when the opt-in
   `HARNESS_OVERFLOW_ELISION` is on, a context-overflow `400` that frees
   history re-sends the request after a `context_elision` log line (stages 1-3
-  only), subject to the same deadline check and retry logging. A refused or
+  only), subject to the same deadline check. That replay does not log a
+  `transient model error` line. A refused or
   exhausted elision replay stays terminal without exposing upstream error
   text. Each model call is bounded by
   the remaining episode time, so the harness cannot overrun the deadline.
@@ -431,6 +432,23 @@ variables for those budgets and `PROMPT_CACHE_CONTROL` are ignored.
   turn, subject to the verifier deadline. This does not disable the earlier
   gate or skip the verifier script and its workspace guard. This switch
   alone has no effect.
+- **`HARNESS_STREAM_MODEL`:** Built and tested offline only; **unproven on the
+  live endpoint**. We do not know whether it sends bytes while the model is
+  thinking. The [model client](../harness/model_client.py) sends `stream=True`
+  with `stream_options={"include_usage": true}` and assembles the same reply
+  the non-streamed call returns. The finish reason is the dividing line:
+  - Before it, a disconnect, early end or malformed chunk is a transient
+    error, and the partial reply is discarded. An error event keeps its 4xx or
+    5xx status.
+  - After it, the reply is kept however the stream ends. The client waits at
+    most 5 s, and never past the call's deadline, for usage or the end of the
+    stream. It does not retry for missing usage.
+
+  A repeated `thought_signature` is replaced, never joined. Content-free
+  `model stream warning:` lines report unknown usage (not a verified zero), a
+  changed signature, or output ignored after the finish reason. There is no
+  idle limit: the existing request and episode deadlines cover the whole
+  stream.
 
 ### Cold-Context Executable Verifier (CC-EVG)
 
