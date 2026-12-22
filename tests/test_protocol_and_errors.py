@@ -12,11 +12,13 @@ from typing import Any, Callable
 from unittest.mock import AsyncMock, patch
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness.agent import make_handler
+from harness.agent import WRAP_UP_NOTE, make_handler
 from harness.config import Settings
+from harness.context_elision import is_error_tool_output
 from harness.gate_bridge import PreExitGateBridge
 from harness.model_client import ModelError, OpenAIModelClient, Usage
 from harness.model_rules import build_request
+from harness.tools import ToolRunner
 import taskbridge
 import websockets
 
@@ -1189,6 +1191,250 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
             ),
             ev.logs,
         )
+
+
+NOT_RUN = "error: not run, time is up"
+
+
+class _TimedSession:
+    """Records what a tool sends, on a clock that each request can move."""
+
+    def __init__(self, left: float | None):
+        self.left = left
+        self.workdir = "/app"
+        self.mcp_servers = [{"name": "apps", "url": "http://127.0.0.1:8123/mcp"}]
+        self.sent: list[tuple[str, int]] = []
+        self.costs: dict[str, float] = {}
+        self.failures: dict[str, str] = {}
+        self.exec_result: dict[str, Any] = {"exit_code": 0, "output": "done\n"}
+
+    def time_left(self) -> float | None:
+        return self.left
+
+    def _spend(self, kind: str, timeout_sec: int) -> None:
+        self.sent.append((kind, timeout_sec))
+        if self.left is not None:
+            self.left -= self.costs.get(kind, 0.0)
+        if kind in self.failures:
+            raise taskbridge.TaskError(self.failures[kind])
+
+    async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+        self._spend("bash", timeout_sec)
+        return self.exec_result
+
+    async def http(
+        self, _url: str, _method: str, _headers: dict[str, str], body: bytes,
+        timeout_sec: int = 120,
+    ) -> dict[str, Any]:
+        request = json.loads(body)
+        method = request["method"]
+        self._spend(method, timeout_sec)
+        result: dict[str, Any] = {}
+        if method == "tools/list":
+            first = "cursor" not in request["params"]
+            result = {"tools": [{"name": "a" if first else "b"}]}
+            if first:
+                result["nextCursor"] = "page-2"
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "QUARTZ-42"}]}
+        answer = {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
+        return {
+            "status": 200,
+            "headers": {},
+            "body": json.dumps(answer).encode(),
+            "truncated": False,
+        }
+
+
+class ToolReserveTests(unittest.IsolatedAsyncioTestCase):
+    HANDSHAKE = ("initialize", "notifications/initialized")
+    MCP_CALLS = (
+        ("mcp_list_tools", {"server": "apps"}),
+        ("mcp_call_tool", {"server": "apps", "tool": "secret_word"}),
+    )
+
+    @staticmethod
+    async def _run(session: _TimedSession, name: str, args: dict[str, Any]) -> str:
+        runner = ToolRunner(session, wrap_up_sec=240)
+        return await runner.run({"function": {"name": name, "arguments": args}})
+
+    async def test_bash_timeout_is_cut_to_the_time_before_the_reserve(self) -> None:
+        for args, requested in (({"timeout_sec": 600}, 600), ({}, 120)):
+            for timed_out in (False, True):
+                with self.subTest(requested=requested, timed_out=timed_out):
+                    session = _TimedSession(300.0)
+                    session.exec_result = {
+                        "exit_code": 124 if timed_out else 0,
+                        "output": "",
+                        "timed_out": timed_out,
+                    }
+                    out = await self._run(session, "bash", {"command": "make", **args})
+                    self.assertEqual(session.sent, [("bash", 60)])
+                    header = out.splitlines()[0]
+                    self.assertIn(f"cut from {requested} s to 60 s", header)
+                    self.assertEqual("timed out after 60 s" in header, timed_out)
+                    self.assertEqual(is_error_tool_output(out), timed_out)
+
+    async def test_cut_bash_timeout_is_reported_on_evaluator_rejection(self) -> None:
+        session = _TimedSession(300.0)
+        error = "staging the request in /tmp: no space left on device\ncopy failed"
+        session.failures = {"bash": error}
+        out = await self._run(
+            session, "bash", {"command": "make", "timeout_sec": 600}
+        )
+        self.assertEqual(session.sent, [("bash", 60)])
+        header = out.splitlines()[0]
+        self.assertTrue(header.startswith("error: "), out)
+        self.assertIn(
+            "time limit cut from 600 s to 60 s to keep time for the final answer",
+            header,
+        )
+        self.assertIn(error, out)
+        self.assertNotIn("timed out after", header)
+
+    async def test_uncut_bash_rejection_preserves_the_error(self) -> None:
+        for left, timeout in ((300.0, 30), (None, 600)):
+            with self.subTest(left=left, timeout=timeout):
+                session = _TimedSession(left)
+                session.failures = {"bash": "evaluator refused the command"}
+                out = await self._run(
+                    session, "bash", {"command": "make", "timeout_sec": timeout}
+                )
+                self.assertEqual(session.sent, [("bash", timeout)])
+                self.assertEqual(out, "error: evaluator refused the command")
+
+    async def test_bash_timeout_that_fits_or_has_no_deadline_is_unchanged(self) -> None:
+        for left, timeout in ((300.0, 60), (300.0, 30), (None, 600)):
+            with self.subTest(left=left, timeout=timeout):
+                session = _TimedSession(left)
+                out = await self._run(
+                    session, "bash", {"command": "make", "timeout_sec": timeout}
+                )
+                self.assertEqual(session.sent, [("bash", timeout)])
+                self.assertEqual(out, "exit code 0\ndone\n")
+
+    async def test_nothing_is_sent_with_less_than_one_second_before_the_reserve(self) -> None:
+        for left in (240.0, 240.9, 5.0, -3.0):
+            for name, args in (("bash", {"command": "make"}), *self.MCP_CALLS):
+                with self.subTest(left=left, tool=name):
+                    session = _TimedSession(left)
+                    self.assertEqual(await self._run(session, name, args), NOT_RUN)
+                    self.assertEqual(session.sent, [])
+
+    async def test_mcp_limit_is_recomputed_for_every_request(self) -> None:
+        costs = {
+            "initialize": 100.0,
+            "notifications/initialized": 10.0,
+            "tools/list": 20.0,
+        }
+        for name, args, expected in (
+            (*self.MCP_CALLS[0], [("tools/list", 250), ("tools/list", 230)]),
+            (*self.MCP_CALLS[1], [("tools/call", 250)]),
+        ):
+            with self.subTest(tool=name):
+                session = _TimedSession(600.0)
+                session.costs = costs
+                out = await self._run(session, name, args)
+                self.assertFalse(is_error_tool_output(out), out)
+                self.assertEqual(
+                    session.sent,
+                    [("initialize", 300), ("notifications/initialized", 260), *expected],
+                )
+
+    async def test_mcp_stops_when_an_earlier_request_uses_up_the_time(self) -> None:
+        list_tools, call_tool = self.MCP_CALLS
+        for (name, args), slow, sent in (
+            (list_tools, "initialize", ["initialize"]),
+            (call_tool, "initialize", ["initialize"]),
+            (call_tool, "notifications/initialized", [*self.HANDSHAKE]),
+            (list_tools, "tools/list", [*self.HANDSHAKE, "tools/list"]),
+        ):
+            with self.subTest(tool=name, slow=slow):
+                session = _TimedSession(300.0)
+                session.costs = {slow: 59.5}
+                self.assertEqual(await self._run(session, name, args), NOT_RUN)
+                self.assertEqual([kind for kind, _ in session.sent], sent)
+
+    async def test_mcp_without_a_deadline_is_unchanged(self) -> None:
+        session = _TimedSession(None)
+        session.failures = {"tools/call": "http: timed out after 300 s"}
+        out = await self._run(session, *self.MCP_CALLS[1])
+        self.assertEqual(out, "error: http: timed out after 300 s")
+        self.assertEqual(
+            session.sent, [(kind, 300) for kind in (*self.HANDSHAKE, "tools/call")]
+        )
+
+    async def test_only_a_timed_out_mcp_call_warns_that_it_may_have_applied(self) -> None:
+        for method, error, warned in (
+            ("tools/call", "http: timed out after 60 s", True),
+            ("tools/call", "http: TimeoutError: timed out", True),
+            ("tools/call", "(exec: docker exec did not return within 75 s)", True),
+            ("tools/call", "http: URLError: Connection refused", False),
+            ("initialize", "http: timed out after 60 s", False),
+        ):
+            with self.subTest(method=method, error=error):
+                session = _TimedSession(300.0)
+                session.failures = {method: error}
+                out = await self._run(session, *self.MCP_CALLS[1])
+                self.assertTrue(out.startswith(f"error: {error}"), out)
+                self.assertEqual("may have been applied" in out, warned)
+                self.assertEqual([kind for kind, _ in session.sent].count(method), 1)
+
+    async def test_slow_first_call_skips_bash_keeps_write_and_enters_wrap_up(self) -> None:
+        # Not the default 240, so a hardcoded reserve fails here.
+        settings = Settings(wrap_up_sec=100)
+        left = 160.0
+        commands: list[tuple[str, int]] = []
+
+        def slow_exec(command: str, timeout_sec: int) -> dict[str, Any]:
+            nonlocal left
+            commands.append((command, timeout_sec))
+            left -= timeout_sec + 5
+            return {
+                "ok": True,
+                "exit_code": 124,
+                "output": "",
+                "truncated": False,
+                "timed_out": True,
+            }
+
+        client = ScriptedModelClient(
+            [
+                make_tool_reply(
+                    [
+                        ("c1", "bash", {"command": "slow", "timeout_sec": 600}),
+                        ("c2", "bash", {"command": "second"}),
+                        ("c3", "write_file", {"path": "out.txt", "content": "SAVED"}),
+                    ]
+                ),
+                make_text_reply("Wrote /app/out.txt."),
+            ]
+        )
+        gate = PreExitGateBridge()
+        gate.snapshot = AsyncMock(return_value={})
+        server, url = await _run_server(make_handler(client, settings, gate_bridge=gate))
+        ev = MockEvaluator(exec_handler=slow_exec)
+        try:
+            with patch.object(taskbridge.Session, "time_left", lambda _: left):
+                result = await ev.run_task(url, "Write the file")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(commands, [("slow", 60)])
+        self.assertEqual(ev.files["/app/out.txt"], b"SAVED")
+        self.assertEqual(len(client.requests), 2)
+        *_, first, second, third, note = client.requests[1]["messages"]
+        self.assertEqual(
+            [message["tool_call_id"] for message in (first, second, third)],
+            ["c1", "c2", "c3"],
+        )
+        self.assertIn("timed out after 60 s", first["content"])
+        self.assertEqual(second["content"], NOT_RUN)
+        self.assertEqual(third["content"], "wrote 5 bytes to /app/out.txt")
+        self.assertEqual(note, {"role": "user", "content": WRAP_UP_NOTE})
+        self.assertEqual(client.requests[1]["tool_choice"], "none")
 
 
 if __name__ == "__main__":

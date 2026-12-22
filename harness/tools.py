@@ -13,7 +13,8 @@
 # limitations under the License.
 #
 # Modified by the pe-last-exam-agent authors: deterministic tool schema caching
-# for prompt-prefix stability, Wave 11 output limits, and MCP tools.
+# for prompt-prefix stability, Wave 11 output limits, MCP tools, and tool time
+# limits based on the wrap-up reserve.
 
 """Container tool definitions and execution over `taskbridge.Session`."""
 
@@ -22,7 +23,8 @@ from __future__ import annotations
 import copy
 import json
 import posixpath
-from typing import Any
+import re
+from typing import Any, Callable
 
 from harness import VENDOR_DIR  # noqa: F401
 import taskbridge
@@ -33,6 +35,13 @@ READ_LIMIT_GUIDANCE = "Use bash with sed, head, or tail for files over the 10 MB
 MCP_CATALOG_CHARS = 30_000
 MCP_LIST_DEFAULT_LIMIT = 50
 MCP_LIST_MAX_LIMIT = 100
+NOT_RUN = "not run, time is up"
+MCP_CALL_UNCERTAIN = (
+    "the change may have been applied; check before repeating this call"
+)
+# The evaluator reports an http timeout as text only: from `timeout`, from
+# urllib inside the container, or from a stalled docker exec.
+_HTTP_TIMEOUT_RE = re.compile(r"timed out|did not return within", re.IGNORECASE)
 
 
 def clip(text: str, limit: int = MAX_BASH_CHARS) -> str:
@@ -177,8 +186,30 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
 )
 
 
+class _ReserveMCPClient(taskbridge.MCPClient):
+    """MCP client that recomputes its time limit before every HTTP request."""
+
+    def __init__(self, session: Any, url: str, limit: Callable[[int], int]):
+        super().__init__(session, url)
+        self._limit = limit
+        self._max_timeout_sec = self.timeout_sec
+
+    async def rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        notify: bool = False,
+    ) -> dict[str, Any] | None:
+        self.timeout_sec = self._limit(self._max_timeout_sec)
+        return await super().rpc(method, params, notify)
+
+
 class ToolRunner:
-    """Executes tool calls against a `taskbridge.Session` with stable schemas."""
+    """Executes tool calls against a `taskbridge.Session` with stable schemas.
+
+    `bash` and MCP execution timeouts are capped at the time before the last
+    `wrap_up_sec` seconds of the episode. File tools always run.
+    """
 
     def __init__(
         self,
@@ -186,8 +217,10 @@ class ToolRunner:
         exec_timeout_sec: int = 120,
         enable_surgical_tools: bool = False,
         written_paths: set[str] | None = None,
+        wrap_up_sec: float = 0,
     ):
         self.session = session
+        self.wrap_up_sec = wrap_up_sec
         self.exec_timeout_sec = exec_timeout_sec
         self.enable_surgical_tools = bool(enable_surgical_tools)
         self.written_paths = written_paths
@@ -266,15 +299,39 @@ class ToolRunner:
             raise TypeError(f"{key} must be a string")
         return value
 
+    def _limit_timeout(self, timeout: int) -> int:
+        """Cuts `timeout` to the time before the reserve; raises if none is left."""
+        left = self.session.time_left()
+        if left is None:
+            return timeout
+        available = int(left - self.wrap_up_sec)
+        if available < 1:
+            raise taskbridge.TaskError(NOT_RUN)
+        return min(timeout, available)
+
     async def _dispatch(self, name: Any, args: dict[str, Any]) -> str:
         if name == "bash":
-            timeout = taskbridge.positive_int(
+            requested = taskbridge.positive_int(
                 args.get("timeout_sec"), self.exec_timeout_sec, 600
             )
-            result = await self.session.exec(self._text(args, "command"), timeout)
+            command = self._text(args, "command")
+            timeout = self._limit_timeout(requested)
+            cut_notice = (
+                f" (time limit cut from {requested} s to {timeout} s to keep"
+                " time for the final answer)"
+                if timeout < requested
+                else ""
+            )
+            try:
+                result = await self.session.exec(command, timeout)
+            except taskbridge.TaskError as exc:
+                if not cut_notice:
+                    raise
+                return f"error:{cut_notice} {exc}"
             head = f"exit code {result.get('exit_code')}"
             if result.get("timed_out"):
                 head += f" (timed out after {timeout} s)"
+            head += cut_notice
             evaluator_truncated = result.get("truncated")
             if evaluator_truncated:
                 head += " (output truncated by the evaluator)"
@@ -377,7 +434,14 @@ class ToolRunner:
             server = self._text(args, "server")
             tool = self._text(args, "tool")
             client = await self._client(server)
-            result = await client.call_tool(tool, arguments)
+            try:
+                result = await client.call_tool(tool, arguments)
+            except taskbridge.TaskError as exc:
+                if self.session.time_left() is None or not _HTTP_TIMEOUT_RE.search(
+                    str(exc)
+                ):
+                    raise
+                return f"error: {exc}; {MCP_CALL_UNCERTAIN}"
             return clip(_mcp_text(result), MAX_BASH_CHARS)
         return f"error: there is no tool named {name!r}"
 
@@ -392,7 +456,9 @@ class ToolRunner:
             return self._mcp[server]
         for s in getattr(self.session, "mcp_servers", None) or []:
             if s.get("name") == server and isinstance(s.get("url"), str):
-                client = taskbridge.MCPClient(self.session, s["url"])
+                client = _ReserveMCPClient(
+                    self.session, s["url"], self._limit_timeout
+                )
                 await client.initialize()
                 self._mcp[server] = client
                 return client

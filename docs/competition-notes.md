@@ -287,6 +287,23 @@ From the [Guide][guide], the [Agents][agents] page and the
   the remaining episode time, so the harness cannot overrun the deadline.
   Optional `CC-EVG` cold verification remains a single fail-open attempt
   without retries.
+  When the task has a deadline, the harness caps the execution timeout it
+  sends for slow tools ([tools](../harness/tools.py)). Just before each `bash`
+  call and each MCP HTTP request (handshake, list page or tool call),
+  the harness takes the whole seconds left before the reserve and lowers
+  the timeout if needed.
+  With less than 1 s left it sends nothing, and the tool call returns
+  `error: not run, time is up`. A cut `bash` timeout is stated in the result
+  header even if the evaluator reports an error. An `mcp_call_tool` request
+  that times out is not retried; its error says the change may have been
+  applied. File reads, writes and edits always run. Without a deadline
+  nothing changes. This is best effort: the
+  [pinned kit relay](https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/kit/relay.py)
+  allows up to 60 s to copy a large script or HTTP payload into the container
+  before execution, then waits for staged-file cleanup afterward. Staging,
+  cleanup and termination overhead (5 s before a forced kill, plus a 10 s
+  executor margin) can extend into the reserve. A cut command can leave a
+  partial file.
   By default, the frozen gate evaluates read-only workspace metadata and
   file bytes in a bounded server-side async worker subprocess without sending
   snapshots or final replies in container commands. Probes stay below the
