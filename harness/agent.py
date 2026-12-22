@@ -113,6 +113,7 @@ class Agent:
             exec_timeout_sec=settings.exec_timeout_sec,
             enable_surgical_tools=settings.enable_surgical_tools,
             written_paths=self._elision.written_paths if self._elision else None,
+            wrap_up_sec=settings.wrap_up_sec,
         )
         self.gate_bridge = (
             PreExitGateBridge() if gate_bridge is None else gate_bridge

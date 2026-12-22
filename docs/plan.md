@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-22 (Wave 21 Phase 2 retry dispatch review).**
+**Last updated: 2026-12-22 (W21-6 tool time limits).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -54,6 +54,11 @@ Issues; each work item below becomes one Issue when it starts.
   deadline-aware, logged retry owner with explicit wrap-up exhaustion and
   single-attempt fail-open optional `CC-EVG` verification
   ([notes §6](competition-notes.md#6-the-harness-interface)).
+- **`W21-6` tool time limits:** slow `bash` and MCP calls can no longer use
+  the time reserved for the final answer, apart from the kit's short stop
+  time. No recorded run is known to have hit this; the history search was
+  partial. Rules and known limits are in
+  [notes §6](competition-notes.md#6-the-harness-interface).
 - **Wave 20 follow-ups:** **PR-5** adds local ACP export. **PR-6** updates
   cold verification and ACP accounting. **PR-7** handles resetting ACP turn IDs
   and adds optional pre-rollback candidate export. **PR-8** updates the
@@ -489,6 +494,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-22: W21-6 cut `bash` and MCP request timeouts to the time left
+  before the wrap-up reserve and skipped them when less than 1 s is left.
+  File tools still always run. Decided: no extra allowance, no new time note
+  to the model, and no gate or verifier change. Offline tests only; no paid
+  calls, and no readiness gate or submission default changed.
 - 2026-12-22: W21-2 review made retry logs track dispatches and checked the
   live deadline on overflow replays and Retry-After handoffs. A refused
   context-overflow replay stays terminal, and the default repair requires
