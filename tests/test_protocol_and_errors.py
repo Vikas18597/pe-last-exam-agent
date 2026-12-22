@@ -1389,7 +1389,7 @@ class ToolReserveTests(unittest.IsolatedAsyncioTestCase):
         def slow_exec(command: str, timeout_sec: int) -> dict[str, Any]:
             nonlocal left
             commands.append((command, timeout_sec))
-            left -= timeout_sec
+            left -= timeout_sec + 5
             return {
                 "ok": True,
                 "exit_code": 124,
