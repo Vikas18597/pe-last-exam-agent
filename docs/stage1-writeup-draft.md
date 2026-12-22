@@ -97,14 +97,14 @@ We ran two models on four deterministic tasks with the same `N0` prompt at `high
 
 The Neon and Opus scores were within noise. Neither model met `CWFP` `H03`/`H12`/`H17` or `MVCS` `H07`.
 
-**One change, two models.** `T1D`, the Turn-1 checklist, is the only change we tested on both. The [rules fixed before the Opus runs](../runs.md#w21-7-t1d-on-opus-55) put validity before gain.
+**One change, two models.** `T1D`, the Turn-1 checklist, is the only change we tested on both. The [rules fixed before the Opus runs](../runs.md#w21-7-t1d-on-opus-55) put validity before gain. `T1D` helps Opus only if the mean gain is at least `0.07` and at least two tasks beat their baseline in both seeds.
 
 | Model | `N0` | `T1D` (8 runs) | Gain | Ref cost vs `N0` | Time vs `N0` |
 |---|---:|---:|---:|---:|---:|
 | Neon (Dec 18, not re-run) | `0.5817` | `0.5538` | `-0.0279` | `+30.2%` | `+55.8%` |
 | Opus 5.5 (Dec 22) | `0.5978` | `0.5965` | `-0.0013` | `+6.7%` | `+5.6%` |
 
-All eight Opus treatment runs were valid, and the model and settings checks passed. The gain fell short and only one task beat its baseline in both seeds: **no detectable gain**. We did not establish that any change helped both models. `HRLCC` alone ranged from `0.39` to `1.00` across Opus controls.
+All eight Opus treatment runs were valid, and the model and settings checks passed. The gain fell short and only one task beat its baseline in both seeds: **no detectable gain**. We did not establish that any change helped both models. `HRLCC` alone ranged from `0.39` to `1.00` across Opus controls. Three task images were rebuilt and one pair started 75 s apart; we counted neither as a changed setting, and counting either would make the result "Cannot tell".
 
 ---
 
