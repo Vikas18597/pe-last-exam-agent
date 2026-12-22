@@ -40,6 +40,9 @@ SYSTEM_PROMPT_SHA256 = (
 )
 
 RETRY_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
+MAX_RETRY_WAIT_SEC = 60.0
+RETRY_SAFETY_MARGIN_SEC = 5.0
+WRAP_UP_MIN_RETRY_WINDOW_SEC = 15.0
 CONTEXT_FULL_RE = re.compile(
     r"context.{0,40}(length|limit|window|too long|exceed|overflow)"
     r"|prompt is too long"
@@ -57,6 +60,10 @@ WRAP_UP_NOTE = (
     "Time is almost up. Stop calling tools and write your concise final "
     "summary of every deliverable, its absolute path, and the key results."
 )
+
+
+class _WrapUpRetryLimit(asyncio.TimeoutError):
+    pass
 
 
 def load_system_prompt() -> str:
@@ -119,10 +126,30 @@ class Agent:
         self._last_turn_input_tokens: int = 0
         self._last_turn_output_tokens: int = 0
         self._chars_at_last_reply: int = 0
+        self._wrap_up_forced: bool = False
+        self._wrap_up_retry: tuple[ModelError, float | None, float] | None = None
 
     def _in_wrap_up(self) -> bool:
+        if self._wrap_up_forced:
+            return True
         left = self.session.time_left()
         return left is not None and left <= self.settings.wrap_up_sec
+
+    def _retry_budget(self, left: float | None, wrap_up: bool) -> float | None:
+        if left is None:
+            return None
+        reserve = (
+            WRAP_UP_MIN_RETRY_WINDOW_SEC
+            if wrap_up
+            else self.settings.wrap_up_sec + RETRY_SAFETY_MARGIN_SEC
+        )
+        return left - reserve
+
+    @staticmethod
+    def _retry_window_closed(budget: float | None, wrap_up: bool) -> bool:
+        if budget is None:
+            return False
+        return budget < 0 if wrap_up else budget <= 0
 
     def _estimate_context_tokens(self, messages: list[dict[str, Any]]) -> int:
         chars = message_char_length(messages)
@@ -202,7 +229,7 @@ class Agent:
                     if not gate_ok and repair_prompt:
                         self._repair_turns_used += 1
                         messages.append({"role": "user", "content": repair_prompt})
-                        final = await self._work(messages)
+                        final = await self._work(messages, require_final=True)
 
                 if (
                     self.settings.enable_cc_evg
@@ -422,8 +449,12 @@ class Agent:
         try:
             if verifier_deadline is not None and asyncio.get_running_loop().time() >= verifier_deadline:
                 raise TimeoutError()
+            # Optional cold verification stays single-attempt and fails open to
+            # INCONCLUSIVE so transient errors never burn solver budget or drop final.
             async with asyncio.timeout_at(verifier_deadline):
-                reply = await self._call_cancelable(cold_request, wrap_up=False)
+                reply = await self._call_cancelable(
+                    cold_request, wrap_up=False, left=self.session.time_left()
+                )
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except asyncio.TimeoutError:
@@ -724,23 +755,25 @@ class Agent:
 
     async def _work(self, messages: list[dict[str, Any]], *, require_final: bool = False) -> str:
         wrap_up_prompted = False
-        forced_wrap_up = False
         while True:
             if self.session.cancelled.is_set():
                 raise taskbridge.Cancelled()
-            wrap_up = forced_wrap_up or self._in_wrap_up()
+            wrap_up = self._in_wrap_up()
             if wrap_up and not wrap_up_prompted:
                 messages.append({"role": "user", "content": WRAP_UP_NOTE})
                 wrap_up_prompted = True
 
             try:
                 reply = await self._call_with_recovery(messages, wrap_up=wrap_up)
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as exc:
                 if not wrap_up:
-                    forced_wrap_up = True
+                    self._wrap_up_forced = True
                     continue
-                if require_final:
-                    raise
+                reason = "count" if isinstance(exc, _WrapUpRetryLimit) else "deadline"
+                await self.session.log(f"wrap_up_exhausted: reason={reason}")
+                if require_final or not self.last_text.strip():
+                    detail = "after wrap-up retry limit" if reason == "count" else "before deadline"
+                    raise ModelError(None, f"no final model output {detail}") from None
                 return self.last_text
             self.turns += 1
             self.usage.add(reply.usage)
@@ -806,10 +839,24 @@ class Agent:
     async def _call_with_recovery(
         self, messages: list[dict[str, Any]], *, wrap_up: bool
     ) -> ModelReply:
-        waits = iter(RETRY_WAITS)
+        retry_count = 0
+        dispatched_retries = 0
+        retry_error: ModelError | None = None
+        waited = 0.0
+        not_before_left: float | None = None
         applied_stage = 0
         first_attempt = True
         elision = self._elision
+
+        if wrap_up and self._wrap_up_retry is not None:
+            retry_error, not_before_left, waited = self._wrap_up_retry
+            self._wrap_up_retry = None
+            left = self.session.time_left()
+            if left is not None and not_before_left is not None:
+                wait = min(left - not_before_left, left - WRAP_UP_MIN_RETRY_WINDOW_SEC)
+                if wait > 0:
+                    await _sleep_cancelable(self.session, wait)
+                    waited += wait
 
         while True:
             if (
@@ -848,10 +895,37 @@ class Agent:
                 wrap_up=wrap_up,
                 max_output_tokens=self.settings.max_output_tokens,
             )
+            left = self.session.time_left()
+            retry_log = None
+            if retry_error is not None:
+                status = retry_error.status
+                if self._retry_window_closed(self._retry_budget(left, wrap_up), wrap_up):
+                    if status == 400:
+                        raise retry_error from None
+                    if not wrap_up:
+                        self._wrap_up_retry = retry_error, not_before_left, waited
+                        await self.session.log(
+                            f"model error (status={status}): retry budget exhausted"
+                        )
+                    raise asyncio.TimeoutError() from retry_error
+                dispatched_retries += 1
+                retry_log = (
+                    f"transient model error (status={status}); "
+                    f"retrying in {waited:.1f}s (attempt={dispatched_retries})"
+                )
             try:
-                return await self._call_cancelable(request, wrap_up=wrap_up)
+                return await self._call_cancelable(
+                    request, wrap_up=wrap_up, left=left, retry_log=retry_log
+                )
+            except asyncio.TimeoutError:
+                if retry_error is not None and retry_error.status == 400:
+                    raise retry_error from None
+                raise
             except ModelError as exc:
                 status = exc.status
+                retry_error = exc
+                not_before_left = None
+                waited = 0.0
                 if status == 400:
                     detail = f"{exc} {exc.body}"
                     if CONTEXT_FULL_RE.search(detail):
@@ -859,7 +933,7 @@ class Agent:
                             raise ModelError(
                                 400,
                                 "model context overflow; stopping without rewriting history",
-                            ) from exc
+                            ) from None
                         recovered = False
                         while applied_stage < 3:
                             applied_stage += 1
@@ -874,11 +948,14 @@ class Agent:
                                 recovered = True
                                 break
                         if recovered:
+                            retry_error = ModelError(
+                                400, "model context overflow; replay stopped at deadline"
+                            )
                             continue
                         raise ModelError(
                             400,
                             "model context overflow; unrecoverable after stage 3 elision",
-                        ) from exc
+                        ) from None
                     await self.session.log(
                         "non-retryable model error (status=400)"
                         if self.settings.enable_d_evg or self.settings.enable_cc_evg
@@ -889,43 +966,69 @@ class Agent:
                 retryable = (
                     status is None
                     or status in (408, 409, 429)
-                    or status >= 500
+                    or 500 <= status < 600
                 )
-                wait = next(waits, None)
-                if not retryable or wait is None:
+                if not retryable:
                     await self.session.log(
                         f"model error (status={status}): stopping after retries"
                     )
                     raise
 
-                if exc.retry_after is not None:
-                    wait = min(max(wait, exc.retry_after), 60.0)
+                retry_after = exc.retry_after
                 left = self.session.time_left()
-                if left is not None and left > self.settings.wrap_up_sec:
-                    wait = min(wait, max(0.5, left - self.settings.wrap_up_sec))
-                await self.session.log(
-                    f"transient model error (status={status}); retrying in {wait:.1f}s"
-                )
-                await _sleep_cancelable(self.session, wait)
+                budget = self._retry_budget(left, wrap_up)
+                if wrap_up and budget is not None:
+                    if budget <= 0:
+                        raise asyncio.TimeoutError() from exc
+                    if retry_count >= len(RETRY_WAITS):
+                        raise _WrapUpRetryLimit() from exc
+                if left is None and retry_count >= len(RETRY_WAITS):
+                    await self.session.log(f"model error (status={status}): stopping after retries")
+                    raise
+
+                if left is not None and retry_after is not None:
+                    not_before_left = left - min(retry_after, MAX_RETRY_WAIT_SEC)
+                backoff = RETRY_WAITS[min(retry_count, len(RETRY_WAITS) - 1)]
+                wait = min(max(backoff, retry_after or 0.0), MAX_RETRY_WAIT_SEC)
+                if budget is not None:
+                    wait = min(wait, budget)
+                if wait > 0:
+                    await _sleep_cancelable(self.session, wait)
+                    waited = wait
+                retry_count += 1
 
     async def _call_cancelable(
-        self, request: dict[str, Any], *, wrap_up: bool
+        self, request: dict[str, Any], *, wrap_up: bool, left: float | None,
+        retry_log: str | None = None,
     ) -> ModelReply:
         if self.session.cancelled.is_set():
             raise taskbridge.Cancelled()
 
+        if left is None:
+            timeout: float | None = None
+        elif wrap_up:
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            timeout = left
+        else:
+            budget = left - self.settings.wrap_up_sec
+            if budget <= 0:
+                raise asyncio.TimeoutError()
+            timeout = budget
+
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+
         call_task = asyncio.create_task(self.client.complete(request))
-        cancel_task = asyncio.create_task(self.session.cancelled.wait())
-        left = self.session.time_left()
-        timeout = (
-            None
-            if left is None or wrap_up
-            else max(1.0, left - self.settings.wrap_up_sec)
+        log_task = (
+            asyncio.create_task(self.session.log(retry_log))
+            if retry_log is not None else None
         )
+        cancel_task = asyncio.create_task(self.session.cancelled.wait())
         try:
             done, _ = await asyncio.wait(
                 {call_task, cancel_task},
-                timeout=timeout,
+                timeout=None if deadline is None else deadline - loop.time(),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
@@ -942,6 +1045,9 @@ class Agent:
                 call_task.add_done_callback(
                     lambda t: None if t.cancelled() else t.exception()
                 )
+            if log_task is not None:
+                log_task.cancel()
+                await asyncio.gather(log_task, return_exceptions=True)
 
 
 def make_handler(

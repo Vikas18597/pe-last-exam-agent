@@ -114,7 +114,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   excluded from this package. See
   [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
-  the final submission.
+  the final submission. The [capped canary](runs.md) is documented without
+  its artifacts.
 - The Writeup itself: only its outline exists
   ([`docs/writeup-outline.md`](docs/writeup-outline.md)).
 - Dev task data: never committed (see `AGENTS.md`).

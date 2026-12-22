@@ -548,14 +548,15 @@ class ContextElisionTests(unittest.TestCase):
                 self.assertEqual(changed, expected)
 
     def test_reactive_400_context_overflow_recovers_across_stages_over_websocket(self) -> None:
-        async def scenario() -> None:
+        async def scenario(outcome: str) -> None:
             big_blob = "DATA-" + ("Z" * 2000)
             remaining = 1500.0
+            echoed = "synthetic-echoed-prompt-marker"
 
             def overflow(_request):
                 nonlocal remaining
                 remaining = 290.0
-                raise ModelError(400, "maximum context length exceeded")
+                raise ModelError(400, f"maximum context length exceeded: {echoed}")
 
             steps: list[Any] = [
                 make_tool_reply(
@@ -584,7 +585,11 @@ class ContextElisionTests(unittest.TestCase):
                 ),
                 # 3 consecutive reactive 400 overflows force Stage 1 -> Stage 2 -> Stage 3
                 overflow,
-                ModelError(400, "prompt is too long", body="context window overflow"),
+                (
+                    asyncio.TimeoutError()
+                    if outcome == "timed_out"
+                    else ModelError(400, "prompt is too long", body="context window overflow")
+                ),
                 ModelError(400, "token limit exceeded", body="too many tokens"),
                 make_tool_reply([
                     ("new", "write_file", {"path": "new.txt", "content": "new"}),
@@ -613,11 +618,36 @@ class ContextElisionTests(unittest.TestCase):
                         "timed_out": False,
                     }
                 )
-                with patch.object(taskbridge.Session, "time_left", lambda _: remaining):
+                real_log = taskbridge.Session.log
+
+                async def log(session, text):
+                    nonlocal remaining
+                    if outcome == "refused" and text.startswith("context_elision:"):
+                        remaining = 245.0
+                    await real_log(session, text)
+
+                with (
+                    patch.object(taskbridge.Session, "time_left", lambda _: remaining),
+                    patch.object(taskbridge.Session, "log", log),
+                ):
                     result = await ev.run_task(url, "Run 6 steps and survive overflow")
+                retry_logs = [line for line in ev.logs if "transient model error" in line]
+                if outcome != "recovered":
+                    self.assertEqual(result["type"], "error")
+                    self.assertEqual(
+                        result["message"], "ModelError: model context overflow; replay stopped at deadline"
+                    )
+                    self.assertNotIn(echoed, str(ev.frames))
+                    started = int(outcome == "timed_out")
+                    self.assertEqual(len(client.requests), 7 + started)
+                    self.assertEqual(len(retry_logs), started)
+                    return
+
                 self.assertEqual(result["type"], "done")
                 self.assertIn("Recovered cleanly", result["final_message"])
                 self.assertEqual(len(client.requests), 11)
+                self.assertEqual(len(retry_logs), 3)
+                self.assertTrue(all("status=400" in line for line in retry_logs))
 
                 # Logs record stages 1, 2, 3 with freed_chars > 0
                 elision_logs = [l for l in ev.logs if l.startswith("context_elision:")]
@@ -661,7 +691,9 @@ class ContextElisionTests(unittest.TestCase):
                 server.close()
                 await server.wait_closed()
 
-        asyncio.run(scenario())
+        for outcome in ("recovered", "refused", "timed_out"):
+            with self.subTest(outcome=outcome):
+                asyncio.run(scenario(outcome))
 
     def test_unrecoverable_overflow_fails_closed_without_looping(self) -> None:
         async def scenario() -> None:

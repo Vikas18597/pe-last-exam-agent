@@ -45,26 +45,24 @@ until then.
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
 | A working Docker engine on this PC | **confirmed** | Docker Desktop 4.101.0, Hyper-V engine; `docker run hello-world` passed, 3 Dec 2026 | Nothing now |
-| Linux environment for runs | **held** | Upstream runs Windows work inside WSL 2 ([notes §9](competition-notes.md#9-development-environment)). Our plan is a Linux toolbox container on Docker Desktop; a free test is under way. WSL 2 is not planned (last-resort fallback). Owner still decides `runtime-location` | Slot, item 3 |
-| Memory for one slot (6 CPUs, 16.25 GB) | **held** | Docker's VM has about 2 GB by default; little RAM was free when checked on 3 Dec. Owner decides how much Docker may take | Slot, item 3 |
-| Storage location for images (about 214-300 GB) | **held** | This PC has only `C:`. Owner decides the location ([plan §7](plan.md#7-budget-and-resources)) | Slot, item 3, the 29-task pass |
-| Install `uv`, Harbor and the upstream `ple` checkout | **held** | Nothing installed. Waits on the rows above | Slot, item 3 |
+| Linux environment for runs | **confirmed** | Linux toolbox container (`ple-practice` / `ple-toolbox:latest`) on Docker Desktop ran `W21-0-KitAudit` (`kit check --cancel-test`) and the live `W21-1` `eval/run.py` + `kit artifacts` canary on `data-center-site-model` (WSL 2 not installed) | Nothing for single-task canaries; full 29-task host sizing still waits on memory/storage below |
+| Memory for one slot (6 CPUs, 16.25 GB) | **held** | Single-task `data-center-site-model` ran in `ple-practice`, but Docker Desktop's VM defaults remain below full 6-CPU / 16.25 GB slot sizing. Owner decides how much Docker may take for larger tasks | Full dev pass and heavy rubric images |
+| Storage location for images (about 214-300 GB) | **held** | This PC has only `C:`. Owner decides the location ([plan §7](plan.md#7-budget-and-resources)) | Full 29-task pass and 12 rubric world images |
+| Install `uv`, Harbor and the upstream `ple` checkout | **confirmed** | Installed inside the `ple-practice` Linux toolbox container (nothing installed on Windows); executed `W21-0-KitAudit` and `W21-1` ([run log](../runs.md)) | Nothing now |
 
 ## `model-access-budget`
 
-The repo owner confirms a lawful, compatible endpoint and a remaining
-included allowance at $0. Otherwise execution stays held, or he
-explicitly authorizes a capped paid option later. Coding-agent access
-alone is not enough.
+The repo owner controls all paid spend and endpoint authorization. Standing
+rule: no paid API calls without written repo-owner approval.
 
 | Gate | Label | Evidence | Blocks |
 |---|---|---|---|
-| $0 cash cap in force | **confirmed** | Standing rule: no paid calls without written approval ([`AGENTS.md`](../AGENTS.md#non-negotiables)). The [synthetic handshake](../runs.md#w21-1a-v2-live-wire-format-handshake) does not establish approval for paid dev runs | Any paid option |
+| Prepaid Gemini API wallet and paid-spend approval rule | **confirmed** | Standing rule: no paid spend without written approval ([`AGENTS.md`](../AGENTS.md#non-negotiables)). A one-time prepaid Gemini API wallet of about USD 15.41 is funded for serial capped verification canaries only (`W21-1` used ~$3.87 est. / $4.52 metered); about USD 11 remains and is held in reserve | Any new paid canary or full dev run without explicit owner approval |
 | Copilot additional-usage budget at $0, stopping at the limit | **unknown** | Owner confirmation needed ([notes §11.3](competition-notes.md#113-models-prices-and-allowances)) | Practice tests that use Copilot credits |
-| A lawful dev model endpoint the repo owner may use | **held** | Owner confirmation needed. Copilot is not a proven PLE endpoint (notes §11) | Item 3 |
-| Endpoint speaks OpenAI Chat Completions with tool calls, streamed and not streamed | **unknown** | [Synthetic Gemini handshake](../runs.md#w21-1a-v2-live-wire-format-handshake) covered the non-streamed wrap-up shape, not both modes through a dev endpoint | Item 3 |
-| Harness reaches only the one model host, through the evaluator proxy | **unknown** | Not tested; the proxy and cancel checks are part of the slot setup ([notes §6](competition-notes.md#6-the-harness-interface)) | Item 3 |
-| Remaining included allowance known and the $0 cap enforceable | **held** | Owner confirmation needed. Without it, make no call | Item 3 and every later run |
+| A lawful dev model endpoint the repo owner may use | **held** | Serial capped verification canaries used the prepaid Gemini API wallet; full 29-task dev-run endpoint authorization still waits on owner confirmation. Copilot is not a proven PLE endpoint (notes §11) | Full dev pass |
+| Endpoint speaks OpenAI Chat Completions with tool calls, streamed and not streamed | **unknown** | `W21-1` exercised non-streamed OpenAI Chat Completions with tool calls and thought-signature replay end-to-end via `eval/run.py` on `google-cloud/gemini-4-neon` ([run log](../runs.md)); streaming mode remains untested/unused | Streaming-mode changes (not used today) |
+| Harness reaches only the one model host, through the evaluator proxy | **confirmed** | `W21-0-KitAudit` passed `kit check --cancel-test` (`15` allowed, `0` refused egress connections) and `W21-1` passed live `eval/run.py` single-host egress (`18` allowed, `0` refused) and `kit artifacts` (`accepted: true`, `harness=same`, `dev_set=same`, `edited=[]`) | Nothing now |
+| Prepaid wallet reserve tracked and spend cutoff enforced | **held** | Serial capped verification canaries run behind a host metering relay that refuses new model requests once the meter reaches the cutoff; the request in flight can still finish, so the metered total can slightly exceed it (`W21-1`: `$4.50` cutoff, `$4.52` metered, about USD 11 left in the ~USD 15.41 prepaid wallet, held in reserve). Any further paid canary or full 29-task dev pass requires explicit owner approval | Any further paid canary and every later dev run |
 
 ## `submission-release`
 
