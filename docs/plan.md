@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-23 (Stage 1 documentation reconciled).**
+**Last updated: 2026-12-23 (GitHub Copilot adapter added; Stage 1 documentation reconciled).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -62,6 +62,9 @@ Issues; each work item below becomes one Issue when it starts.
   into the reserve. No recorded run is known to have lost final-answer
   time to slow tools; the history search was partial. Rules and limits are in
   [notes §6](competition-notes.md#6-the-harness-interface).
+- **GitHub Copilot adapter:** the [local route](../tools/copilot_adapter/README.md)
+  works on invented tasks. Exam use still waits on
+  [readiness](readiness.md#model-access-budget).
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
   fixed allowance and never runs a tool call from a cut reply. Within a
@@ -329,7 +332,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - A Copilot-runtime harness (route B in
   [notes §11.5](competition-notes.md#115-ways-copilot-could-fit-ranked)).
   Untested; removed from the critical path on 3 Dec. The SDK bridge (route C)
-  passed a test on invented tasks on 23 Dec but is not in use.
+  is now our [local adapter](../tools/copilot_adapter/README.md). It passed on
+  invented tasks on 23 Dec and has not been used for exam tasks.
 
 **Before the 3 Jan submission freeze:** verify the pinned model in
 [`submission.yaml`](../submission.yaml); produce root `artifacts/` with `eval/run.py`; run
@@ -536,6 +540,9 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-23: added the [GitHub Copilot adapter](../tools/copilot_adapter/README.md)
+  without changing the packaged agent. Review tightened call admission and
+  reply checks, and isolated the controls in the storage and memory probes.
 - 2026-12-23: Finished the [Stage 1 writeup](stage1-writeup-draft.md) apart
   from the final SHA and the sample-answers paragraph. Added three figures and
   a cover drawn by [`make_figures.py`](figures/make_figures.py), and put the

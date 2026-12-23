@@ -28,3 +28,16 @@ jobs:
 
       - name: Run pytest suite
         run: python -m pytest -v
+
+  copilot-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run the adapter tests with the fake SDK
+        run: npm test --prefix tools/copilot_adapter

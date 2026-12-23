@@ -165,8 +165,9 @@ with `--env-file` from a gitignored file.
 - Final commit limits: `artifacts/` at most 512 MiB and 10,000 files, no LFS
   or symlinks; repo history under 1 GiB (notes §2). Keep large outputs out
   of git until the final run.
-- Copilot is not a model endpoint for the evaluator, and its credits cost
-  about list price (notes §11).
+- GitHub Copilot is not a model endpoint by itself. For local runs use the
+  [Copilot adapter](tools/copilot_adapter/README.md), from a copy outside the
+  entry checkout.
 
 ## Working across sessions
 

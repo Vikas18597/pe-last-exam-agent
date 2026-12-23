@@ -757,8 +757,9 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   from our environment or `--env-file`). Or `openai-compatible/<m>` with an
   `https://` `model_base_url` on a public DNS name. Or
   `--model-base-url http://host:port/v1` for a server on our own machine.
-- The endpoint must speak OpenAI Chat Completions with tool calls, both
-  streamed and not streamed.
+- The kit specifies OpenAI Chat Completions with tool calls in both streamed
+  and non-streamed modes. The [local adapter](../tools/copilot_adapter/README.md)
+  only covers the non-streamed requests used by our packaged agent.
 - The [agent](../harness/agent.py) recognizes llama-server's context-overflow
   HTTP 400; recovery requires `HARNESS_OVERFLOW_ELISION=true`.
 - The serve container can reach **only that one model host**.
@@ -860,10 +861,11 @@ documented route turns Copilot into the OpenAI-compatible endpoint that
 **not free** for this work: it is billed per token in AI credits, at about
 list price. Copilot can (a) be our coding agent, (b) run practice tasks in
 its own loop, as our [run log](../runs.md) does, and (c) answer our
-harness's model calls through a small bridge built on the Copilot SDK. A test
-on 23 Dec with invented tasks showed that (c) works technically. Its
-conditions are not all met today, and it is unclear whether the terms allow
-its output in a published entry (§11.4-11.5).
+harness's model calls through our [local adapter](../tools/copilot_adapter/README.md),
+built on the [official SDK][sdk]. So far (c) has only run invented tasks
+(23 Dec). The repo owner has approved it for our sample answers, but the first
+exam task still waits for the [readiness gates](readiness.md#model-access-budget).
+How the terms apply to a published entry is still unclear (§11.4-11.5).
 
 ### 11.1 What the evaluator accepts
 
@@ -962,7 +964,7 @@ price ([Usage-based billing for individuals][gh-billing];
 |---|---|---|---|---|
 | A | Copilot as our **coding agent** (write, debug and review harness code; read run logs) | Yes, today | Fine | Most of it needs no task data |
 | B | A **Copilot-runtime harness**: `serve.py` drives the Copilot SDK; PLE `exec`, `read_file` and `write_file` become SDK custom tools; dev runs sign in with a GitHub token from `--env-file` | **Untested** | Fine if run inside our own program | Likely blocker: the evaluator's egress proxy allows one host, and Copilot needs GitHub's service hosts. Bypassing the proxy is forbidden ([older `docs/rules.md`][ple-rules-old]; §6). Stage 2 would switch the SDK to BYOK on the gateway's `MODEL_BASE_URL`; unverified |
-| C | A bridge on our PC that answers Chat Completions by calling the SDK | Yes, with conditions (tested 23 Dec on invented tasks only) | Unclear for published entries (AUP §6, "access to the Service"; §11.4) | Tool calls and costs do map cleanly. The real gaps: the SDK keeps the conversation history itself, and it continues by itself after a reply is cut for length. Neon is refused today, so it would need another model. Not in use |
+| C | A bridge on our PC that answers Chat Completions by calling the [SDK][sdk] | Yes, built as our [local adapter](../tools/copilot_adapter/README.md); [tested on invented tasks only](../tools/copilot_adapter/README.md#live-proof) (23 Dec) | Unclear for published entries (AUP §6, "access to the Service"; §11.4). The repo owner approved it for our sample answers | Tool calls and costs map cleanly. The SDK keeps the conversation history itself and continues by itself after a reply is cut for length; the adapter checks the history and blocks that extra call. Neon is refused today, so the adapter supports Claude Opus 5.5 and 5.6 only. Not used for exam tasks yet; see the [gates](readiness.md#model-access-budget) |
 | D | An unofficial proxy on Copilot's internal endpoint | Undocumented | Risky for the captain's account (AUP §6) | Rejected |
 
 ### 11.6 Cost and feasibility of practice under Copilot
@@ -972,11 +974,13 @@ Copilot's prices for Neon, Hydrogen and Opus 5.5 equal the list prices;
 Flash, Argon and Carbon are half (§11.3). A Copilot-runtime harness would
 add its own prompt and tool overhead, so treat these as rough.
 
-The evaluator's rubric judge needs its own endpoint (§9).
+The evaluator's rubric judge needs its own endpoint (§9) and also costs tokens.
+The adapter can act as the judge, within these [limits](../tools/copilot_adapter/README.md#using-it-as-the-local-judge).
 
 **Verdict (updated 23 Dec):** Our practice runs used GitHub Copilot CLI,
 not the submitted harness. They did not produce committed `artifacts/`.
-The SDK bridge has only been tested on invented tasks (§11.5, route C).
+The SDK bridge, now our local adapter, has only been tested on invented tasks
+(§11.5, route C).
 A lawful compatible endpoint is the `model-access-budget` gate in
 [`readiness.md`](readiness.md#model-access-budget).
 
