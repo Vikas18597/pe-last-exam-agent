@@ -59,6 +59,22 @@ from tests.test_pre_exit_gate_integration import _run_gate_command_locally
 _OVERFLOW_ENV = {"HARNESS_OVERFLOW_ELISION": "true"}
 
 
+def _llama_server_400(message: str, error_type: str, **extra: int) -> ModelError:
+    """A llama-server HTTP 400 as the client reports it: repr text plus JSON body."""
+    payload = {"error": {"code": 400, "message": message, "type": error_type, **extra}}
+    return ModelError(400, f"Error code: 400 - {payload}", body=json.dumps(payload))
+
+
+def _llama_server_overflow() -> ModelError:
+    return _llama_server_400(
+        "request (140000 tokens) exceeds the available context size (131072 tokens),"
+        " try increasing it",
+        "exceed_context_size_error",
+        n_prompt_tokens=140000,
+        n_ctx=131072,
+    )
+
+
 async def _run_server(client, *, env=None, gate=None):
     handler_factory = (
         nullcontext()
@@ -756,6 +772,90 @@ class ContextElisionTests(unittest.TestCase):
                 await server_b.wait_closed()
 
         asyncio.run(scenario())
+
+    def test_llama_server_400_is_an_overflow_only_for_its_context_error(self) -> None:
+        blob = "Y" * 1800
+        unrelated = _llama_server_400(
+            "request exceeds the available tool count (3 tools)", "invalid_request_error"
+        )
+
+        async def scenario(error: ModelError, env: dict[str, str]):
+            client = ScriptedModelClient(
+                [make_tool_reply([(f"k{i}", "bash", {"command": f"echo {i}"})]) for i in range(6)]
+                + [error, make_text_reply("Finished after the 400.")]
+            )
+            gate = PreExitGateBridge()
+            gate.snapshot = AsyncMock(return_value={})
+            gate.inspect = AsyncMock(return_value=(True, [], None, {}))
+            server, url = await _run_server(client, gate=gate, env=env)
+            histories = []
+            call_with_recovery = Agent._call_with_recovery
+
+            async def observe_history(agent, messages, **kwargs):
+                if len(client.requests) == 6:
+                    histories.append((deepcopy(messages), messages))
+                return await call_with_recovery(agent, messages, **kwargs)
+
+            try:
+                ev = MockEvaluator(
+                    exec_handler=lambda _cmd, _t: {
+                        "ok": True,
+                        "exit_code": 0,
+                        "output": blob,
+                        "truncated": False,
+                        "timed_out": False,
+                    }
+                )
+                with patch.object(Agent, "_call_with_recovery", observe_history):
+                    result = await ev.run_task(url, "Run six steps")
+            finally:
+                server.close()
+                await server.wait_closed()
+            elisions = [line for line in ev.logs if line.startswith("context_elision:")]
+            ((before_400, live_history),) = histories
+            return result, client.requests, elisions, before_400, live_history
+
+        with self.subTest("trimming on"):
+            result, requests, elisions, _, _ = asyncio.run(
+                scenario(_llama_server_overflow(), _OVERFLOW_ENV)
+            )
+            self.assertEqual(result["type"], "done", result)
+            self.assertEqual(result["final_message"], "Finished after the 400.")
+            self.assertEqual(len(requests), 8)
+            self.assertEqual(len(elisions), 1)
+            self.assertRegex(elisions[0], r"^context_elision: stage=1 freed_chars=[1-9]\d*$")
+            before, after = requests[6]["messages"], requests[7]["messages"]
+            _assert_elision_invariants(self, before, after)
+            original_tools = [m for m in before if m["role"] == "tool"]
+            retried_tools = [m for m in after if m["role"] == "tool"]
+            self.assertEqual(len(original_tools), 6)
+            self.assertTrue(all(blob in m["content"] for m in original_tools))
+            for original, trimmed in zip(original_tools[:2], retried_tools[:2]):
+                self.assertIn(ELIDED_MARKER, trimmed["content"])
+                self.assertLess(len(trimmed["content"]), len(original["content"]))
+            self.assertEqual(retried_tools[2:], original_tools[2:])
+
+        for name, error, env, message in (
+            (
+                "trimming off",
+                _llama_server_overflow(),
+                {},
+                "ModelError: model context overflow; stopping without rewriting history",
+            ),
+            ("unrelated 400", unrelated, _OVERFLOW_ENV, f"ModelError: {unrelated}"),
+        ):
+            with self.subTest(name):
+                result, requests, elisions, before_400, live_history = asyncio.run(
+                    scenario(error, env)
+                )
+                self.assertEqual(result["type"], "error")
+                self.assertEqual(result["message"], message)
+                self.assertEqual(len(requests), 7)
+                self.assertEqual(elisions, [])
+                self.assertEqual(live_history, before_400)
+                outputs = [m["content"] for m in before_400 if m["role"] == "tool"]
+                self.assertEqual(len(outputs), 6)
+                self.assertTrue(all(blob in output for output in outputs))
 
     def test_proactive_elision_at_70_85_95_and_immutable_prefix_below_70(self) -> None:
         async def scenario() -> None:
