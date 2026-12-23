@@ -59,6 +59,8 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `docs/plan.md` | Status, work items, calendar, budget, risks |
 | `docs/readiness.md` | Gates before scored runs and submission; the repo owner's open decisions |
 | `docs/writeup-outline.md` | Plan for each Stage 1 Writeup section |
+| `docs/stage1-writeup-draft.md` | The Stage 1 Writeup |
+| `docs/figures/` | Writeup figures and the script that draws them (its own `requirements.txt`; not used by the agent) |
 
 ## How to run things
 
@@ -114,7 +116,6 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
   excluded from this package. See
   [runtime behavior](docs/competition-notes.md#6-the-harness-interface).
 - `artifacts/` from dev runs: made by `eval/run.py`, committed only for
-  the final submission. The [capped canary](runs.md) is documented without
-  its artifacts.
+  the final submission. See the [capped canary record](runs.md#w21-1-turn-by-turn).
 - The final Writeup: see the [Stage 1 draft](docs/stage1-writeup-draft.md).
 - Dev task data: never committed (see `AGENTS.md`).

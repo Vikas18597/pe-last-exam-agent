@@ -220,7 +220,11 @@ task weights `(w_p, w_h, w_o)` from `task_regime_registry.json` alongside
 `mean_objective`, `register_recall`, `register_hard_recall`,
 `Numerical_Score`, and `Deterministic_Rubric_Score`.
 
-- **Default multi-component weights:** `(w_p, w_h, w_o) = (0.40, 0.30, 0.30)`.
+- **Default multi-component weights:** `(w_p, w_h, w_o) = (0.40, 0, 0.60)`,
+  with `mean_objective` the item average of `G * O'`. This is the [official
+  rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md),
+  `s = 0.4 p + 0.6 G O'` per item. Corrected 2026-12-23 from
+  `(0.40, 0.30, 0.30)`, which `tools/garage` still uses as its default.
 - **Deterministic-only rubric tasks:** Tasks whose `metrics.json` reports
   only a single deterministic rubric score (for example
   `data-center-site-model`) use `(w_p, w_h, w_o) = (1.0, 0.0, 0.0)` with

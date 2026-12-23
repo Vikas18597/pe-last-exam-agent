@@ -1,6 +1,6 @@
 # Writeup outline
 
-**Planning snapshot: 2026-12-03.** Current text and evidence are in the
+**Planned 2026-12-03; statuses updated 2026-12-23.** Current text and evidence are in the
 [Stage 1 draft](stage1-writeup-draft.md).
 
 The Stage 1 Writeup is scored on five criteria worth 100 points
@@ -18,17 +18,17 @@ These are required or decided, whatever the results
 
 | Item | Rule | Status |
 |---|---|---|
-| Commit SHA | The 40-character SHA of the submitted commit at the very top | not started |
-| Length | At most **2,000 words**; a submitted Writeup, not a draft | not started |
-| Cover image | In the Media Gallery | not started |
-| Architecture diagram | Required figure | not started |
-| Failure breakdown on the 29 dev tasks | Required figure | not started |
-| Score-versus-cost plot | Required figure | not started |
-| Ablation table | Our evidence for criterion 1 | not started |
+| Commit SHA | The 40-character SHA of the submitted commit at the very top | placeholder until the final commit |
+| Length | At most **2,000 words**; a submitted Writeup, not a draft | written; submission still to do |
+| Cover image | In the Media Gallery | [made](figures/cover.png), not uploaded |
+| Architecture diagram | Required figure | [made](figures/figure-1-agent.png) |
+| Failure breakdown | Required figure | [made](figures/figure-2-lost-points.png); labels measured and unmeasured coverage |
+| Score-versus-cost plot | Required figure | [made](figures/figure-3-score-vs-cost.png) |
+| Ablation table | Our evidence for criterion 1 | written |
 | Cross-model table | Our evidence for criterion 3 | See the [Stage 1 draft](stage1-writeup-draft.md) |
-| One engineering walkthrough task | Our evidence for criterion 2 | not started |
-| Every dev model and judge named | Required when dev runs used other models or a local judge (notes §9) | not started |
-| Repo URL | Under Project Links | not started |
+| One engineering walkthrough task | Our evidence for criterion 2 | written (`data-center-site-model`) |
+| Every dev model and judge named | Required when dev runs used other models or a local judge (notes §9) | written; update if the sample answers use another model |
+| Repo URL | Under Project Links | in the draft; add it on Kaggle |
 
 ## 1. Insight and failure analysis (25 points)
 
@@ -40,7 +40,7 @@ These are required or decided, whatever the results
 - **Figure or table:** failure breakdown (required figure); ablation table.
 - **Plan step:** item 3 (tiny pilot), then the 13-19 Dec reference pass
   and the 20-26 Dec improvement round.
-- **Status:** not started.
+- **Status:** see the [ablation results](stage1-writeup-draft.md#2-where-the-points-go-and-what-we-tried).
 
 ## 2. Engineering reasoning (25 points)
 
@@ -52,7 +52,7 @@ These are required or decided, whatever the results
   No task text beyond what the rules allow.
 - **Figure or table:** an annotated walkthrough of the chosen task.
 - **Plan step:** walkthrough task picked by 19 Dec; written 20-26 Dec.
-- **Status:** not started.
+- **Status:** written; no licensed engineer has reviewed it.
 
 ## 3. Cross-model generalizability (15 points)
 
@@ -69,7 +69,7 @@ for the comparison and its limits.
 - **Figure or table:** score-versus-cost plot (required figure), showing
   the plateau.
 - **Plan step:** 20-26 Dec, only if the allowance permits.
-- **Status:** not started.
+- **Status:** written. No budget sweep was run, so the draft names no plateau.
 
 ## 5. Clarity and visuals (15 points)
 
@@ -79,4 +79,4 @@ for the comparison and its limits.
   required figures, and a word count under 2,000.
 - **Figure or table:** cover image; architecture diagram (required figure).
 - **Plan step:** architecture diagram by 19 Dec; full draft by 30 Dec.
-- **Status:** not started.
+- **Status:** written.

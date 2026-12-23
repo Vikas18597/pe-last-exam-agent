@@ -18,6 +18,7 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2026-12-21 | `W20-R3-CCEVG` | `d75ee99` | `google-cloud/gemini-4-neon` | `cc_evg (ver=low, 300s)` / `high` | `DCSM`, `HRLCC` *(Pair 1; Pair 2 halted)* | `none` | 2 | screen | 0.6643 | 3.9189 | ₹0 | 9,387,371 / 96.6% (HRLCC T2) | 1,661.9 | HOLD (PR-8) |
 | 2026-12-21 | `W20-R4-CCEVG` | `9551033` | `google-cloud/gemini-4-neon` | `cc_evg (ver=low, 600s T2)` / `high` | `DCSM`, `HRLCC`, `CWFP`, `MVCS` | `none` | 4 | screen | 0.5142 | 6.9018 | ₹0 | 32,362,070 / 90.7% T1, 94.8% T2 | 2,457.4 | PIVOT |
 | 2026-12-21 | `W21-0-KitAudit` | `9551033` | `google-cloud/gemini-4-neon` *(mock HTTP)* | `kit check --cancel-test` (Arms D/S/B) + 6 wire checks | `smoke`, `mcp`, `cancel`, `DCSM` *(canary)* | `none` | 3 | conformance | — | 0.00 | ₹0 | mock (0 live) | 65.3 s/arm | PASS |
+| 2026-12-21 | `W21-2a` | `9551033` | `google-cloud/gemini-4-neon` | `control` / `high` | `roof-deck-design` (`RDD`), `frame-extension-method` (`FEM`) *(holdouts, baseline only)* | `none` | 2 | practice | 0.5475 | 4.5096 | ₹0 | 9,968,387 / 91.6% | 1,857.7 | BASELINE |
 | 2026-12-21 | `W21-1` | `7712cca` | `google-cloud/gemini-4-neon` | `eval/run.py` *(capped live canary)* / `high` | `data-center-site-model` (`DCSM`) | `none` | 1 | practice (canary) | 1.0000 | 3.87 | $4.52 metered (~$3.87 est.) | 1,120,713 / 22.4% | 4,234.0 | CAPPED |
 | 2026-12-22 | `W21-8` | `a0bd69c` | `google-cloud/gemini-4-neon` *(mock HTTP)* | `kit check --cancel-test` / `high` | `smoke`, `mcp`, `cancel` | `none` | 1 | conformance | — | 0.00 | ₹0 | mock (0 live) | — | PASS |
 | 2026-12-22 | `W21-7-T1D` | `4aa0795` | `google-cloud/claude-opus-5-5` | `t1d` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 8 | screen | 0.5965 | 6.5286 | ₹0 | 68,400,341 / 94.9% | 1,890.4 | NO DETECTABLE GAIN |
@@ -26,10 +27,12 @@ All task-score results below are **local practice/screen results** (local ACP ru
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
 - `W19-B-Dlite`: Phase 1 Option D-lite blind cold adjudicator (`12` counterbalanced calls on `W19-A1` snapshots; cost and mean wall time per call). Correct on `6/12` (`50.0%`): `HRLCC 0/4` (`0.0%`, order-consistent anti-selection), `MVCS 2/4`, `CWFP 4/4`. Pure blind LLM Best-of-2 falsified.
-- `W19-B-T1D`: Phase 2/3 `T1D` (`+71w` domain-agnostic Turn-1 checklist, `2` seeds × `4` tasks). Compared with four-task `N0` (score `0.5817`, Stage-2 ref `$5.19/task`), score fell by `0.0279`, cost rose `30.2%`, and mean wall time rose `55.8%`. One timeout (`MVCS s2` at `$13.21`), `0/4` `CWFP`/`MVCS` hard-gate breakthroughs, `0` OOMs, `0` holdouts, `0` shingles.
+- `W19-B-T1D`: Phase 2/3 `T1D` (`+71w` domain-agnostic Turn-1 checklist, `2` seeds × `4` tasks). Compared with four-task `N0` (score `0.5817`, Stage-2 ref `$5.76/task`), score fell by `0.0279` and cost rose `17.4%` (supersedes `30.2%`). Wall time rose `55.8%` against the first-run baseline. One timeout (`MVCS s2` at `$13.21`), `0/4` `CWFP`/`MVCS` hard-gate breakthroughs, `0` OOMs, `0` holdouts, `0` shingles.
 - `W19-C-Forensics`: offline zero-Docker synthesis across `21` historical non-holdout runs (`DCSM` `1.0000` ceiling guardrail; recurring hard-gate cliffs on `CWFP`, `MVCS`, and `HRLCC`), isolating warm-cache self-check confirmation bias, coupled tabular/rollup completeness drift, and harness context/tooling gaps vs upstream reference harnesses.
-- `W19-C-Xhigh`: Seed-1 `gemini-4-neon --effort xhigh` circuit-breaker `KILL` (Seed 2 halted). Against historical multi-seed four-task `N0` (`0.5817`, `$5.1934/task`, `1,879.3 s`), Seed 1 scored `0.5847` (`+0.0030` unpaired), with `+102.2%` Stage-2 reference cost (`$10.5009/task`) and `+81.2%` mean wall time (`3,405.9 s`). Cleared none of the recurring cliff gates and incurred one 90-minute timeout (`CWFP`); per-task scores `DCSM=1.0000`, `HRLCC=0.6786`, `CWFP=0.3306`, `MVCS=0.3296`; `0` OOMs, `0` holdouts, `0` shingles.
+- `W19-C-Xhigh`: Seed-1 `gemini-4-neon --effort xhigh` circuit-breaker `KILL` (Seed 2 halted). Against historical multi-seed four-task `N0` (`0.5817`, `$5.76/task`), Seed 1 scored `0.5847` (`+0.0030` unpaired), with `+82.3%` Stage-2 reference cost (`$10.5009/task`; supersedes `+102.2%`). Mean wall time (`3,405.9 s`) rose `81.2%` against the first-run baseline (`1,879.3 s`). Cleared none of the recurring cliff gates and incurred one 90-minute timeout (`CWFP`); per-task scores `DCSM=1.0000`, `HRLCC=0.6786`, `CWFP=0.3306`, `MVCS=0.3296`; `0` OOMs, `0` holdouts, `0` shingles.
 - `W20` (`PR-4`..`PR-8`, Local Eval Run-1..Run-4, `ple-practice` DinD `c=2`, `₹0`):
+  The `W20-R4-CCEVG` cost ratio below (`1.329x`) is superseded by `+19.8%`
+  against the task-weighted `$5.76` control.
   - `PR-4` (`631db47`): Introduced the shared default-off `cc_evg` verifier and driver plumbing (unit-tested only; no scored evaluation run).
   - `W20-R1-Smoke` (`912c358`, `PR-5`): Step-0 `DCSM` smoke proved `N0` Turn-1 parity (`1.0000`, `CHK-6=0.0`), atomic `--export-t1-archive`, and PR-3 byte-exact SHA-256 rollback, but halted Phase 1 when the cold verifier (`--effort high`, `300 s` cap) timed out (`INCONCLUSIVE`), exposing three driver/pricing bugs fixed in **PR-6** (`954dc18`).
   - `W20-R2-DEVG` & `W20-R2-CCEVG` (`954dc18`, `PR-6`): `d_evg` triggered on `0/4` runs overall, detected none of the observed failures on `HRLCC`/`CWFP`/`MVCS`, and was **retired** (`+0.0000` paired gain). `cc_evg` (`verifier=low`, `0/4` `INCONCLUSIVE`, `$0.1866/task` verifier cost) triggered `3/4` repairs, but Copilot CLI's resetting `turnId="0"` caused `3/3` premature `turn_attribution_unverified` rollbacks before `cc_evg_after` ran — fixed in **PR-7** (`d75ee99`).
@@ -95,6 +98,124 @@ Every new run, in schedule order. All 12 are valid: each was served only by `cla
 - **Cost and time:** against the three-run baseline, reference cost rose `6.7%` (`$6.12` to `$6.53` per task) and solver time rose `5.6%` (`1,790 s` to `1,890 s`).
 - **Cache:** the combined `N0` cache hit rate is `94.8%` by input tokens (90,338,019 cached of 95,288,090 input tokens); the older `W19-A1` row's `92.1%` averages per-run rates, while that cohort's token-weighted rate is `94.5%`.
 - **Control drift:** the new `N0` mean is `0.6735` against `0.5600` on Dec 17. Nearly all of it is one `HRLCC` run. Against the Dec 17 controls alone the gain is `+0.0365`, still under `0.07`.
-- **Credits:** `8,259.3` included Copilot credits with the smoke call, from each session's own usage. The cap was `12,000`. The shared account counter showed a smaller drop (`5,785`) just after the last run; we have not proved why.
+- **Credits:** Usage was `8,259.3` AI credits including the smoke call, from each session's own usage, against a cap of `12,000`. A second reading just after the last run showed `5,785`; we have not proved why.
 - **Settings judgment:** the fixed rules name a missing memory cap and a different CLI version as changed settings. They do not name rebuilt task images or uneven pair starts. Before any scores, we recorded that three task images had been rebuilt as a possible source of control drift. Pair 2 began 75 s apart because the laptop was low on memory, so we judged that gap after it happened. We counted neither difference as a settings change. Counting either one would make the outcome **Cannot tell**. The late start did not meet [the general paired-launch rule](docs/experiment-architecture.md#1-threat-model-and-isolation-guarantees); this verdict applies only to the W21-7 practice screen.
 - **After-the-fact checks:** leaving out both pair 2 runs gives `-0.0036` with seven valid `T1D` runs and two remaining `MVCS` controls. Using only the Dec 22 controls from the same session as `T1D` gives `-0.0770`. Neither check replaces the fixed baseline.
+
+The four-task `N0` mean by repeat was `0.5255`, `0.5945` and `0.6735`, with
+the same requested settings, subject to the run differences above. That
+spread is larger than any gain tested here.
+
+## Twelve-task baseline
+
+The 12 dev tasks graded only by scripts, one run each on Gemini 4 Neon at
+`high` effort: ten from `W18-N0`, two from `W21-2a`. These are practice runs
+in GitHub Copilot CLI's loop, not the submitted agent. `Loss type` identifies
+the scoring case: `gate` (a hard requirement failed in every scenario),
+`half-gate` (one of two scenarios failed, leaving an unassigned residual),
+`quality` (only design quality was below full) or `none`.
+[Figures](docs/figures/make_figures.py) read this table.
+
+| Short | Task ID | Plain name | Score | Checks passed in every scenario | Loss type | Ref USD | Solver time (s) |
+|---|---|---|---:|---:|---|---:|---:|
+| `DCSM` | `data-center-site-model` | Data-center site model | 1.000000 | 19/19 | none | 2.1250 | 783.2 |
+| `DHMR-O` | `data-hall-mep-routing-offset` | Data-hall services routing, offset grid | 0.944598 | 3/3 | quality | 6.8747 | 3,739.9 |
+| `DHMR` | `data-hall-mep-routing` | Data-hall services routing | 0.923636 | 3/3 | quality | 6.3133 | 2,729.8 |
+| `FEM` | `frame-extension-method` | Frame extension method | 0.809200 | 30/30 | quality | 2.7154 | 1,196.8 |
+| `HRLCC` | `heat-rejection-life-cycle-cost` | Cooling plant life-cycle cost | 0.692857 | 27/28 | half-gate | 4.8107 | 1,939.6 |
+| `MVCS` | `mv-conveyance-study` | Medium-voltage cable routes | 0.351853 | 23/28 | gate | 7.7418 | 2,590.1 |
+| `CWFP` | `cooling-water-flush-plan` | Cooling-water flushing plan | 0.325000 | 18/24 | gate | 6.0960 | 2,204.2 |
+| `SDS` | `seismic-diaphragm-shear` | Seismic floor and wall forces | 0.305882 | 26/34 | gate | 5.2348 | 2,184.9 |
+| `DHDT` | `data-hall-device-takeoff` | Data-hall device takeoff | 0.295652 | not recorded | gate | 9.5682 | 4,564.1 |
+| `WDS` | `wind-diaphragm-shear` | Wind roof and wall forces | 0.293651 | 24/36 | gate | 4.5469 | 2,055.4 |
+| `RDD` | `roof-deck-design` | Roof deck design | 0.285714 | 20/28 | gate | 6.3038 | 2,518.5 |
+| `D26` | `division-26-specifications` | Electrical specifications | 0.258416 | 21/45 | gate | 5.7668 | 1,910.1 |
+| **Mean** | | | **0.540538** | | | **5.6748** | **2,368.0** |
+
+- The score uses the share passed per scenario, so it need not match the
+  count of checks that passed in every scenario.
+- Under the public scoring rule ([notes §7](docs/competition-notes.md#7-tasks-and-scoring))
+  the 12 tasks missed 5.514 points in total. The full design-quality share
+  blocked by failed gates gives an upper bound of 4.500 (81.6%, or 0.375 per
+  task). Fixing a gate can also recover check credit. Of the remaining
+  gap, 0.684 is from failed checks and 0.323 from design quality. Another
+  0.00714 is unassigned: including it with failed checks would give 0.691
+  (about 0.058 per task); the design-quality part shown is 0.027 per task.
+- Cost split of the ten `W18-N0` runs: output 53.3%, uncached input 32.0%,
+  cached input 14.7%.
+
+### Four-task baseline: repeats and matching cost
+
+The four-task Neon baseline score (`0.5817`) and cost (**`$5.76`** per task)
+are each the mean of four task means, using 11 first answers. The first run
+of each task alone averaged `0.5924`, `$5.1934` and `1,879.3 s`. Added cost
+against the task-weighted baseline is
+`+17.4%` for `W19-B-T1D` (not `+30.2%`), `+82.3%` for `W19-C-Xhigh` (not
+`+102.2%`), `+6.0%` for `W20-R2-DEVG` and `+19.8%` for `W20-R4-CCEVG` (not
+`+32.9%`). No verdict changes.
+
+| Task | First-answer scores | Mean score | First-answer ref USD | Mean USD |
+|---|---|---:|---|---:|
+| `DCSM` | 1.000000, 1.000000, 1.000000 | 1.0000 | 2.1250, 1.6956, 1.8596 | 1.8934 |
+| `HRLCC` | 0.692857, 0.981775, 0.321429 | 0.6654 | 4.8107, 6.8640, 4.7617 | 5.4788 |
+| `CWFP` | 0.325000, 0.319444 | 0.3222 | 6.0960, 7.6164 | 6.8562 |
+| `MVCS` | 0.351853, 0.333081, 0.332664 | 0.3392 | 7.7418, 8.4994, 10.1932 | 8.8115 |
+| **Mean** | | **0.5817** | | **5.76** |
+
+The repeats are the first answers of the two `W18-C2` attempts, graded before
+any second turn. A second `CWFP` repeat is left out because its first answer
+was not graded separately. Times are not averaged: the PC slept during one run.
+
+## What went wrong, in general terms
+
+Check-level findings from the grading records, with no task text.
+
+- **Requirement tables left incomplete** (`SDS`, `WDS`, `D26`, `MVCS`). In
+  `SDS` all 5 failed hard checks were missing table rows (16 rows); 32 of 34
+  physical checks passed. In `WDS` 8 of 12 failed checks were missing or wrong
+  rows; 32 of 36 physical checks passed. `MVCS` left out 11 hard rows. In `D26`
+  most failures were coverage, leftover text and cross-references; 10 of 12
+  electrical simulation checks passed.
+- **A shared wrong assumption** (`CWFP`). Seven runs on two models recorded
+  every requirement, yet none met every hard requirement in any of the six
+  scenarios. The three that failed every time cover equipment capability,
+  discharge quality and equipment protection. In the five harder scenarios the
+  proposed cost was 35-55% below the grader's lower bound for a workable plan.
+- **Two limits that pull against each other** (`HRLCC`). The `0.6929` run
+  passed 27 of 28 checks in every scenario. In one scenario its energy model was slightly off and
+  it missed the required savings by 2.98%, blocking up to 0.30. The remaining
+  0.00714 is consistent with `0.4 × (1/28) / 2`, one missed check in one
+  scenario, but the recorded score does not isolate it from design quality.
+  Other runs chased more savings and broke a resource limit instead.
+- **Route geometry and structures** (`MVCS`). The structures check failed in
+  all seven runs reviewed, on two models.
+- **Strength below demand** (`RDD`). 6 of 21 hard checks failed in all six
+  scenarios. This task is held out, so we did not try to fix it.
+- **Not known** (`DHDT`). The failed checks were not recorded.
+
+## W21-1: turn by turn
+
+The submitted agent's one capped live run (`7712cca`), on
+`data-center-site-model`, produced complete deliverables. The model ran its
+own checking script; the relay cutoff prevented the harness's file check.
+The agent exited with an error and the run records that status, but the
+graders still scored the files at 1.000. `eval/run.py` itself exited 0, and
+the contest's artifact checker accepted the files later.
+Model calls took 4,220 s of the 4,234 s; tools took
+under 10 s. The two upstream `503` errors cost 384.8 s.
+What each of turns 1-10 did is not in our summary; the log holds task content, so
+it stays out of git.
+
+| Model turns | What happened |
+|---|---|
+| 1-4 | Short calls with little reasoning; turn 2 made five tool calls at once |
+| 5-10 | Long reasoning between tool calls; turn 7 used 30,969 of the 32,000 output tokens allowed; the slowest reply (turn 10) took 1,089.8 s (18.2 min) |
+| 11 | Wrote the IFC model (10,757 bytes, 166 entities) |
+| 12 | Ran its own separate checker on the model |
+| 13-15 | Reopened the model and listed the output folder |
+| 16 | Refused by our own `$4.50` spending guard, so there was no closing summary |
+
+The grader found no schema or geometry errors and 17 of 17 constraints met.
+Reasoning used 58,843 of the 96,694 output tokens (60.9%). 22.4% of input came
+from cache, against 59.7% for the `W18-N0` practice run of the same task, which
+cost `$2.1250` and took 783.2 s.

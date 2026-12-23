@@ -309,6 +309,12 @@ From the [Guide][guide], the [Agents][agents] page and the
   By default history is append-only for prefix caching; schemas are sorted
   and tools execute sequentially. Additional settings are described under
   [opt-in harness features](#opt-in-harness-features).
+  After the model gives a final reply, the best-effort file check runs only
+  if the session is neither cancelled nor in wrap-up. The
+  [task bridge](../third_party/ple/taskbridge.py) sends the final summary
+  separately from file collection. See the
+  [W21-1 run record](../runs.md#w21-1-turn-by-turn) for an example of
+  collection after an agent error.
   Terminal model errors, blank final replies and unexpected finish reasons
   such as `content_filter` end with an explicit error. The solver and default
   pre-exit repair try to recover replies cut off at the output limit
@@ -789,7 +795,8 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   relabel outputs as coming from another model.
 - A personal subscription may serve the listed model. Entrants are asked
   to turn off provider training and data-sharing toggles (Arijit Ray,
-  [757453][f757453], 19 Nov).
+  [757453][f757453], 19 Nov). The ruling is about personal subscriptions
+  only. Do not cite it as cover for our Copilot practice runs.
 - In the same thread Arijit Ray also wrote that artifact generation "can
   only be run using the listed models" ([757453][f757453]). The later staff
   ruling ([761330][f761330]) and the Evaluation tab allow other models, so
@@ -840,22 +847,23 @@ Other public work:
   [givemehat/ple-harness](https://github.com/givemehat/ple-harness) (not
   reviewed; licence not checked).
 
-## 11. Can a GitHub Copilot subscription be the dev model?
+## 11. Can GitHub Copilot be the dev model?
 
-The plan is to use an existing GitHub Copilot subscription for practice
-and development model calls rather than paid API keys. Here is what the
-evidence says.
+Our practice runs used GitHub Copilot CLI. Here is what the evidence says
+about using Copilot as a model endpoint for the evaluator.
 
 ### Short answer
 
-**Not as a drop-in model endpoint.** No documented, terms-safe route turns
-Copilot into the OpenAI-compatible endpoint that
-`kit check ../pe-last-exam-agent` and
-`eval/run.py` need. Copilot is also **not free** for this kind of work: it
-is billed per token in AI credits, at about list price. Copilot can still
-(a) be our coding agent that builds the harness, as now, and (b) maybe
-drive a harness of its own through the documented Copilot SDK. Route (b)
-is unproven and needs a one-day test ("spike"). Details follow.
+**Not as a drop-in model endpoint, and not for published entries yet.** No
+documented route turns Copilot into the OpenAI-compatible endpoint that
+`kit check ../pe-last-exam-agent` and `eval/run.py` need. Copilot is also
+**not free** for this work: it is billed per token in AI credits, at about
+list price. Copilot can (a) be our coding agent, (b) run practice tasks in
+its own loop, as our [run log](../runs.md) does, and (c) answer our
+harness's model calls through a small bridge built on the Copilot SDK. A test
+on 23 Dec with invented tasks showed that (c) works technically. Its
+conditions are not all met today, and it is unclear whether the terms allow
+its output in a published entry (§11.4-11.5).
 
 ### 11.1 What the evaluator accepts
 
@@ -908,18 +916,26 @@ price ([Usage-based billing for individuals][gh-billing];
 - Rate limits exist, but GitHub does not publish numbers. It advises
   waiting and retrying, and cutting down "frequent or automated requests"
   ([Usage limits][gh-limits]).
-- Sponsored models that Copilot offers, price per million tokens (input /
+- Sponsored models on Copilot's price list, per million tokens (input /
   cached / output) ([Models and pricing][gh-pricing]): Claude Opus 5.5
   $4.00 / $0.20 / $20.00 (plus $5.00 cache write); Gemini 4 Neon $3.00 /
   $0.15 / $15.00; Gemini 4 Hydrogen $1.50 / $0.075 / $7.50; Gemini 4 Argon
   and Carbon $2.00 / $0.10 / $10.00 (promotional); Gemini 3.8 Flash $0.75
   / $0.075 / $3.75 (promotional). Gemini 3.1 Pro, Gemma 4 26B, gpt-oss
-  120B, GLM 5.2 and Llama 4 Maverick are **not** on Copilot's list.
+  120B, GLM 5.2 and Llama 4 Maverick are **not** on Copilot's list. Being
+  listed does not mean it runs: on 23 Dec Copilot refused Neon (`Model
+  "gemini-4-neon" is not available`), though GitHub's docs still listed it.
 
 ### 11.4 What GitHub's terms say about automated, agentic use
 
-- Copilot on individual plans is governed by **Section J of the GitHub
-  Terms of Service** ([Additional Products terms][gh-addl]).
+- **Which terms apply depends on the plan.** Section J of the GitHub Terms of
+  Service covers individual plans ([Additional Products terms][gh-addl]).
+  Other plans can fall under the [Generative AI Services
+  Terms](https://github.com/customer-terms/github-generative-ai-services-terms),
+  the [Microsoft Product
+  Terms](https://www.microsoft.com/licensing/terms/product/ForOnlineServices/all)
+  or another agreement (read 23 Dec). Check which one applies before relying
+  on any of them.
 - Non-interactive `-p` mode, `--allow-all-tools` and the SDK are GitHub's
   own documented agent features (CLI help; [SDK README][sdk]). The
   [billing page][gh-billing] lists the CLI and agentic features as billed
@@ -931,47 +947,37 @@ price ([Usage-based billing for individuals][gh-billing];
   access to the Service without our express written permission" (§6)
   ([AUP][gh-aup]). Re-exposing Copilot as an API for another program is
   the risky case. Driving the SDK inside our own program is not.
-- **Training opt-out is required.** For individual licences, GitHub may
-  use Copilot inputs and outputs to train models unless the user opts out
-  in account settings ([ToS §J][gh-tos]). The organizers ask entrants to
-  turn such toggles off ([757453][f757453]). The dataset pledge forbids
-  training on task data (§8). So the captain must opt out before any dev
-  task data goes through Copilot.
+- **Training must be off, and how depends on the plan.** On individual
+  plans, GitHub may train on Copilot inputs and outputs unless the user opts
+  out in account settings ([ToS §J][gh-tos]). Business-type terms carry a
+  no-training promise instead. Under any plan, also check the storage and
+  telemetry flags (`cloud_session_storage_enabled`,
+  `enterprise_usage_telemetry`) before task data is sent. The organizers ask
+  entrants to turn training and sharing toggles off ([757453][f757453]), and
+  the dataset pledge forbids training on task data (§8).
 
 ### 11.5 Ways Copilot could fit, ranked
 
 | # | Route | Works? | Terms | Notes |
 |---|---|---|---|---|
 | A | Copilot as our **coding agent** (write, debug and review harness code; read run logs) | Yes, today | Fine | Most of it needs no task data |
-| B | A **Copilot-runtime harness**: `serve.py` drives the Copilot SDK; PLE `exec`, `read_file` and `write_file` become SDK custom tools; dev runs sign in with the captain's token from `--env-file` | **Unproven** | Fine if run inside our own program | Likely blocker: the evaluator's egress proxy allows one host, and Copilot needs GitHub's service hosts. Bypassing the proxy is forbidden ([older `docs/rules.md`][ple-rules-old]; §6). Stage 2 would switch the SDK to BYOK on the gateway's `MODEL_BASE_URL`; unverified |
-| C | A bridge on our PC that answers Chat Completions by calling the SDK | Fragile | Grey (AUP §6, "access to the Service") | The SDK is an agent loop, not a raw model. Tool calls and costs would not map cleanly. Not recommended |
+| B | A **Copilot-runtime harness**: `serve.py` drives the Copilot SDK; PLE `exec`, `read_file` and `write_file` become SDK custom tools; dev runs sign in with a GitHub token from `--env-file` | **Untested** | Fine if run inside our own program | Likely blocker: the evaluator's egress proxy allows one host, and Copilot needs GitHub's service hosts. Bypassing the proxy is forbidden ([older `docs/rules.md`][ple-rules-old]; §6). Stage 2 would switch the SDK to BYOK on the gateway's `MODEL_BASE_URL`; unverified |
+| C | A bridge on our PC that answers Chat Completions by calling the SDK | Yes, with conditions (tested 23 Dec on invented tasks only) | Unclear for published entries (AUP §6, "access to the Service"; §11.4) | Tool calls and costs do map cleanly. The real gaps: the SDK keeps the conversation history itself, and it continues by itself after a reply is cut for length. Neon is refused today, so it would need another model. Not in use |
 | D | An unofficial proxy on Copilot's internal endpoint | Undocumented | Risky for the captain's account (AUP §6) | Rejected |
 
 ### 11.6 Cost and feasibility of practice under Copilot
 
-Per-task dev costs at list price come from the [Leaderboard][lb-dev].
+For the organizers' per-task dev costs, see [§10](#10-state-of-the-art).
 Copilot's prices for Neon, Hydrogen and Opus 5.5 equal the list prices;
 Flash, Argon and Carbon are half (§11.3). A Copilot-runtime harness would
 add its own prompt and tool overhead, so treat these as rough.
 
-| Model and reference harness | Dev cost per task | Tasks per Pro+ month (7,000 credits = $70) | One 29-task run |
-|---|---:|---:|---:|
-| Gemini 3.8 Flash, claude-code | $2.43 (about $1.22 at Copilot's promo price) | about 57 | about $35 |
-| Gemini 4 Hydrogen, pi | $3.82 | about 18 | about $111 |
-| Gemini 4 Neon, hermes | $13.01 | about 5 | about $377 |
-| Claude Opus 5.5, claude-code | $17.30 | about 4 | about $502 |
+The evaluator's rubric judge needs its own endpoint (§9).
 
-- Pro ($15 of credits) covers about 4 Hydrogen tasks or about 12
-  promo-Flash tasks a month. Max ($200) covers about 52 Hydrogen tasks.
-- The rubric judge also costs tokens and cannot come from Copilot (it
-  needs an endpoint). Start with the script-graded `checks` tasks, or use
-  a disclosed local judge (§9).
-
-**Verdict:** Copilot alone cannot produce the scored dev runs, the 2-model
-comparison or the committed `artifacts/` at a useful scale. If route B
-works, it *can* pay for small single-model experiments on Flash or
-Hydrogen. Since 3 Dec the plan keeps route B off the critical path; a
-lawful compatible endpoint is the `model-access-budget` gate in
+**Verdict (updated 23 Dec):** Our practice runs used GitHub Copilot CLI,
+not the submitted harness. They did not produce committed `artifacts/`.
+The SDK bridge has only been tested on invented tasks (§11.5, route C).
+A lawful compatible endpoint is the `model-access-budget` gate in
 [`readiness.md`](readiness.md#model-access-budget).
 
 ### 11.7 Alternatives and their costs
@@ -982,7 +988,6 @@ lawful compatible endpoint is the `model-access-budget` gate in
 | Google Cloud free trial ($300 for 90 days) | Not usable for our model calls | For trial signups or paid upgrades on or after 16 Nov 2026, the credit excludes Vertex AI/Gemini services. Managed partner models and Gemini API costs are also excluded. It cannot fund our Vertex AI-backed `kit/model_proxy`; paid billing needs captain approval ([GCP free trial][gcp-free], "During the Free Trial"; [proxy backend][ple-models]) |
 | Gemini API free tier | $0 | Google uses unpaid-tier prompts and outputs to improve products, with human review ([Gemini API terms][gemini-terms]). That clashes with the organizers' toggle request and the dataset pledge. **Not for task data** |
 | Open-weight model on the 8 GB RTX 5060 laptop GPU | $0 | Plumbing tests only. Gemma 4 26B is one sponsored option; it scores about 0.05 on dev ([models][ple-models]; [Leaderboard][lb-dev]). Whether it fits in 8 GB is untested |
-| Copilot plan upgrade (Pro+ $39, Max $100 a month) | Plan price | Only useful if route B works |
 | Paid Anthropic or OpenAI keys | List price | Needs captain approval; provider settings are in §9 |
 
 ## 12. Lessons from our Gemma competition that transfer

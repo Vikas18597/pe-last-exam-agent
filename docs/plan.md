@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-23 (`W21-9` wrap-up recovery tightened).**
+**Last updated: 2026-12-23 (Stage 1 documentation reconciled).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -19,10 +19,12 @@ Issues; each work item below becomes one Issue when it starts.
   contract and safety limits. `W21-0-KitAudit` passed `kit check --cancel-test`
   on the Neon revision across all three arms. `W21-1` ran a live capped
   `eval/run.py` canary on `data-center-site-model` (`7712cca`) that stopped
-  at the relay spend cutoff with a nonzero harness exit; `kit artifacts`
-  separately accepted its canary artifacts. Final-commit `artifacts/` still
-  await the official 29-task dev pass.
-  Licence approval is recorded in [readiness](readiness.md#submission-release).
+  at the relay spend cutoff with a nonzero harness exit. The files still
+  scored 1.000 locally and `kit artifacts` accepted them. Final-commit
+  `artifacts/` are still to come; which sample answers they hold is being decided.
+- **Stage 1 writeup:** see the [draft](stage1-writeup-draft.md) for the
+  remaining placeholders and the measured coverage.
+- **Licence:** approval is recorded in [readiness](readiness.md#submission-release).
 - **Local ACP champion & Wave 19-C / Wave 20 status:** frozen `N0` remains
   the sole Pareto-dominant local champion. The [Stage-2 manifest](../submission.yaml)
   reuses its model and effort, not its [ACP harness](../tools/acp/README.md)
@@ -70,7 +72,7 @@ Issues; each work item below becomes one Issue when it starts.
 - **`W21-8` kit recheck:** our entry passes every `kit check --cancel-test`
   stage it can reach on upstream `40357c9`, using a local fake model at zero
   cost ([run log](../runs.md)). The only warning is that `artifacts/` does
-  not exist yet; it comes from the dev pass. The vendored kit files did not
+  not exist yet. The vendored kit files did not
   change. The update added a twelfth model, corrected the Gemini effort levels
   ([notes §5](competition-notes.md#gemini-effort-levels)) and moved most rules
   to Kaggle ([notes, top](competition-notes.md)). Still open: someone must
@@ -179,7 +181,7 @@ cannot support claims about all 29 dev tasks or the hidden set.
 |---|---|
 | **3-5 Dec** | Implementer: offline fixture (item 1), readiness checklist and Writeup outline (item 2). Coordinator: bring the four owner decisions to the repo owner together, once. No installs or scored runs. |
 | **6-12 Dec** | Operator, only once the gates allow: set up one Linux dev slot; run the smoke, proxy and cancel checks; then the tiny pilot (item 3). **8 Dec checkpoint:** if the endpoint or resources are still missing, reforecast the calendar. Do not promise the old 12 Dec full baseline. |
-| **13-19 Dec** | Operator and analyst: one reference pass over all 29 dev tasks; repeat a small A/B subset; a second-model comparison aiming at all 29. Label unmeasured tasks, the actual judge and the coverage. Make the architecture and failure figures. |
+| **13-19 Dec** | Operator and analyst: build the reference and A/B evidence for the writeup. The full reference pass was dropped; see the [writeup](stage1-writeup-draft.md) for measured coverage and the architecture and failure figures. |
 | **20-26 Dec** | Analyst: keep at most one supported improvement; repeat disputed pairs; measure 2-3 budget levels only if the allowance permits. Make the score-cost plot and the engineering walkthrough. **20 Dec checkpoint:** if lawful access or evidence is too thin, cut the scope explicitly. Never invent results or spend. |
 | **27 Dec-2 Jan** | Maintainer and writer: target code freeze 29 Dec; only release-blocking fixes after that target; full draft by 30 Dec. After `submission-release` is approved, run the final export, artifact check, clean rebuild, smoke test, and model, SHA and access checks on the submission candidate. |
 | **3 Jan 2027** | Repo owner: hard internal submission freeze by **12:00 UTC (17:30 IST)**. If the candidate SHA changed, repeat the release checks and update the Writeup SHA before submitting. Submit the checked entry and matching Writeup; confirm the submitted state, SHA and repo access. |
@@ -239,7 +241,7 @@ Section by section plan: [`writeup-outline.md`](writeup-outline.md).
 | Date | Writeup milestone |
 |---|---|
 | 3-5 Dec | Outline with the 5 criteria as headings (work item 2) |
-| 19 Dec | Architecture diagram; first failure breakdown from the 29-task reference pass; pick the walkthrough task |
+| 19 Dec | Architecture diagram; first failure breakdown; pick the walkthrough task |
 | 26 Dec | Score-vs-cost plot, ablation table, cross-model table, engineering walkthrough |
 | 30 Dec | Full draft under 2,000 words; cover image |
 | 2 Jan | Run release checks on the submission candidate; put its SHA at the top of the Writeup |
@@ -326,7 +328,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - Tune [opt-in context elision](competition-notes.md#opt-in-harness-features) for 6-hour tasks.
 - A Copilot-runtime harness (route B in
   [notes §11.5](competition-notes.md#115-ways-copilot-could-fit-ranked)).
-  Unproven; removed from the critical path on 3 Dec.
+  Untested; removed from the critical path on 3 Dec. The SDK bridge (route C)
+  passed a test on invented tasks on 23 Dec but is not in use.
 
 **Before the 3 Jan submission freeze:** verify the pinned model in
 [`submission.yaml`](../submission.yaml); produce root `artifacts/` with `eval/run.py`; run
@@ -335,6 +338,22 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 [`submission-release` gates](readiness.md#submission-release).
 
 ## Change log
+
+- 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
+  writeup and run log. No new evaluation run.
+
+- 2026-12-23: Restored the separate relay prerequisite and figure setup
+  in the Stage 1 writeup. Marked the higher-effort repeat as unpaired and
+  clarified the agent diagram and score ceiling. No new evaluation run.
+
+- 2026-12-23: Clarified the canary error and optional file check, limited
+  the gate headroom claim to design quality, and corrected the precise Opus
+  checklist mean and figure labels. No new evaluation run.
+
+- 2026-12-23: Restored Stage 1 experiment caveats, documented the capped
+  one-task reproducer and kit checks, and aligned the figures and run log
+  on file-check limits and all-scenario counts. Kept practice provenance
+  to GitHub Copilot CLI and clarified which runs the readiness gates block.
 
 - 2026-11-28: first plan, from the bootstrap research.
 - 2026-11-28: review corrections. Commands name the entry directory;
@@ -517,6 +536,17 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-23: Finished the [Stage 1 writeup](stage1-writeup-draft.md) apart
+  from the final SHA and the sample-answers paragraph. Added three figures and
+  a cover drawn by [`make_figures.py`](figures/make_figures.py), and put the
+  12-task results, repeats and failure groups in [`runs.md`](../runs.md).
+  Corrected the cost quoted beside the four-task Neon score: `$5.76`, not
+  `$5.19`. Corrected the [Copilot notes](competition-notes.md#11-can-github-copilot-be-the-dev-model)
+  on terms, training, the SDK bridge, allowance and Neon. Dropped the 29-task
+  Neon pass from the writeup. Corrected the default scoring weights in
+  `AGENTS.md` and the [experiment rules](experiment-architecture.md#51-sub-metric-extraction-and-score-reconstruction-chk-6)
+  to match the official rule; the `tools/garage` default still needs the same
+  fix. No model runs; no readiness label changed.
 - 2026-12-23: W21-9 review kept API retry counts across timed wrap-up
   continuations, stopped retries after a forced wrap-up cut, and prevented
   tool-call tails from completing a cut summary.
