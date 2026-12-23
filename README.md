@@ -53,6 +53,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `third_party/ple/` | Verbatim vendored PLE kit files (`protocol.py`, `taskbridge.py`, `LICENSE`) |
 | `harness/` | Stage-2 harness: [frozen baseline and opt-in features](docs/competition-notes.md#6-the-harness-interface) |
 | `tools/garage/` | Idea Intake & Decision Council tooling (v2.2.1) |
+| `tools/copilot_adapter/` | [Local model server](tools/copilot_adapter/README.md) that lets the agent use GitHub Copilot in local runs; not used by the submission |
 | `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, and `tests/garage/` |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
 | `docs/experiment-architecture.md` | Paired A/A and A/B experiment protocol (v2.1.0 + v2.2.1): isolation, capacity guards, failure taxonomy, noise floor and decision gates |
@@ -76,8 +77,8 @@ This starts the WebSocket server, not an evaluation. Runtime settings, caching
 and gate behavior are described in [notes §6](docs/competition-notes.md#6-the-harness-interface).
 Task-data access and model calls still require the [readiness gates](docs/readiness.md).
 
-For offline tests, install runtime dependencies plus the test-only `pyyaml`
-and `pytest` packages, then run both suites from the repo root (zero API calls):
+For the offline Python suites, install runtime dependencies plus the test-only
+`pyyaml` and `pytest` packages, then run from the repo root:
 
 ```sh
 python -m pip install -r requirements.txt pyyaml pytest
@@ -88,6 +89,8 @@ python -m pytest -v
 Invoke pytest as a module so the repo root stays on its import path on Linux.
 Test-only dependencies stay out of `requirements.txt` to keep the serve bundle
 lean. Automated runs are configured in the [CI workflow](.github/workflows/ci.yml).
+
+For offline adapter tests, see the [adapter README](tools/copilot_adapter/README.md#tests).
 
 The official evaluator tools live in
 [google-research/ple](https://github.com/google-research/ple). Inside the
@@ -108,6 +111,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.
+- Exam runs through the local adapter are still gated by the
+  [readiness checklist](docs/readiness.md#model-access-budget).
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)
   in the submission manifest.
 - Prompt summarization, disable or shadow switches for the frozen pre-exit
