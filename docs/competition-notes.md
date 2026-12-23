@@ -310,27 +310,35 @@ From the [Guide][guide], the [Agents][agents] page and the
   and tools execute sequentially. Additional settings are described under
   [opt-in harness features](#opt-in-harness-features).
   Terminal model errors, blank final replies and unexpected finish reasons
-  such as `content_filter` end with an explicit error. A reply cut off at the
-  output limit (`finish_reason="length"`) is recovered first (`W21-9`):
+  such as `content_filter` end with an explicit error. The solver and default
+  pre-exit repair try to recover replies cut off at the output limit
+  (`finish_reason="length"`, `W21-9`):
   - **Any tool call in the cut reply:** no tool runs and the reply is dropped.
-    While tools are on, the retry asks for smaller parts and complete calls.
-    On the third cut, the discard notice is followed by the usual wrap-up note.
+    A retry during ordinary work asks for smaller parts and complete calls.
+    If the cut forces wrap-up, the discard notice is followed by the usual
+    wrap-up note. A timed wrap-up retry asks for a full text summary with
+    tools still off.
   - **Visible text only:** the raw reply stays in history and the model is
-    asked to continue. The parts are joined only for a completed final answer;
-    a fragment is never published. If wrap-up continues a fragment with a
-    tool-call reply, it ends with an incomplete-output error.
+    asked to continue when there is a continuation retry. The parts are joined
+    only for a completed final answer; a fragment is never published. A cut
+    with tool calls or no visible output, or entry into wrap-up, drops earlier
+    fragments from the final answer. If a continuation returns
+    tool calls during ordinary work, the text tail does not replace the saved
+    summary. In wrap-up, that reply ends with an incomplete-output error.
   - **No visible output:** the reply is dropped and the model is asked for a
-    concise answer or fewer tool calls.
-  - **Allowance:** two cuts in a row are each retried, and an accepted reply
-    resets the count. The third forces one wrap-up. A cut in any forced
-    wrap-up ends with the same error as before, including when API errors
-    forced the wrap-up. A wrap-up entered because time ran low gets one concise
-    retry, only while time remains, without resetting its API retry budget.
-  - **Scope:** the default pre-exit repair follows the same rules. The opt-in
-    `D-EVG` and `CC-EVG` repairs do not retry a cut.
+    concise answer or fewer tool calls while tools are on.
+  - **Allowance:** during ordinary work, two cuts in a row are each retried,
+    and an accepted reply resets the count. The third forces one wrap-up.
+    A cut in any forced wrap-up ends with the same error as before, including
+    when API errors forced the wrap-up. A wrap-up entered because time ran low
+    gets one concise retry, only while time remains, without resetting its
+    API retry budget.
+  - **Scope:** the opt-in `D-EVG` and `CC-EVG` repairs still handle a cut as
+    a repair error, attempting rollback rather than retrying it.
   - **Records:** each cut in the solver or default repair logs one
     `output_limit_cut` line with its case and count, never its content. Its
-    usage is still counted. The 32,000-token cap is unchanged.
+    usage is still counted. Solver and repair requests remain non-streaming
+    with a 32,000-token output cap.
 
   Known limit: a call that passes the 1,800-second client timeout is retried
   unchanged.
