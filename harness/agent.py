@@ -60,6 +60,35 @@ WRAP_UP_NOTE = (
     "Time is almost up. Stop calling tools and write your concise final "
     "summary of every deliverable, its absolute path, and the key results."
 )
+MAX_CUT_RETRIES = 2
+_CUT_CALLS_DISCARDED = (
+    "Your last reply hit the output limit and was discarded. No tool ran. "
+)
+CUT_NOTES = {
+    "tool_calls": _CUT_CALLS_DISCARDED
+    + "Write large files in smaller parts, and send only complete tool calls.",
+    "text": (
+        "Your last reply hit the output limit. Continue exactly where it "
+        "stopped, without repeating anything."
+    ),
+    "hidden_reasoning": (
+        "Your last reply hit the output limit before any visible output. Give a "
+        "concise, complete answer or make a smaller set of tool calls."
+    ),
+}
+CUT_WRAP_UP_NOTES = {
+    "tool_calls": _CUT_CALLS_DISCARDED
+    + "Tools are now off. Write a concise, complete final summary as text.",
+    "text": (
+        "Your last reply hit the output limit. Continue exactly where it "
+        "stopped, without repeating anything, and finish in a few sentences. "
+        "Do not call tools."
+    ),
+    "hidden_reasoning": (
+        "Your last reply hit the output limit before any visible output. Write a "
+        "concise, complete final summary now. Do not call tools."
+    ),
+}
 
 
 class _WrapUpRetryLimit(asyncio.TimeoutError):
@@ -342,7 +371,9 @@ class Agent:
             after_count = 0
             repaired_final = final
             try:
-                repaired_final = await self._work(messages, require_final=True)
+                repaired_final = await self._work(
+                    messages, require_final=True, recover_cuts=False
+                )
                 generation = await self.gate_bridge._workspace_inventory(self.session, roots=roots)
                 after = await self.gate_bridge.inspect_d_evg(
                     self.session, input_snapshot,
@@ -671,7 +702,9 @@ class Agent:
             after: dict[str, Any] | None = None
             try:
                 async with asyncio.timeout_at(deadline):
-                    repaired_final = await self._work(messages, require_final=True)
+                    repaired_final = await self._work(
+                        messages, require_final=True, recover_cuts=False
+                    )
                 after = await self.gate_bridge.run_cc_evg_script(
                     self.session, frozen_script, frozen_checklist, roots, deadline=deadline,
                 )
@@ -754,8 +787,28 @@ class Agent:
             await self.session.log(f"cc_evg: accepted=false rollback={cancel_status}")
             raise
 
-    async def _work(self, messages: list[dict[str, Any]], *, require_final: bool = False) -> str:
+    def _append_reply(self, messages: list[dict[str, Any]], reply: ModelReply) -> None:
+        messages.append(reply.raw_message)
+        if self._elision is not None:
+            self._last_turn_input_tokens = reply.usage.input_tokens
+            self._last_turn_output_tokens = (
+                reply.replayed_output_tokens
+                if reply.replayed_output_tokens is not None
+                else reply.usage.output_tokens
+            )
+            self._chars_at_last_reply = message_char_length(messages)
+
+    async def _work(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        require_final: bool = False,
+        recover_cuts: bool = True,
+    ) -> str:
         wrap_up_prompted = False
+        cuts = 0
+        wrap_up_retry_spent = False
+        pieces: list[str] = []
         while True:
             if self.session.cancelled.is_set():
                 raise taskbridge.Cancelled()
@@ -763,6 +816,8 @@ class Agent:
             if wrap_up and not wrap_up_prompted:
                 messages.append({"role": "user", "content": WRAP_UP_NOTE})
                 wrap_up_prompted = True
+                # The note asks for a whole new summary, not a continuation.
+                pieces.clear()
 
             try:
                 reply = await self._call_with_recovery(messages, wrap_up=wrap_up)
@@ -794,6 +849,39 @@ class Agent:
                 f"tool_calls={len(reply.tool_calls)}"
             )
 
+            if recover_cuts and reply.finish_reason == "length":
+                cuts += 1
+                if reply.tool_calls:
+                    case = "tool_calls"
+                elif (reply.content or "").strip():
+                    case = "text"
+                else:
+                    case = "hidden_reasoning"
+                await self.session.log(f"output_limit_cut: case={case} consecutive={cuts}")
+                left = self.session.time_left()
+                if not wrap_up or (
+                    not wrap_up_retry_spent and (left is None or left > 0)
+                ):
+                    if case == "text":
+                        self._append_reply(messages, reply)
+                        pieces.append(reply.content)
+                    else:
+                        pieces.clear()
+                    note: str | None
+                    if wrap_up:
+                        wrap_up_retry_spent = True
+                        note = CUT_WRAP_UP_NOTES[case]
+                    elif cuts > MAX_CUT_RETRIES:
+                        self._wrap_up_forced = True
+                        wrap_up_retry_spent = True
+                        # WRAP_UP_NOTE follows and already asks for the summary.
+                        note = CUT_WRAP_UP_NOTES[case] if case == "tool_calls" else None
+                    else:
+                        note = CUT_NOTES[case]
+                    if note is not None:
+                        messages.append({"role": "user", "content": note})
+                    continue
+
             expected_finish = "tool_calls" if reply.tool_calls else "stop"
             if reply.finish_reason != expected_finish or (require_final and wrap_up and reply.tool_calls):
                 raise ModelError(
@@ -802,27 +890,23 @@ class Agent:
                     f"(finish_reason={reply.finish_reason!r})",
                 )
 
-            messages.append(reply.raw_message)
-            if self._elision is not None:
-                self._last_turn_input_tokens = reply.usage.input_tokens
-                self._last_turn_output_tokens = (
-                    reply.replayed_output_tokens
-                    if reply.replayed_output_tokens is not None
-                    else reply.usage.output_tokens
-                )
-                self._chars_at_last_reply = message_char_length(messages)
+            cuts = 0
+            self._append_reply(messages, reply)
 
             if not reply.tool_calls or wrap_up:
                 final_text = reply.content or ""
                 if not final_text.strip():
                     raise ModelError(None, "empty final model output")
+                final_text = "".join(pieces) + final_text
                 self.last_text = final_text
                 self.session.final_message = final_text
                 return final_text
 
-            if reply.content and reply.content.strip():
+            # After a cut, this text is only the tail of a longer message.
+            if not pieces and reply.content and reply.content.strip():
                 self.last_text = reply.content
                 self.session.final_message = reply.content
+            pieces.clear()
 
             written_before = len(self._elision.written_paths) if self._elision else 0
             results = await self.tools.run_turn(reply.tool_calls)

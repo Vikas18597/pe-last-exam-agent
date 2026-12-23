@@ -2976,6 +2976,30 @@ class ServePyDEvgEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("reason=repair_error" in line and "rollback_complete=True" in line
                                 for line in evaluator.logs), evaluator.logs)
 
+    async def test_cut_reply_in_the_optional_repair_is_not_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = "WRITE_B64 /app/calc.xlsx " + base64.b64encode(_div0_xlsx_bytes()).decode("ascii")
+            cut = make_text_reply("Partial repair summary")
+            cut.finish_reason = "length"
+            client = ScriptedModelClient([
+                make_tool_reply([("write", "bash", {"command": command})]),
+                make_text_reply("Original summary"), cut,
+            ])
+            server, url = await _start_serve_ws(
+                client, env={"HARNESS_D_EVG": "true"}, gate=PreExitGateBridge(),
+            )
+            evaluator = _WorkspaceMockEvaluator(root)
+            try:
+                done = await evaluator.run_task(url, "Build calc")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual(len(client.requests), 3)
+            self.assertEqual(done["final_message"], "Original summary")
+            self.assertTrue(any("reason=repair_error" in line and "rollback_complete=True" in line
+                                for line in evaluator.logs), evaluator.logs)
+
     async def test_failed_evaluator_chunk_reply_preserves_workbook_finding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

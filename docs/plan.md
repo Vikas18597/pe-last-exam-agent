@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-23 (paid route closed; date for going public approved).**
+**Last updated: 2026-12-23 (`W21-9` output-limit recovery added).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -59,6 +59,11 @@ Issues; each work item below becomes one Issue when it starts.
   is best effort: the kit's staging, termination and cleanup can extend
   into the reserve. No recorded run is known to have lost final-answer
   time to slow tools; the history search was partial. Rules and limits are in
+  [notes §6](competition-notes.md#6-the-harness-interface).
+- **`W21-9` output-limit recovery:** a model reply cut off at the output
+  limit no longer ends the task at once. The harness retries within a small
+  fixed allowance and never runs a tool call from a cut reply. This is a
+  reliability change with no measured score effect. Rules are in
   [notes §6](competition-notes.md#6-the-harness-interface).
 - **`W21-8` kit recheck:** our entry passes every `kit check --cancel-test`
   stage it can reach on upstream `40357c9`, using a local fake model at zero
@@ -510,6 +515,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 - 2026-12-21: Wave 21 Phase 1a v2 corrected Gemini output accounting and
   added offline signature replay coverage. See the
   [handshake record](../runs.md#w21-1a-v2-live-wire-format-handshake).
+- 2026-12-23: W21-9 made the solver and the default pre-exit repair recover
+  from replies cut off at the output limit. The output cap, timeouts, API retry
+  schedule and flag defaults did not change, and other unexpected finish
+  reasons still end with an error. This is a reliability change; no score was
+  measured. Offline tests only; no model calls, and no readiness gate changed.
 - 2026-12-23: Switched the [dev artifact plan](#7-budget-and-resources) and
   recorded the owner's [conditional approval to go public](readiness.md#submission-release).
 - 2026-12-22: W21-7 decided: keep `N0`, do not adopt `T1D`, and report the

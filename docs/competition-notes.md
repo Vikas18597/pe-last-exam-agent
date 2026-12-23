@@ -309,8 +309,28 @@ From the [Guide][guide], the [Agents][agents] page and the
   By default history is append-only for prefix caching; schemas are sorted
   and tools execute sequentially. Additional settings are described under
   [opt-in harness features](#opt-in-harness-features).
-  Terminal model errors, incomplete output and blank final replies end with
-  an explicit error.
+  Terminal model errors, blank final replies and unexpected finish reasons
+  such as `content_filter` end with an explicit error. A reply cut off at the
+  output limit (`finish_reason="length"`) is recovered first (`W21-9`):
+  - **Any tool call in the cut reply:** no tool runs and the reply is dropped.
+    The model is told so and asked for smaller parts and complete calls.
+  - **Visible text only:** the raw reply stays in history and the model is
+    asked to continue. The parts are joined only for a completed final answer;
+    a fragment is never published.
+  - **No visible output:** the reply is dropped and the model is asked for a
+    concise answer or fewer tool calls.
+  - **Allowance:** two cuts in a row are each retried, and an accepted reply
+    resets the count. The third forces one wrap-up; if that is cut too, the
+    run ends with the same error as before. A wrap-up entered because time
+    ran low gets one concise retry, only while time remains.
+  - **Scope:** the default pre-exit repair follows the same rules. The opt-in
+    `D-EVG` and `CC-EVG` repairs do not retry a cut.
+  - **Records:** each cut in the solver or default repair logs one
+    `output_limit_cut` line with its case and count, never its content. Its
+    usage is still counted. The 32,000-token cap is unchanged.
+
+  Known limit: a call that passes the 1,800-second client timeout is retried
+  unchanged.
   `OpenAIModelClient` defaults to `max_retries=0` so `Agent._call_with_recovery`
   is the sole retry owner ([model client](../harness/model_client.py);
   [agent](../harness/agent.py)). Transient errors (`None`, `408`, `409`, `429`,
