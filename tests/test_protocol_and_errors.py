@@ -688,6 +688,18 @@ class OutputLimitRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     client.requests[3]["messages"][-1],
                     {"role": "user", "content": WRAP_UP_NOTE},
                 )
+                if third.tool_calls:
+                    self.assertEqual(
+                        self._added(client, 3),
+                        [
+                            {
+                                "role": "user",
+                                "content": "Your last reply hit the output limit and was "
+                                "discarded. No tool ran.",
+                            },
+                            {"role": "user", "content": WRAP_UP_NOTE},
+                        ],
+                    )
                 self.assertEqual(ev.files, {})
                 self.assertTrue(self._cut_logs(ev)[-1].endswith("consecutive=3"))
                 self.assertEqual(len(ev.usage_frames), 4)
@@ -743,6 +755,87 @@ class OutputLimitRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("incomplete model output (finish_reason='length')", result["message"])
         self.assertEqual(len(client.requests), 1)
         self.assertEqual(len(self._cut_logs(ev)), 1)
+
+    async def test_cut_after_api_errors_force_wrap_up_has_no_retry(self) -> None:
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                left = 600.0
+
+                def exhaust_solver_budget(_request: dict[str, Any]) -> ModelReply:
+                    nonlocal left
+                    left = 245.0
+                    raise ModelError(503, "outage")
+
+                with patch.object(taskbridge.Session, "time_left", lambda _: left):
+                    result, client, ev = await self._run(
+                        [
+                            *([make_text_reply("Original summary.")] if repair else []),
+                            exhaust_solver_budget,
+                            _cut(make_text_reply("CUT short")),
+                            make_text_reply("Unexpected extra retry."),
+                        ],
+                        repair=repair,
+                    )
+                self.assertEqual(result["type"], "error")
+                self.assertIn("incomplete model output (finish_reason='length')", result["message"])
+                self.assertEqual(
+                    [request["tool_choice"] for request in client.requests],
+                    ["auto"] * (1 + repair) + ["none"],
+                )
+                self.assertEqual(len(self._cut_logs(ev)), 1)
+
+    async def test_timed_wrap_up_shares_api_retry_budget_across_cut(self) -> None:
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                left = 600.0 if repair else 200.0
+
+                def enter_timed_wrap_up(_request: dict[str, Any]) -> ModelReply:
+                    nonlocal left
+                    left = 200.0
+                    return make_tool_reply([("c1", "bash", {"command": "true"})])
+
+                setup = [make_text_reply("Original summary."), enter_timed_wrap_up] if repair else []
+                with (
+                    patch.object(taskbridge.Session, "time_left", lambda _: left),
+                    patch("harness.agent._sleep_cancelable", new_callable=AsyncMock) as sleep,
+                ):
+                    result, client, ev = await self._run(
+                        [
+                            *setup,
+                            ModelError(503, "outage"),
+                            _cut(make_text_reply("CUT short")),
+                            *[ModelError(503, "outage") for _ in range(6)],
+                            make_text_reply("Unexpected extra retry."),
+                        ],
+                        repair=repair,
+                    )
+                self.assertEqual(len(client.requests), len(setup) + 8)
+                self.assertEqual([call.args[1] for call in sleep.await_args_list], [2, 4, 8, 16, 32, 60])
+                self.assertIn("wrap_up_exhausted: reason=count", ev.logs)
+                self.assertEqual(result["type"], "error")
+                self.assertIn("no final model output after wrap-up retry limit", result["message"])
+
+    async def test_timed_wrap_up_rejects_tool_call_tail_only_with_pending_text(self) -> None:
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                cut = [_cut(make_text_reply("CUT start "))] if pending else []
+                tail = make_tool_reply(
+                    [("c1", "write_file", {"path": "no.txt", "content": "tail"})],
+                    content="Summary tail.",
+                )
+                result, client, ev = await self._run(
+                    [*cut, tail], limits={"agent_timeout_sec": 60}
+                )
+                if pending:
+                    self.assertEqual(result["type"], "error")
+                    self.assertIn(
+                        "incomplete model output (finish_reason='tool_calls')", result["message"]
+                    )
+                else:
+                    self.assertEqual(result["type"], "done")
+                    self.assertEqual(result["final_message"], "Summary tail.")
+                self.assertEqual(len(client.requests), 1 + pending)
+                self.assertEqual(ev.files, {})
 
     async def test_wrap_up_reached_after_cut_text_starts_a_fresh_summary(self) -> None:
         left = 1000.0

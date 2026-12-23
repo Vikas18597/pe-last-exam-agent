@@ -313,16 +313,19 @@ From the [Guide][guide], the [Agents][agents] page and the
   such as `content_filter` end with an explicit error. A reply cut off at the
   output limit (`finish_reason="length"`) is recovered first (`W21-9`):
   - **Any tool call in the cut reply:** no tool runs and the reply is dropped.
-    The model is told so and asked for smaller parts and complete calls.
+    While tools are on, the retry asks for smaller parts and complete calls.
+    On the third cut, the discard notice is followed by the usual wrap-up note.
   - **Visible text only:** the raw reply stays in history and the model is
     asked to continue. The parts are joined only for a completed final answer;
-    a fragment is never published.
+    a fragment is never published. If wrap-up continues a fragment with a
+    tool-call reply, it ends with an incomplete-output error.
   - **No visible output:** the reply is dropped and the model is asked for a
     concise answer or fewer tool calls.
   - **Allowance:** two cuts in a row are each retried, and an accepted reply
-    resets the count. The third forces one wrap-up; if that is cut too, the
-    run ends with the same error as before. A wrap-up entered because time
-    ran low gets one concise retry, only while time remains.
+    resets the count. The third forces one wrap-up. A cut in any forced
+    wrap-up ends with the same error as before, including when API errors
+    forced the wrap-up. A wrap-up entered because time ran low gets one concise
+    retry, only while time remains, without resetting its API retry budget.
   - **Scope:** the default pre-exit repair follows the same rules. The opt-in
     `D-EVG` and `CC-EVG` repairs do not retry a cut.
   - **Records:** each cut in the solver or default repair logs one

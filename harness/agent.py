@@ -62,11 +62,11 @@ WRAP_UP_NOTE = (
 )
 MAX_CUT_RETRIES = 2
 _CUT_CALLS_DISCARDED = (
-    "Your last reply hit the output limit and was discarded. No tool ran. "
+    "Your last reply hit the output limit and was discarded. No tool ran."
 )
 CUT_NOTES = {
     "tool_calls": _CUT_CALLS_DISCARDED
-    + "Write large files in smaller parts, and send only complete tool calls.",
+    + " Write large files in smaller parts, and send only complete tool calls.",
     "text": (
         "Your last reply hit the output limit. Continue exactly where it "
         "stopped, without repeating anything."
@@ -78,7 +78,7 @@ CUT_NOTES = {
 }
 CUT_WRAP_UP_NOTES = {
     "tool_calls": _CUT_CALLS_DISCARDED
-    + "Tools are now off. Write a concise, complete final summary as text.",
+    + " Tools are now off. Write a concise, complete final summary as text.",
     "text": (
         "Your last reply hit the output limit. Continue exactly where it "
         "stopped, without repeating anything, and finish in a few sentences. "
@@ -808,6 +808,7 @@ class Agent:
         wrap_up_prompted = False
         cuts = 0
         wrap_up_retry_spent = False
+        wrap_up_api_retries = (0, 0)
         pieces: list[str] = []
         while True:
             if self.session.cancelled.is_set():
@@ -820,7 +821,11 @@ class Agent:
                 pieces.clear()
 
             try:
-                reply = await self._call_with_recovery(messages, wrap_up=wrap_up)
+                reply, retry_counts = await self._call_with_recovery(
+                    messages, wrap_up=wrap_up, retry_counts=wrap_up_api_retries
+                )
+                if wrap_up:
+                    wrap_up_api_retries = retry_counts
             except asyncio.TimeoutError as exc:
                 if not wrap_up:
                     self._wrap_up_forced = True
@@ -860,7 +865,9 @@ class Agent:
                 await self.session.log(f"output_limit_cut: case={case} consecutive={cuts}")
                 left = self.session.time_left()
                 if not wrap_up or (
-                    not wrap_up_retry_spent and (left is None or left > 0)
+                    not self._wrap_up_forced
+                    and not wrap_up_retry_spent
+                    and (left is None or left > 0)
                 ):
                     if case == "text":
                         self._append_reply(messages, reply)
@@ -873,9 +880,8 @@ class Agent:
                         note = CUT_WRAP_UP_NOTES[case]
                     elif cuts > MAX_CUT_RETRIES:
                         self._wrap_up_forced = True
-                        wrap_up_retry_spent = True
                         # WRAP_UP_NOTE follows and already asks for the summary.
-                        note = CUT_WRAP_UP_NOTES[case] if case == "tool_calls" else None
+                        note = _CUT_CALLS_DISCARDED if case == "tool_calls" else None
                     else:
                         note = CUT_NOTES[case]
                     if note is not None:
@@ -883,7 +889,9 @@ class Agent:
                     continue
 
             expected_finish = "tool_calls" if reply.tool_calls else "stop"
-            if reply.finish_reason != expected_finish or (require_final and wrap_up and reply.tool_calls):
+            if reply.finish_reason != expected_finish or (
+                wrap_up and reply.tool_calls and (require_final or pieces)
+            ):
                 raise ModelError(
                     None,
                     "incomplete model output "
@@ -923,10 +931,9 @@ class Agent:
                 self._elision.refresh_known_files(messages)
 
     async def _call_with_recovery(
-        self, messages: list[dict[str, Any]], *, wrap_up: bool
-    ) -> ModelReply:
-        retry_count = 0
-        dispatched_retries = 0
+        self, messages: list[dict[str, Any]], *, wrap_up: bool, retry_counts: tuple[int, int]
+    ) -> tuple[ModelReply, tuple[int, int]]:
+        retry_count, dispatched_retries = retry_counts
         retry_error: ModelError | None = None
         waited = 0.0
         not_before_left: float | None = None
@@ -1002,9 +1009,10 @@ class Agent:
                         f"retrying in {waited:.1f}s (attempt={dispatched_retries})"
                     )
             try:
-                return await self._call_cancelable(
+                reply = await self._call_cancelable(
                     request, wrap_up=wrap_up, left=left, retry_log=retry_log
                 )
+                return reply, (retry_count, dispatched_retries)
             except asyncio.TimeoutError:
                 if retry_error is not None and retry_error.status == 400:
                     raise retry_error from None
