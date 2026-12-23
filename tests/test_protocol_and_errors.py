@@ -16,7 +16,7 @@ from harness.agent import WRAP_UP_NOTE, make_handler
 from harness.config import Settings
 from harness.context_elision import is_error_tool_output
 from harness.gate_bridge import PreExitGateBridge
-from harness.model_client import ModelError, OpenAIModelClient, Usage
+from harness.model_client import ModelError, ModelReply, OpenAIModelClient, Usage
 from harness.model_rules import build_request
 from harness.tools import ToolRunner
 import taskbridge
@@ -376,7 +376,12 @@ class ProtocolAndErrorTests(unittest.TestCase):
             reply.finish_reason = reason
             if has_tools:
                 reply.tool_calls[-1]["function"]["arguments"] = '{"path":'
-            steps = [make_text_reply("Original summary."), reply] if phase == "repair" else [reply]
+            attempts = 1
+            if reason == "length":
+                attempts = 2 if phase == "wrap_up" else 4
+            steps = [reply] * attempts
+            if phase == "repair":
+                steps.insert(0, make_text_reply("Original summary."))
             client = ScriptedModelClient(steps)
             gate = PreExitGateBridge()
             gate.snapshot = AsyncMock(return_value={})
@@ -393,7 +398,12 @@ class ProtocolAndErrorTests(unittest.TestCase):
                 self.assertEqual(result["type"], "error")
                 self.assertIn("incomplete model output", result["message"])
                 self.assertIn(repr(reason), result["message"])
-                self.assertEqual(len(client.requests), 2 if phase == "repair" else 1)
+                self.assertNotIn("final_message", result)
+                self.assertEqual(len(client.requests), len(steps))
+                self.assertEqual(
+                    sum(line.startswith("output_limit_cut:") for line in ev.logs),
+                    attempts if reason == "length" else 0,
+                )
                 self.assertEqual(history, client.requests[-1]["messages"])
                 self.assertEqual(ev.files, {})
                 self.assertFalse(any(frame["type"] == "write_file" for frame in ev.frames))
@@ -405,7 +415,7 @@ class ProtocolAndErrorTests(unittest.TestCase):
 
         for phase in ("main", "repair", "wrap_up"):
             for has_tools in (False, True):
-                for reason in ("length", "content_filter"):
+                for reason in ("length", "content_filter", ""):
                     with self.subTest(phase=phase, has_tools=has_tools, reason=reason):
                         asyncio.run(scenario(phase, has_tools, reason))
 
@@ -492,6 +502,380 @@ class ProtocolAndErrorTests(unittest.TestCase):
             self.assertEqual(len(single.requests), 2)
 
         asyncio.run(scenario())
+
+
+def _cut(reply: ModelReply, *, broken: bool = False) -> ModelReply:
+    reply.finish_reason = "length"
+    if broken:
+        reply.tool_calls[-1]["function"]["arguments"] = '{"path":'
+    return reply
+
+
+def _cut_calls(*, broken: bool = False) -> ModelReply:
+    return _cut(
+        make_tool_reply(
+            [
+                ("cut1", "write_file", {"path": "one.txt", "content": "CUTBODY"}),
+                ("cut2", "write_file", {"path": "two.txt", "content": "CUTBODY"}),
+            ],
+            content="CUTTEXT",
+        ),
+        broken=broken,
+    )
+
+
+class OutputLimitRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def _run(
+        self,
+        steps: list[Any],
+        *,
+        repair: bool = False,
+        limits: dict[str, Any] | None = None,
+        cancel_after: float | None = None,
+    ) -> tuple[dict[str, Any], ScriptedModelClient, MockEvaluator]:
+        client = ScriptedModelClient(steps)
+        gate = PreExitGateBridge()
+        gate.snapshot = AsyncMock(return_value={})
+        gate.inspect = AsyncMock(
+            return_value=(False, ["INVALID_JSON: /app/result.json"], "Repair JSON.", {})
+            if repair
+            else (True, [], "", {})
+        )
+        server, url = await _run_server(make_handler(client, Settings(), gate_bridge=gate))
+        ev = MockEvaluator()
+        try:
+            result = await ev.run_task(
+                url, "Complete the deliverable", limits=limits, cancel_after=cancel_after
+            )
+        finally:
+            server.close()
+            await server.wait_closed()
+        # Every reply is reported, and no request rewrites earlier history.
+        for previous, current in zip(client.requests, client.requests[1:]):
+            self.assertEqual(
+                current["messages"][: len(previous["messages"])], previous["messages"]
+            )
+        self.assertFalse(any("CUT" in line for line in ev.logs), ev.logs)
+        return result, client, ev
+
+    @staticmethod
+    def _cut_logs(ev: MockEvaluator) -> list[str]:
+        return [line for line in ev.logs if line.startswith("output_limit_cut:")]
+
+    @staticmethod
+    def _added(client: ScriptedModelClient, index: int) -> list[dict[str, Any]]:
+        """Messages that request `index` adds to the one before it."""
+        before = len(client.requests[index - 1]["messages"])
+        return client.requests[index]["messages"][before:]
+
+    async def test_cut_tool_batch_runs_nothing_and_leaves_no_trace(self) -> None:
+        for broken in (True, False):
+            with self.subTest(broken=broken):
+                cut = _cut_calls(broken=broken)
+                cut.usage = Usage(1000, 32000, 0)
+                result, client, ev = await self._run([cut, make_text_reply("All done.")])
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "All done.")
+                self.assertEqual(ev.files, {})
+                self.assertFalse(any(frame["type"] == "write_file" for frame in ev.frames))
+                self.assertEqual(len(client.requests), 2)
+                (note,) = self._added(client, 1)
+                self.assertEqual(note["role"], "user")
+                self.assertIn("No tool ran", note["content"])
+                self.assertIn("smaller parts", note["content"])
+                self.assertNotIn("CUT", json.dumps(client.requests[1]["messages"]))
+                self.assertEqual(
+                    self._cut_logs(ev), ["output_limit_cut: case=tool_calls consecutive=1"]
+                )
+                self.assertEqual(
+                    [frame["output_tokens"] for frame in ev.usage_frames], [32000, 80]
+                )
+
+    async def test_cut_text_is_replayed_unchanged_and_joined_when_completed(self) -> None:
+        first = _cut(make_text_reply(
+            "CUT one, ", extra={"extra_content": {"google": {"thought_signature": "sig-1"}}}
+        ))
+        second = _cut(make_text_reply("CUT two, "))
+        result, client, ev = await self._run([first, second, make_text_reply("three.")])
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "CUT one, CUT two, three.")
+        for index, reply in ((1, first), (2, second)):
+            replayed, note = self._added(client, index)
+            self.assertEqual(replayed, reply.raw_message)
+            self.assertEqual(note["role"], "user")
+            self.assertIn("Continue exactly where it stopped", note["content"])
+        self.assertEqual(
+            self._added(client, 1)[0]["extra_content"]["google"]["thought_signature"], "sig-1"
+        )
+        self.assertEqual(
+            self._cut_logs(ev),
+            [
+                "output_limit_cut: case=text consecutive=1",
+                "output_limit_cut: case=text consecutive=2",
+            ],
+        )
+        self.assertEqual(len(ev.usage_frames), 3)
+
+    async def test_cut_text_that_turns_into_tool_calls_is_not_joined_later(self) -> None:
+        for continuation in (
+            [make_tool_reply([("c1", "bash", {"command": "true"})], content="tail.")],
+            [_cut_calls(), make_tool_reply([("c1", "bash", {"command": "true"})])],
+        ):
+            with self.subTest(steps=len(continuation)):
+                result, _, _ = await self._run(
+                    [
+                        _cut(make_text_reply("CUT plan ")),
+                        *continuation,
+                        make_text_reply("Final answer."),
+                    ]
+                )
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "Final answer.")
+
+    async def test_cancel_after_a_cut_never_publishes_a_fragment(self) -> None:
+        async def slow(_request: dict[str, Any]) -> ModelReply:
+            await asyncio.sleep(30.0)
+            return make_text_reply("too late")
+
+        progress = make_tool_reply(
+            [("c1", "bash", {"command": "true"})], content="Accepted progress."
+        )
+        tail = make_tool_reply([("c2", "bash", {"command": "true"})], content="only a tail.")
+        for steps in (
+            [progress, _cut(make_text_reply("CUT start ")), slow],
+            [progress, _cut(make_text_reply("CUT start ")), tail, slow],
+        ):
+            with self.subTest(steps=len(steps)):
+                result, client, _ = await self._run(steps, cancel_after=1.0)
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "Accepted progress.")
+                self.assertEqual(len(client.requests), len(steps))
+
+    async def test_hidden_only_cut_is_dropped_and_asked_again(self) -> None:
+        for content in ("", " \n\t"):
+            with self.subTest(content=content):
+                cut = _cut(make_text_reply(content, extra={"extra_content": {"sig": "CUTSIG"}}))
+                result, client, ev = await self._run([cut, make_text_reply("Short answer.")])
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "Short answer.")
+                (note,) = self._added(client, 1)
+                self.assertEqual(note["role"], "user")
+                self.assertIn("concise, complete answer", note["content"])
+                self.assertEqual(
+                    self._cut_logs(ev),
+                    ["output_limit_cut: case=hidden_reasoning consecutive=1"],
+                )
+
+    async def test_third_cut_in_a_row_forces_one_wrap_up(self) -> None:
+        for third in (_cut_calls(), _cut(make_text_reply("CUT text ")), _cut(make_text_reply(""))):
+            with self.subTest(third=third.content):
+                result, client, ev = await self._run(
+                    [
+                        _cut_calls(broken=True),
+                        _cut(make_text_reply("CUT text ")),
+                        third,
+                        make_text_reply("Forced summary."),
+                    ]
+                )
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], "Forced summary.")
+                self.assertEqual(len(client.requests), 4)
+                self.assertEqual(
+                    [request["tool_choice"] for request in client.requests],
+                    ["auto", "auto", "auto", "none"],
+                )
+                self.assertEqual(
+                    client.requests[3]["messages"][-1],
+                    {"role": "user", "content": WRAP_UP_NOTE},
+                )
+                if third.tool_calls:
+                    self.assertEqual(
+                        self._added(client, 3),
+                        [
+                            {
+                                "role": "user",
+                                "content": "Your last reply hit the output limit and was "
+                                "discarded. No tool ran.",
+                            },
+                            {"role": "user", "content": WRAP_UP_NOTE},
+                        ],
+                    )
+                self.assertEqual(ev.files, {})
+                self.assertTrue(self._cut_logs(ev)[-1].endswith("consecutive=3"))
+                self.assertEqual(len(ev.usage_frames), 4)
+
+    async def test_accepted_reply_resets_the_cut_count(self) -> None:
+        result, client, ev = await self._run(
+            [
+                _cut_calls(),
+                _cut_calls(),
+                make_tool_reply([("c1", "write_file", {"path": "ok.txt", "content": "OK"})]),
+                _cut_calls(),
+                _cut(make_text_reply("")),
+                make_text_reply("Finished."),
+            ]
+        )
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "Finished.")
+        self.assertEqual({request["tool_choice"] for request in client.requests}, {"auto"})
+        self.assertEqual(ev.files, {"/app/ok.txt": b"OK"})
+        self.assertEqual(
+            [line.rsplit("=", 1)[1] for line in self._cut_logs(ev)], ["1", "2", "1", "2"]
+        )
+
+    async def test_cut_in_a_timed_wrap_up_gets_one_concise_retry(self) -> None:
+        for cut, final in (
+            (_cut_calls(), "Summary."),
+            (_cut(make_text_reply("CUT start, ")), "CUT start, Summary."),
+            (_cut(make_text_reply("")), "Summary."),
+        ):
+            with self.subTest(content=cut.content, calls=len(cut.tool_calls)):
+                result, client, ev = await self._run(
+                    [cut, make_text_reply("Summary.")], limits={"agent_timeout_sec": 60}
+                )
+                self.assertEqual(result["type"], "done")
+                self.assertEqual(result["final_message"], final)
+                self.assertEqual(
+                    [request["tool_choice"] for request in client.requests], ["none", "none"]
+                )
+                self.assertEqual(self._added(client, 1)[-1]["role"], "user")
+                self.assertEqual(ev.files, {})
+
+    async def test_cut_in_a_timed_wrap_up_is_not_retried_once_time_is_gone(self) -> None:
+        left = 60.0
+
+        def cut_at_deadline(_request: dict[str, Any]) -> ModelReply:
+            nonlocal left
+            left = 0.0
+            return _cut(make_text_reply("CUT start "))
+
+        with patch.object(taskbridge.Session, "time_left", lambda _: left):
+            result, client, ev = await self._run([cut_at_deadline])
+        self.assertEqual(result["type"], "error")
+        self.assertIn("incomplete model output (finish_reason='length')", result["message"])
+        self.assertEqual(len(client.requests), 1)
+        self.assertEqual(len(self._cut_logs(ev)), 1)
+
+    async def test_cut_after_api_errors_force_wrap_up_has_no_retry(self) -> None:
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                left = 600.0
+
+                def exhaust_solver_budget(_request: dict[str, Any]) -> ModelReply:
+                    nonlocal left
+                    left = 245.0
+                    raise ModelError(503, "outage")
+
+                with patch.object(taskbridge.Session, "time_left", lambda _: left):
+                    result, client, ev = await self._run(
+                        [
+                            *([make_text_reply("Original summary.")] if repair else []),
+                            exhaust_solver_budget,
+                            _cut(make_text_reply("CUT short")),
+                            make_text_reply("Unexpected extra retry."),
+                        ],
+                        repair=repair,
+                    )
+                self.assertEqual(result["type"], "error")
+                self.assertIn("incomplete model output (finish_reason='length')", result["message"])
+                self.assertEqual(
+                    [request["tool_choice"] for request in client.requests],
+                    ["auto"] * (1 + repair) + ["none"],
+                )
+                self.assertEqual(len(self._cut_logs(ev)), 1)
+
+    async def test_timed_wrap_up_shares_api_retry_budget_across_cut(self) -> None:
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                left = 600.0 if repair else 200.0
+
+                def enter_timed_wrap_up(_request: dict[str, Any]) -> ModelReply:
+                    nonlocal left
+                    left = 200.0
+                    return make_tool_reply([("c1", "bash", {"command": "true"})])
+
+                setup = [make_text_reply("Original summary."), enter_timed_wrap_up] if repair else []
+                with (
+                    patch.object(taskbridge.Session, "time_left", lambda _: left),
+                    patch("harness.agent._sleep_cancelable", new_callable=AsyncMock) as sleep,
+                ):
+                    result, client, ev = await self._run(
+                        [
+                            *setup,
+                            ModelError(503, "outage"),
+                            _cut(make_text_reply("CUT short")),
+                            *[ModelError(503, "outage") for _ in range(6)],
+                            make_text_reply("Unexpected extra retry."),
+                        ],
+                        repair=repair,
+                    )
+                self.assertEqual(len(client.requests), len(setup) + 8)
+                self.assertEqual([call.args[1] for call in sleep.await_args_list], [2, 4, 8, 16, 32, 60])
+                self.assertIn("wrap_up_exhausted: reason=count", ev.logs)
+                self.assertEqual(result["type"], "error")
+                self.assertIn("no final model output after wrap-up retry limit", result["message"])
+
+    async def test_timed_wrap_up_rejects_tool_call_tail_only_with_pending_text(self) -> None:
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                cut = [_cut(make_text_reply("CUT start "))] if pending else []
+                tail = make_tool_reply(
+                    [("c1", "write_file", {"path": "no.txt", "content": "tail"})],
+                    content="Summary tail.",
+                )
+                result, client, ev = await self._run(
+                    [*cut, tail], limits={"agent_timeout_sec": 60}
+                )
+                if pending:
+                    self.assertEqual(result["type"], "error")
+                    self.assertIn(
+                        "incomplete model output (finish_reason='tool_calls')", result["message"]
+                    )
+                else:
+                    self.assertEqual(result["type"], "done")
+                    self.assertEqual(result["final_message"], "Summary tail.")
+                self.assertEqual(len(client.requests), 1 + pending)
+                self.assertEqual(ev.files, {})
+
+    async def test_wrap_up_reached_after_cut_text_starts_a_fresh_summary(self) -> None:
+        left = 1000.0
+
+        def cut_near_the_end(_request: dict[str, Any]) -> ModelReply:
+            nonlocal left
+            left = 100.0
+            return _cut(make_text_reply("CUT start "))
+
+        with patch.object(taskbridge.Session, "time_left", lambda _: left):
+            result, client, _ = await self._run(
+                [
+                    _cut_calls(),
+                    cut_near_the_end,
+                    _cut(make_text_reply("")),
+                    make_text_reply("Whole summary."),
+                ]
+            )
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "Whole summary.")
+        self.assertEqual(
+            [request["tool_choice"] for request in client.requests],
+            ["auto", "auto", "none", "none"],
+        )
+
+    async def test_repair_loop_recovers_from_cuts(self) -> None:
+        result, client, ev = await self._run(
+            [
+                make_text_reply("Original summary."),
+                _cut_calls(broken=True),
+                _cut(make_text_reply("CUT repaired, ")),
+                make_text_reply("and checked."),
+            ],
+            repair=True,
+        )
+        self.assertEqual(result["type"], "done")
+        self.assertEqual(result["final_message"], "CUT repaired, and checked.")
+        self.assertEqual(len(client.requests), 4)
+        self.assertEqual(ev.files, {})
+        self.assertEqual(len(ev.usage_frames), 4)
 
 
 def _ok_completion_payload(
