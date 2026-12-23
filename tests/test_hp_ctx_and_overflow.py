@@ -788,6 +788,14 @@ class ContextElisionTests(unittest.TestCase):
             gate.snapshot = AsyncMock(return_value={})
             gate.inspect = AsyncMock(return_value=(True, [], None, {}))
             server, url = await _run_server(client, gate=gate, env=env)
+            histories = []
+            call_with_recovery = Agent._call_with_recovery
+
+            async def observe_history(agent, messages, **kwargs):
+                if len(client.requests) == 6:
+                    histories.append((deepcopy(messages), messages))
+                return await call_with_recovery(agent, messages, **kwargs)
+
             try:
                 ev = MockEvaluator(
                     exec_handler=lambda _cmd, _t: {
@@ -798,24 +806,34 @@ class ContextElisionTests(unittest.TestCase):
                         "timed_out": False,
                     }
                 )
-                result = await ev.run_task(url, "Run six steps")
+                with patch.object(Agent, "_call_with_recovery", observe_history):
+                    result = await ev.run_task(url, "Run six steps")
             finally:
                 server.close()
                 await server.wait_closed()
             elisions = [line for line in ev.logs if line.startswith("context_elision:")]
-            return result, client.requests, elisions
+            ((before_400, live_history),) = histories
+            return result, client.requests, elisions, before_400, live_history
 
         with self.subTest("trimming on"):
-            result, requests, elisions = asyncio.run(
+            result, requests, elisions, _, _ = asyncio.run(
                 scenario(_llama_server_overflow(), _OVERFLOW_ENV)
             )
             self.assertEqual(result["type"], "done", result)
             self.assertEqual(result["final_message"], "Finished after the 400.")
             self.assertEqual(len(requests), 8)
             self.assertEqual(len(elisions), 1)
+            self.assertRegex(elisions[0], r"^context_elision: stage=1 freed_chars=[1-9]\d*$")
             before, after = requests[6]["messages"], requests[7]["messages"]
             _assert_elision_invariants(self, before, after)
-            self.assertLess(len(json.dumps(after)), len(json.dumps(before)))
+            original_tools = [m for m in before if m["role"] == "tool"]
+            retried_tools = [m for m in after if m["role"] == "tool"]
+            self.assertEqual(len(original_tools), 6)
+            self.assertTrue(all(blob in m["content"] for m in original_tools))
+            for original, trimmed in zip(original_tools[:2], retried_tools[:2]):
+                self.assertIn(ELIDED_MARKER, trimmed["content"])
+                self.assertLess(len(trimmed["content"]), len(original["content"]))
+            self.assertEqual(retried_tools[2:], original_tools[2:])
 
         for name, error, env, message in (
             (
@@ -827,12 +845,15 @@ class ContextElisionTests(unittest.TestCase):
             ("unrelated 400", unrelated, _OVERFLOW_ENV, f"ModelError: {unrelated}"),
         ):
             with self.subTest(name):
-                result, requests, elisions = asyncio.run(scenario(error, env))
+                result, requests, elisions, before_400, live_history = asyncio.run(
+                    scenario(error, env)
+                )
                 self.assertEqual(result["type"], "error")
                 self.assertEqual(result["message"], message)
                 self.assertEqual(len(requests), 7)
                 self.assertEqual(elisions, [])
-                outputs = [m["content"] for m in requests[6]["messages"] if m["role"] == "tool"]
+                self.assertEqual(live_history, before_400)
+                outputs = [m["content"] for m in before_400 if m["role"] == "tool"]
                 self.assertEqual(len(outputs), 6)
                 self.assertTrue(all(blob in output for output in outputs))
 
