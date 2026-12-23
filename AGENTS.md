@@ -86,7 +86,10 @@ Key operating rules:
 - **Score reconstruction before counting (`CHK-6`):** Before any scored run
   counts as valid, verify
   `|reward - valid * (w_p * mean_p + w_h * hard_pass_rate + w_o * mean_objective)| <= 1e-6`
-  (default weights `(0.40, 0.30, 0.30)`; tasks reporting only a
+  (default weights `(0.40, 0, 0.60)`, with `mean_objective` the item average
+  of `G * O'`, per the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md);
+  `tools/garage` still defaults to an older, wrong `0.40/0.30/0.30`, so pass
+  the weights explicitly; tasks reporting only a
   deterministic rubric score such as `data-center-site-model` use
   `(1.0, 0.0, 0.0)` with `mean_p` equal to that score and `valid = 1.0`).
 - **Noise floor, guardrails & confirmation repeats:** Partition cells into
