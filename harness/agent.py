@@ -48,7 +48,9 @@ CONTEXT_FULL_RE = re.compile(
     r"|prompt is too long"
     r"|maximum context"
     r"|token limit"
-    r"|too many tokens",
+    r"|too many tokens"
+    r"|exceeds the available context size"
+    r"|exceed_context_size_error",
     re.IGNORECASE,
 )
 TIME_PACING_NOTE = (

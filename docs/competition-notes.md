@@ -753,6 +753,9 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   `--model-base-url http://host:port/v1` for a server on our own machine.
 - The endpoint must speak OpenAI Chat Completions with tool calls, both
   streamed and not streamed.
+- The [agent](../harness/agent.py) recognizes llama-server's context-overflow
+  error; this matters only with `HARNESS_OVERFLOW_ELISION: "true"` (off in our
+  entry).
 - The serve container can reach **only that one model host**.
 - `kit check ../pe-last-exam-agent` never marks such an entry ready to
   submit. We switch `model_api` to a `google-cloud/<id>` before the final
