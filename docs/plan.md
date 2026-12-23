@@ -62,8 +62,9 @@ Issues; each work item below becomes one Issue when it starts.
   [notes §6](competition-notes.md#6-the-harness-interface).
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
-  fixed allowance and never runs a tool call from a cut reply. Only timed
-  wrap-up can retry a cut, and it keeps the same API retry budget. This is a
+  fixed allowance and never runs a tool call from a cut reply. Within a
+  wrap-up, only one entered because time ran low can retry a cut, and it
+  keeps the same API retry budget. This is a
   reliability change with no measured score effect. Rules are in
   [notes §6](competition-notes.md#6-the-harness-interface).
 - **`W21-8` kit recheck:** our entry passes every `kit check --cancel-test`
