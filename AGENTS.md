@@ -116,6 +116,12 @@ Key operating rules:
   logged before promotions, holdout confirmation/rollbacks, or spec
   changes. Paid spend (`> $0`), Kaggle submissions, integrity overrides,
   and destructive actions remain repo-owner-only.
+- **Practice capacity (future agents and Decision Council):** Before planning
+  a capacity probe or screen, or preparing or reviewing a Council packet that
+  mentions one, read
+  [architecture §8](docs/experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
+  Its starting target is for individual practice runs, not pairs. It is never
+  promotion evidence and changes no rule above.
 - **Score labels:** Never call a practice or proxy score an official dev or
   leaderboard score.
 

@@ -8,7 +8,8 @@ harness changes on the official `google-research/ple` 29-task dev benchmark
 see [`competition-notes.md` §7](competition-notes.md#7-tasks-and-scoring)).
 
 This document is the normative operating specification for running and
-judging prompt or harness experiments. Project rules and non-negotiables
+judging prompt or harness experiments, except §8, which is an operating
+note for practice capacity. Project rules and non-negotiables
 live in [`AGENTS.md`](../AGENTS.md); overall schedule, budget and run-log
 format live in [`plan.md`](plan.md).
 
@@ -413,3 +414,50 @@ idea intake loop, and a multi-model review layer:
   any paid spend (`> $0`), holdout-exhausted continuation, gated-data
   external use, public/Kaggle submission, integrity-halt override, or
   destructive action remains strictly reserved for the repo owner.
+
+---
+
+## 8. Practice Capacity (operating note, not part of the frozen protocol)
+
+The team and the exam agent are unchanged. Azure lets the **Racetrack** (our
+name for the practice machines) run more independent practice cases at the
+same time. It does not add agents or Decision Council voters.
+
+**Capacity probes.** A capacity probe checks how many practice runs can
+usefully overlap. For approved probes across light, heavy and other task
+classes, start with a target of **12 simultaneous individual runs**, subject
+to preflight and resource safeguards. This is not 12 pairs, a guarantee, a
+fixed ceiling or approval for extra resources. The
+[readiness gates](readiness.md) still apply.
+
+- Adjust the target up or down based on useful completions per hour, actual
+  overlap, memory, CPU, network and model limits, and failures.
+- Give each run its own separate state. Count every attempt, including
+  failures and retries.
+- Prepare the next authorized batch while work runs. Once results are saved,
+  release idle compute.
+
+**Example screen (illustrative).** A screen is a quick, informal comparison.
+Twelve individual slots can hold either:
+
+| Versions | Attempts each | Total |
+|---|---|---|
+| Frozen baseline + 3 challengers, each with one change | 3 | 12 |
+| Frozen baseline + 2 challengers, each with one change | 4 | 12 |
+
+Screen for reliability on light cases, then assess quality on harder practice
+problems. These results are **not formal paired evidence**.
+
+**Formal gates still apply.** This note changes none of the existing rules:
+
+- [frozen paired concurrency and same-load A/A and A/B](#24-concurrency-policy-and-cell-matching-rule);
+- [confirmation repeats](#54-per-cell-replication-state-machine-r_max--3) and
+  [cost limits](#55-campaign-level-multi-cell-decision-rules-and-efficiency-guardrail);
+- [holdout and judge gates](#6-verification-gates-chk-1-through-chk-8);
+- [Decision Council approval and owner-only spending](#7-v221-bench-amendments-idea-intake-and-multi-model-governance).
+
+**Deciding what to do next.** Do not promote from a capacity probe, one lucky
+score or a proxy model (a stand-in for the target model). If there is no clear
+gain, keep the existing champion and learn from the failure patterns. After
+two inconclusive rounds, pause rewrites and diagnose the cause instead of
+looping.
