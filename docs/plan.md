@@ -216,7 +216,8 @@ checks.
   isolation and judge calibration).
 - **Practice capacity:** probes and informal screens follow the
   [operating note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
-  They do not replace the paired experiments above.
+  A promising screen only nominates a fresh paired experiment; it never
+  replaces one.
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
 - **Noise and confirmation:** use the
@@ -348,7 +349,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 - 2026-12-25: Added a [practice capacity note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol)
   and a pointer in [`AGENTS.md`](../AGENTS.md). The formal protocol, Council,
-  permissions and readiness gates are unchanged. No evaluation run.
+  permissions and readiness gates are unchanged. Two independent reviews then
+  added fair-comparison rules, explicit holdout, judge and host safeguards,
+  the next step after a promising screen, and an instruction to paste the note
+  into Council packets. No evaluation run.
 
 - 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
   writeup and run log. No new evaluation run.

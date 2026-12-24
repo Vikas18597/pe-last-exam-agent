@@ -423,41 +423,87 @@ The team and the exam agent are unchanged. Azure lets the **Racetrack** (our
 name for the practice machines) run more independent practice cases at the
 same time. It does not add agents or Decision Council voters.
 
-**Capacity probes.** A capacity probe checks how many practice runs can
-usefully overlap. For approved probes across light, heavy and other task
+**Two kinds of work.** A capacity probe checks how many practice runs can
+usefully overlap. A screen is a quick, informal comparison of versions.
+Neither is ever promotion evidence. Any result used to promote or confirm a
+change must come from the formal paired protocol in §§1–7. This note waives
+none of its rules.
+
+**For Council packets.** Council members have no tools and cannot open links.
+Whoever prepares an experiment-planning packet, or any packet that mentions a
+probe or screen, must paste in the full text of this section.
+
+**Starting target.** For approved probes across light, heavy and other task
 classes, start with a target of **12 simultaneous individual runs**, subject
-to preflight and resource safeguards. This is not 12 pairs, a guarantee, a
-fixed ceiling or approval for extra resources. The
-[readiness gates](readiness.md) still apply.
+to preflight and resource safeguards. Twelve is an unmeasured starting point.
+It is not 12 pairs, a guarantee, a fixed ceiling or approval for extra
+resources.
 
 - Adjust the target up or down based on useful completions per hour, actual
-  overlap, memory, CPU, network and model limits, and failures.
+  overlap, memory, CPU, network and model limits, and failures. Do this
+  between screens, not during one, unless a safeguard requires it.
 - Give each run its own separate state. Count every attempt, including
   failures and retries.
-- Prepare the next authorized batch while work runs. Once results are saved,
-  release idle compute.
+- Prepare the next authorized batch while work runs, without changing the load
+  on a screen in progress. Once results are saved, release idle compute.
+- If measurements show that more overlap gives more useful completions, use
+  the room first for distinct challengers with one change each, within the
+  existing idea caps. Repeat close results. Do not add runs just to fill slots.
 
-**Example screen (illustrative).** A screen is a quick, informal comparison.
-Twelve individual slots can hold either:
+**Safeguards for every probe and screen.**
+
+- **Readiness:** the [readiness gates](readiness.md) for task data, model
+  access and spending still apply.
+- **Holdouts:** never use a confirmation-only holdout task, whether matched by
+  task ID or by instruction hash (`CHK-7`).
+- **Judge:** do not use judge-dependent tasks to compare quality until the
+  judge passes calibration (`CHK-8`).
+- **Host limits:** the memory budgets, container inventory and
+  [admission checks](#23-hard-admission-inequality) still apply. So do the
+  [verifier safeguards](#31-host-wide-pre-verifier-two-guard-semaphore)
+  (`CHK-5`), including at most two active verifiers per host.
+- **Shared hosts:** do not run probes or screens on a host while formal pairs
+  are running there. If practice containers are present on a host used for
+  formal work, count them as external containers under
+  [§2.2](#22-full-host-container-inventory-and-in-flight-headroom-deduction).
+
+**Example screen (illustrative).** This is slot arithmetic, not a ranking or a
+recommended test size. Twelve individual slots can hold either:
 
 | Versions | Attempts each | Total |
 |---|---|---|
 | Frozen baseline + 3 challengers, each with one change | 3 | 12 |
 | Frozen baseline + 2 challengers, each with one change | 4 | 12 |
 
-Screen for reliability on light cases, then assess quality on harder practice
-problems. These results are **not formal paired evidence**.
+To keep a screen fair:
 
-**Formal gates still apply.** This note changes none of the existing rules:
+- Use one shared non-holdout task, or the same predetermined set of
+  non-holdout tasks, for every version. With a set, run every version the same
+  number of times on each task.
+- Match the model, effort, input version, grader version, limits and load.
+- Interleave the versions in the launch order.
+- Screen for reliability on light cases and assess quality on harder practice
+  problems. Compare versions only on tasks that all of them ran.
 
-- [frozen paired concurrency and same-load A/A and A/B](#24-concurrency-policy-and-cell-matching-rule);
-- [confirmation repeats](#54-per-cell-replication-state-machine-r_max--3) and
-  [cost limits](#55-campaign-level-multi-cell-decision-rules-and-efficiency-guardrail);
-- [holdout and judge gates](#6-verification-gates-chk-1-through-chk-8);
+**Formal gates still apply.** The 12-run target does not change them:
+
+- [Paired concurrency](#24-concurrency-policy-and-cell-matching-rule): 2 pairs
+  by default, 3 only under the existing conditions, with A/A and A/B at the
+  same load.
+- [Confirmation repeats](#54-per-cell-replication-state-machine-r_max--3) and
+  [cost limits](#55-campaign-level-multi-cell-decision-rules-and-efficiency-guardrail).
+- [Holdout and judge gates](#6-verification-gates-chk-1-through-chk-8).
 - [Decision Council approval and owner-only spending](#7-v221-bench-amendments-idea-intake-and-multi-model-governance).
 
-**Deciding what to do next.** Do not promote from a capacity probe, one lucky
-score or a proxy model (a stand-in for the target model). If there is no clear
-gain, keep the existing champion and learn from the failure patterns. After
-two inconclusive rounds, pause rewrites and diagnose the cause instead of
-looping.
+**Deciding what to do next.** Nothing in this note replaces the champion. Do
+not promote from a probe, a screen, one lucky score or a proxy model (a
+stand-in for the target model).
+
+- **Promising screen:** it only nominates the change for a fresh formal
+  comparison on the target model, with the full paired A/A, A/B, confirmation,
+  holdout and Council gates. Screen attempts never count as formal repeats.
+- **No clear gain:** keep the existing champion and learn from the failure
+  patterns.
+- **Two inconclusive screen rounds:** pause rewrites and diagnose the cause
+  instead of looping. This pause applies to screens only. It does not change
+  the formal repeat rules.
