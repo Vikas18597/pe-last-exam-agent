@@ -469,10 +469,13 @@ target never applies to them and loosens none of their limits.
   (`CHK-5`), including at most two active verifiers per host. Before
   dispatching a batch, run the admission check with every run in that batch
   counted as incoming, each with its own reserve; the thresholds are unchanged.
-- **Shared hosts:** practice and formal work never overlap on a host. Do not
-  start probes or screens on a host while formal pairs are running there, and
-  do not admit formal pairs on a host while probes or screens are running
-  there. If practice containers remain present after their practice work has
+- **Shared hosts:** practice and formal work never overlap on a host. A host
+  belongs to formal work from the first pair's admission until every admitted
+  pair has completed, and to practice work from a batch's dispatch until every
+  run in it has stopped. Do not start probes or screens on a host while any
+  formal pair is admitted or running there, and do not admit formal pairs on a
+  host while any probe or screen is dispatched or running there. If operators
+  cannot coordinate that handoff, use separate hosts. If practice containers remain present after their practice work has
   stopped, count them as external containers under
   [§2.2](#22-full-host-container-inventory-and-in-flight-headroom-deduction).
 
