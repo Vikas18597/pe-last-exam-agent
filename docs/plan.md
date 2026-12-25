@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-25 (practice capacity note added).**
+**Last updated: 2026-12-25 (practice capacity and host checks clarified).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -353,7 +353,9 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   added fair-comparison rules, explicit holdout, judge and host safeguards,
   the next step after a promising screen, and an instruction to paste the note
   into Council packets. The note also keeps the final sample-answer runs
-  separate. No evaluation run.
+  separate. Follow-up review clarified that admission must account for earlier
+  dispatches and that only running practice task containers count as external
+  at formal handoff. No evaluation run.
 
 - 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
   writeup and run log. No new evaluation run.

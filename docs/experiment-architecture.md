@@ -437,8 +437,9 @@ probe or screen, must paste in the full text of this section.
 classes, start with a target of **12 simultaneous individual runs**, subject
 to preflight and resource safeguards. Twelve is a starting target, not
 guaranteed capacity; go by the actual overlap observed. It is not 12 pairs, a
-fixed ceiling or approval for extra resources. Before dispatch, the admission
-check must count every run being admitted, not only the first one or two.
+fixed ceiling or approval for extra resources. Before dispatch, check
+headroom for every incoming run and make sure each earlier run on the host
+has either stopped or is accounted for in the live resource checks.
 
 - Adjust the target up or down based on useful completions per hour, actual
   overlap, memory, CPU, network and model limits, and failures. Do this
@@ -466,17 +467,19 @@ target never applies to them and loosens none of their limits.
 - **Host limits:** the memory budgets, container inventory and
   [admission checks](#23-hard-admission-inequality) still apply. So do the
   [verifier safeguards](#31-host-wide-pre-verifier-two-guard-semaphore)
-  (`CHK-5`), including at most two active verifiers per host. Before
-  dispatching a batch, run the admission check with every run in that batch
-  counted as incoming, each with its own reserve; the thresholds are unchanged.
+  (`CHK-5`), including at most two active verifiers per host. Admit and
+  dispatch one batch at a time on each host. Before admitting a batch, wait
+  until each previously dispatched run on that host has either stopped or
+  is accounted for in the live resource checks. Count every incoming run
+  in the admission check, each with its own reserve. The thresholds are unchanged.
 - **Shared hosts:** practice and formal work never overlap on a host. A host
   belongs to formal work from the first pair's admission until every admitted
   pair has completed, and to practice work from a batch's dispatch until every
   run in it has stopped. Do not start probes or screens on a host while any
   formal pair is admitted or running there, and do not admit formal pairs on a
   host while any probe or screen is dispatched or running there. If operators
-  cannot coordinate that handoff, use separate hosts. If practice containers remain present after their practice work has
-  stopped, count them as external containers under
+  cannot coordinate that handoff, use separate hosts. After practice work
+  stops, count any of its task containers that are still running as external under
   [§2.2](#22-full-host-container-inventory-and-in-flight-headroom-deduction).
 
 **Example screen (illustrative).** This is slot arithmetic, not a ranking or a
