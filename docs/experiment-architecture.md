@@ -435,9 +435,9 @@ probe or screen, must paste in the full text of this section.
 
 **Starting target.** For approved probes across light, heavy and other task
 classes, start with a target of **12 simultaneous individual runs**, subject
-to preflight and resource safeguards. Twelve is an unmeasured starting point.
-It is not 12 pairs, a guarantee, a fixed ceiling or approval for extra
-resources.
+to preflight and resource safeguards. Twelve is a starting target, not
+guaranteed capacity; go by the actual overlap observed. It is not 12 pairs, a
+fixed ceiling or approval for extra resources.
 
 - Adjust the target up or down based on useful completions per hour, actual
   overlap, memory, CPU, network and model limits, and failures. Do this
@@ -449,6 +449,10 @@ resources.
 - If measurements show that more overlap gives more useful completions, use
   the room first for distinct challengers with one change each, within the
   existing idea caps. Repeat close results. Do not add runs just to fill slots.
+
+**Final answer runs are separate.** Runs that make the sample answers for the
+final submission follow their own checklist, one task at a time. The 12-run
+target never applies to them and loosens none of their limits.
 
 **Safeguards for every probe and screen.**
 

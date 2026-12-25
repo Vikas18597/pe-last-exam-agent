@@ -217,7 +217,7 @@ checks.
 - **Practice capacity:** probes and informal screens follow the
   [operating note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
   A promising screen only nominates a fresh paired experiment; it never
-  replaces one.
+  replaces one. The note does not apply to the final sample-answer runs.
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
 - **Noise and confirmation:** use the
@@ -352,7 +352,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   permissions and readiness gates are unchanged. Two independent reviews then
   added fair-comparison rules, explicit holdout, judge and host safeguards,
   the next step after a promising screen, and an instruction to paste the note
-  into Council packets. No evaluation run.
+  into Council packets. The note also keeps the final sample-answer runs
+  separate. No evaluation run.
 
 - 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
   writeup and run log. No new evaluation run.
