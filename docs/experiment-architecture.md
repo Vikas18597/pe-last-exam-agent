@@ -8,7 +8,8 @@ harness changes on the official `google-research/ple` 29-task dev benchmark
 see [`competition-notes.md` §7](competition-notes.md#7-tasks-and-scoring)).
 
 This document is the normative operating specification for running and
-judging prompt or harness experiments. Project rules and non-negotiables
+judging prompt or harness experiments, except §8, which is an operating
+note for practice capacity. Project rules and non-negotiables
 live in [`AGENTS.md`](../AGENTS.md); overall schedule, budget and run-log
 format live in [`plan.md`](plan.md).
 
@@ -413,3 +414,113 @@ idea intake loop, and a multi-model review layer:
   any paid spend (`> $0`), holdout-exhausted continuation, gated-data
   external use, public/Kaggle submission, integrity-halt override, or
   destructive action remains strictly reserved for the repo owner.
+
+---
+
+## 8. Practice Capacity (operating note, not part of the frozen protocol)
+
+The team and the exam agent are unchanged. Azure lets the **Racetrack** (our
+name for the practice machines) run more independent practice cases at the
+same time. It does not add agents or Decision Council voters.
+
+**Two kinds of work.** A capacity probe checks how many practice runs can
+usefully overlap. A screen is a quick, informal comparison of versions.
+Neither is ever promotion evidence. Any result used to promote or confirm a
+change must come from the formal paired protocol in §§1–7. This note waives
+none of its rules.
+
+**For Council packets.** Council members have no tools and cannot open links.
+Whoever prepares an experiment-planning packet, or any packet that mentions a
+probe or screen, must paste in the full text of this section.
+
+**Starting target.** For approved probes across light, heavy and other task
+classes, start with a target of **12 simultaneous individual runs**, subject
+to preflight and resource safeguards. Twelve is a starting target, not
+guaranteed capacity; go by the actual overlap observed. It is not 12 pairs, a
+fixed ceiling or approval for extra resources. At admission, follow the
+shared-host rule below and check headroom for every incoming run. Make sure
+each earlier run on the host has either stopped or is accounted for in the
+live resource checks before admitting the batch.
+
+- Adjust the target up or down based on useful completions per hour, actual
+  overlap, memory, CPU, network and model limits, and failures. Do this
+  between screens, not during one, unless a safeguard requires it.
+- Give each run its own separate state. Count every attempt, including
+  failures and retries.
+- Prepare the next authorized batch while work runs, without changing the load
+  on a screen in progress. Once results are saved, release idle compute.
+- If measurements show that more overlap gives more useful completions, use
+  the room first for distinct challengers with one change each, within the
+  existing idea caps. Repeat close results with matched attempts. Do not add
+  runs just to fill slots.
+
+**Final answer runs are separate.** Runs that make the sample answers for the
+final submission follow their own checklist, one task at a time. The 12-run
+target never applies to them and loosens none of their limits.
+
+**Safeguards for every probe and screen.**
+
+- **Readiness:** the [readiness gates](readiness.md) for task data, model
+  access and spending still apply.
+- **Holdouts:** never use a confirmation-only holdout task, whether matched by
+  task ID or by instruction hash (`CHK-7`).
+- **Judge:** do not use judge-dependent tasks to compare quality until the
+  judge passes calibration (`CHK-8`).
+- **Host limits:** the memory budgets, container inventory and
+  [admission checks](#23-hard-admission-inequality) still apply. So do the
+  [verifier safeguards](#31-host-wide-pre-verifier-two-guard-semaphore)
+  (`CHK-5`), including at most two active verifiers per host. Admit and
+  dispatch one batch at a time on each host. Before admitting a batch, wait
+  until each previously dispatched run on that host has either stopped or
+  is accounted for in the live resource checks. Count every incoming run
+  in the admission check, each with its own reserve. The thresholds are unchanged.
+- **Shared hosts:** practice and formal work never overlap on a host. For
+  either kind of work, ownership starts at admission (or at dispatch if there
+  is no separate admission) and lasts until all admitted or dispatched work
+  of that kind on the host is complete. Do not admit or dispatch either kind
+  while the other owns the host. If operators cannot coordinate that handoff,
+  use separate hosts. After practice work stops, count any of its task
+  containers that are still running as external under
+  [§2.2](#22-full-host-container-inventory-and-in-flight-headroom-deduction).
+
+**Example screen (illustrative).** This is slot arithmetic, not a ranking or a
+recommended test size. Twelve individual slots can hold either:
+
+| Versions | Attempts each | Total |
+|---|---|---|
+| Frozen baseline + 3 challengers, each with one change | 3 | 12 |
+| Frozen baseline + 2 challengers, each with one change | 4 | 12 |
+
+To keep a screen fair:
+
+- Use one shared non-holdout task, or the same predetermined set of
+  non-holdout tasks. Run every version on each predeclared task with the
+  same number of attempts per version, including any repeats.
+- Match the model, effort, input version, grader version, limits and load.
+- Interleave the versions in the launch order.
+- Screen for reliability on light cases and assess quality on harder practice
+  problems.
+
+**Formal gates still apply.** The 12-run target does not change them:
+
+- [Paired concurrency](#24-concurrency-policy-and-cell-matching-rule): 2 pairs
+  by default, 3 only under the existing conditions, with A/A and A/B at the
+  same load.
+- [Confirmation repeats](#54-per-cell-replication-state-machine-r_max--3) and
+  [cost limits](#55-campaign-level-multi-cell-decision-rules-and-efficiency-guardrail).
+- [Holdout and judge gates](#6-verification-gates-chk-1-through-chk-8).
+- [Decision Council approval and owner-only spending](#7-v221-bench-amendments-idea-intake-and-multi-model-governance).
+
+**Deciding what to do next.** Nothing in this note replaces the champion. Do
+not promote from a probe, a screen, one lucky score or a proxy model (a
+stand-in for the target model).
+
+- **Promising screen:** only a matched screen can nominate a change for a
+  fresh formal comparison on the target model, with the full paired A/A,
+  A/B, confirmation, holdout and Council gates. Screen attempts never count
+  as formal repeats.
+- **No clear gain:** keep the existing champion and learn from the failure
+  patterns.
+- **Two inconclusive screen rounds:** pause rewrites and diagnose the cause
+  instead of looping. This pause applies to screens only. It does not change
+  the formal repeat rules.

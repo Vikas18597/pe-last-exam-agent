@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-23 (GitHub Copilot adapter added; Stage 1 documentation reconciled).**
+**Last updated: 2026-12-25 (practice host ownership and screen matching clarified).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -214,6 +214,8 @@ checks.
   controls, concurrency matching, capacity guards, failure taxonomy,
   score reconstruction, noise floor `tau`, confirmation repeats, holdout
   isolation and judge calibration).
+- **Practice capacity:** probes and informal screens follow the
+  [practice capacity operating note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
 - **Noise and confirmation:** use the
@@ -342,6 +344,10 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 [`submission-release` gates](readiness.md#submission-release).
 
 ## Change log
+
+- 2026-12-25: Added a [practice capacity note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol)
+  and a pointer in [`AGENTS.md`](../AGENTS.md). The formal protocol and
+  readiness gates are unchanged. No evaluation run.
 
 - 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
   writeup and run log. No new evaluation run.

@@ -42,10 +42,14 @@ samples live upstream in
 
 ## Experiment protocol (A/B prompt and harness changes)
 
-Every prompt or harness experiment follows the frozen **v2.1.0** protocol
+Every formal prompt or harness experiment, meaning any run used as evidence
+to promote or confirm a change, follows the frozen **v2.1.0** protocol
 and its **v2.2.1** amendments in
 [`docs/experiment-architecture.md`](docs/experiment-architecture.md).
-Key operating rules:
+Informal practice screens follow its §8, are never promotion evidence and
+waive no safeguard.
+
+Key formal operating rules:
 
 - **Frozen control & pre-score freeze (`CHK-1`):** Keep the control prompt
   frozen. SHA-256 hash prompts, runner, container tool bridge, read-only
@@ -116,6 +120,13 @@ Key operating rules:
   logged before promotions, holdout confirmation/rollbacks, or spec
   changes. Paid spend (`> $0`), Kaggle submissions, integrity overrides,
   and destructive actions remain repo-owner-only.
+- **Practice capacity (future agents and Council packet preparers):** Before
+  planning a capacity probe or screen, read
+  [architecture §8](docs/experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
+  Its starting target is for individual practice runs, not pairs. Council
+  members have no tools and cannot open links, so paste the full text of §8
+  into every experiment-planning packet and any packet that mentions a probe
+  or screen.
 - **Score labels:** Never call a practice or proxy score an official dev or
   leaderboard score.
 
