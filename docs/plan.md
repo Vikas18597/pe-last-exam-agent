@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-25 (practice capacity and host checks clarified).**
+**Last updated: 2026-12-25 (practice host ownership and screen matching clarified).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -216,8 +216,11 @@ checks.
   isolation and judge calibration).
 - **Practice capacity:** probes and informal screens follow the
   [operating note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
-  A promising screen only nominates a fresh paired experiment; it never
-  replaces one. The note does not apply to the final sample-answer runs.
+  Practice and formal work hold a host exclusively from admission (or
+  dispatch if there is no separate admission) through completion. A
+  promising screen with matched attempts on each task only nominates a
+  fresh paired experiment; it never replaces one. The note does not apply
+  to the final sample-answer runs.
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
 - **Noise and confirmation:** use the
@@ -355,7 +358,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   into Council packets. The note also keeps the final sample-answer runs
   separate. Follow-up review clarified that admission must account for earlier
   dispatches and that only running practice task containers count as external
-  at formal handoff. No evaluation run.
+  at formal handoff. Practice ownership starts at admission, and screens
+  match attempts per version on every task, including repeats. No evaluation run.
 
 - 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
   writeup and run log. No new evaluation run.

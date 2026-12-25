@@ -437,9 +437,10 @@ probe or screen, must paste in the full text of this section.
 classes, start with a target of **12 simultaneous individual runs**, subject
 to preflight and resource safeguards. Twelve is a starting target, not
 guaranteed capacity; go by the actual overlap observed. It is not 12 pairs, a
-fixed ceiling or approval for extra resources. Before dispatch, check
-headroom for every incoming run and make sure each earlier run on the host
-has either stopped or is accounted for in the live resource checks.
+fixed ceiling or approval for extra resources. At admission, follow the
+shared-host rule below and check headroom for every incoming run. Make sure
+each earlier run on the host has either stopped or is accounted for in the
+live resource checks before admitting the batch.
 
 - Adjust the target up or down based on useful completions per hour, actual
   overlap, memory, CPU, network and model limits, and failures. Do this
@@ -450,7 +451,8 @@ has either stopped or is accounted for in the live resource checks.
   on a screen in progress. Once results are saved, release idle compute.
 - If measurements show that more overlap gives more useful completions, use
   the room first for distinct challengers with one change each, within the
-  existing idea caps. Repeat close results. Do not add runs just to fill slots.
+  existing idea caps. Repeat close results with matched attempts. Do not add
+  runs just to fill slots.
 
 **Final answer runs are separate.** Runs that make the sample answers for the
 final submission follow their own checklist, one task at a time. The 12-run
@@ -472,14 +474,13 @@ target never applies to them and loosens none of their limits.
   until each previously dispatched run on that host has either stopped or
   is accounted for in the live resource checks. Count every incoming run
   in the admission check, each with its own reserve. The thresholds are unchanged.
-- **Shared hosts:** practice and formal work never overlap on a host. A host
-  belongs to formal work from the first pair's admission until every admitted
-  pair has completed, and to practice work from a batch's dispatch until every
-  run in it has stopped. Do not start probes or screens on a host while any
-  formal pair is admitted or running there, and do not admit formal pairs on a
-  host while any probe or screen is dispatched or running there. If operators
-  cannot coordinate that handoff, use separate hosts. After practice work
-  stops, count any of its task containers that are still running as external under
+- **Shared hosts:** practice and formal work never overlap on a host. For
+  either kind of work, ownership starts at admission (or at dispatch if there
+  is no separate admission) and lasts until all admitted or dispatched work
+  of that kind on the host is complete. Do not admit or dispatch either kind
+  while the other owns the host. If operators cannot coordinate that handoff,
+  use separate hosts. After practice work stops, count any of its task
+  containers that are still running as external under
   [§2.2](#22-full-host-container-inventory-and-in-flight-headroom-deduction).
 
 **Example screen (illustrative).** This is slot arithmetic, not a ranking or a
@@ -493,8 +494,8 @@ recommended test size. Twelve individual slots can hold either:
 To keep a screen fair:
 
 - Use one shared non-holdout task, or the same predetermined set of
-  non-holdout tasks, for every version. With a set, run every version the same
-  number of times on each task.
+  non-holdout tasks. Run every version on each predeclared task with the
+  same number of attempts per version, including any repeats.
 - Match the model, effort, input version, grader version, limits and load.
 - Interleave the versions in the launch order.
 - Screen for reliability on light cases and assess quality on harder practice
@@ -514,9 +515,10 @@ To keep a screen fair:
 not promote from a probe, a screen, one lucky score or a proxy model (a
 stand-in for the target model).
 
-- **Promising screen:** it only nominates the change for a fresh formal
-  comparison on the target model, with the full paired A/A, A/B, confirmation,
-  holdout and Council gates. Screen attempts never count as formal repeats.
+- **Promising screen:** only a matched screen can nominate a change for a
+  fresh formal comparison on the target model, with the full paired A/A,
+  A/B, confirmation, holdout and Council gates. Screen attempts never count
+  as formal repeats.
 - **No clear gain:** keep the existing champion and learn from the failure
   patterns.
 - **Two inconclusive screen rounds:** pause rewrites and diagnose the cause
