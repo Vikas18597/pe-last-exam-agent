@@ -215,12 +215,7 @@ checks.
   score reconstruction, noise floor `tau`, confirmation repeats, holdout
   isolation and judge calibration).
 - **Practice capacity:** probes and informal screens follow the
-  [operating note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
-  Practice and formal work hold a host exclusively from admission (or
-  dispatch if there is no separate admission) through completion. A
-  promising screen with matched attempts on each task only nominates a
-  fresh paired experiment; it never replaces one. The note does not apply
-  to the final sample-answer runs.
+  [practice capacity operating note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol).
 - **Main number:** mean dev score, averaged over repeated runs, with cost
   per task next to it.
 - **Noise and confirmation:** use the
@@ -351,15 +346,8 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 ## Change log
 
 - 2026-12-25: Added a [practice capacity note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol)
-  and a pointer in [`AGENTS.md`](../AGENTS.md). The formal protocol, Council,
-  permissions and readiness gates are unchanged. Two independent reviews then
-  added fair-comparison rules, explicit holdout, judge and host safeguards,
-  the next step after a promising screen, and an instruction to paste the note
-  into Council packets. The note also keeps the final sample-answer runs
-  separate. Follow-up review clarified that admission must account for earlier
-  dispatches and that only running practice task containers count as external
-  at formal handoff. Practice ownership starts at admission, and screens
-  match attempts per version on every task, including repeats. No evaluation run.
+  and a pointer in [`AGENTS.md`](../AGENTS.md). The formal protocol and
+  readiness gates are unchanged. No evaluation run.
 
 - 2026-12-23: Reconciled Stage 1 scope and result descriptions with the
   writeup and run log. No new evaluation run.
