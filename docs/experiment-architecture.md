@@ -437,7 +437,8 @@ probe or screen, must paste in the full text of this section.
 classes, start with a target of **12 simultaneous individual runs**, subject
 to preflight and resource safeguards. Twelve is a starting target, not
 guaranteed capacity; go by the actual overlap observed. It is not 12 pairs, a
-fixed ceiling or approval for extra resources.
+fixed ceiling or approval for extra resources. Before dispatch, the admission
+check must count every run being admitted, not only the first one or two.
 
 - Adjust the target up or down based on useful completions per hour, actual
   overlap, memory, CPU, network and model limits, and failures. Do this
@@ -465,10 +466,14 @@ target never applies to them and loosens none of their limits.
 - **Host limits:** the memory budgets, container inventory and
   [admission checks](#23-hard-admission-inequality) still apply. So do the
   [verifier safeguards](#31-host-wide-pre-verifier-two-guard-semaphore)
-  (`CHK-5`), including at most two active verifiers per host.
-- **Shared hosts:** do not run probes or screens on a host while formal pairs
-  are running there. If practice containers are present on a host used for
-  formal work, count them as external containers under
+  (`CHK-5`), including at most two active verifiers per host. Before
+  dispatching a batch, run the admission check with every run in that batch
+  counted as incoming, each with its own reserve; the thresholds are unchanged.
+- **Shared hosts:** practice and formal work never overlap on a host. Do not
+  start probes or screens on a host while formal pairs are running there, and
+  do not admit formal pairs on a host while probes or screens are running
+  there. If practice containers remain present after their practice work has
+  stopped, count them as external containers under
   [§2.2](#22-full-host-container-inventory-and-in-flight-headroom-deduction).
 
 **Example screen (illustrative).** This is slot arithmetic, not a ranking or a
@@ -487,7 +492,7 @@ To keep a screen fair:
 - Match the model, effort, input version, grader version, limits and load.
 - Interleave the versions in the launch order.
 - Screen for reliability on light cases and assess quality on harder practice
-  problems. Compare versions only on tasks that all of them ran.
+  problems.
 
 **Formal gates still apply.** The 12-run target does not change them:
 
