@@ -54,6 +54,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `harness/` | Stage-2 harness: [frozen baseline and opt-in features](docs/competition-notes.md#6-the-harness-interface) |
 | `tools/garage/` | Idea Intake & Decision Council tooling (v2.2.1) |
 | `tools/copilot_adapter/` | [Local model server](tools/copilot_adapter/README.md) that lets the agent use GitHub Copilot in local runs; not used by the submission |
+| `tools/prompt_pipeline/` | [One command](tools/prompt_pipeline/README.md) that runs a collection of prompts through the official evaluator for practice; proven offline only |
 | `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, and `tests/garage/` |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
 | `docs/experiment-architecture.md` | Paired A/A and A/B experiment protocol (v2.1.0 + v2.2.1): isolation, capacity guards, failure taxonomy, noise floor and decision gates |
@@ -104,6 +105,9 @@ uv run python eval/run.py ../pe-last-exam-agent         # run dev tasks and writ
 uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts valid?
 ```
 
+To compare one or many prompts in one go, see the
+[prompt pipeline](tools/prompt_pipeline/README.md).
+
 ## Deliberately not here yet
 
 - Individual MCP schemas as model-call tools: the model gets wrapper tools
@@ -111,6 +115,8 @@ uv run python -m kit artifacts ../pe-last-exam-agent    # are the artifacts vali
 - The [local ACP practice driver and its prerequisites](tools/acp/README.md)
   and the [local practice/screen ledger](runs.md) are not part of the
   submission harness.
+- A live run of the [prompt pipeline](tools/prompt_pipeline/README.md#what-only-a-live-run-can-prove).
+  It is tested offline only and still waits on the [readiness gates](docs/readiness.md).
 - Exam runs through the local adapter are still gated by the
   [readiness checklist](docs/readiness.md#model-access-budget).
 - Activation of the [opt-in harness features](docs/competition-notes.md#opt-in-harness-features)

@@ -1,0 +1,413 @@
+"""Loads and checks everything a batch needs, and reports every problem at once."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from urllib.parse import urlsplit
+
+from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_json_load_file
+from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
+
+from . import PipelineError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = REPO_ROOT / "runs" / "prompt_pipeline" / "config.json"
+PROMPT_PATH = "harness/prompts/system_baseline.txt"
+PIN_PATH = "harness/agent.py"
+OFFICIAL_REPO = "google-research/ple"
+PRACTICE = "practice"
+FIXTURE = "offline-fixture"
+GATES = ("data-permission", "runtime-location", "model-access-budget")
+# The official rule and the deterministic-only rubric rule (CHK-6).
+SCORE_WEIGHTS = ([0.40, 0.0, 0.60], [1.0, 0.0, 0.0])
+# The official runner starts its own verifiers, so "at most two verifiers per
+# host" can only be promised by never having more than two runs.
+MAX_ACTIVE_CEILING = 2
+MAX_PROMPT_BYTES = 256 * 1024
+SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _hex(length: int) -> Callable[[Any], bool]:
+    return lambda value: isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+
+
+def _whole(low: int, high: int = 10**9) -> Callable[[Any], bool]:
+    return lambda value: type(value) is int and low <= value <= high
+
+
+def _positive(value: Any) -> bool:
+    return type(value) in (int, float) and value > 0
+
+
+def _argv(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(_text(item) for item in value)
+
+
+def _texts(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(_text(item) for item in value)
+
+
+def _or_null(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
+    return lambda value: value is None or check(value)
+
+
+def _utc_time(value: Any) -> bool:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+    except (AttributeError, ValueError):
+        return False
+
+
+def _env(value: Any) -> bool:
+    return isinstance(value, dict) and all(_text(k) and isinstance(v, str) for k, v in value.items())
+
+
+CONFIG_SHAPE: dict[str, Any] = {
+    "evidence": lambda v: v in (PRACTICE, FIXTURE),
+    "authorization": _text,
+    "state_dir": _text,
+    "entry": {"repo": _text, "revision": _hex(40)},
+    "model": {"id": _text, "served_as": _text, "reasoning_effort": _text},
+    "task": {
+        "id": _text,
+        "grading": lambda v: v == "checks",
+        "score_weights": lambda v: v in SCORE_WEIGHTS,
+        "verifier_peak_mib": _whole(1),
+    },
+    "input": {
+        "source": _text, "revision": _text, "path": _text, "sha256": _hex(64), "instruction": _text,
+    },
+    "leakage_index": {"path": _text, "sha256": _hex(64)},
+    "scorer": {
+        "checkout": _text, "revision": _hex(40), "launcher": _argv, "env": _env,
+        "result_glob": _text, "served_models_pointer": _text,
+    },
+    "route": {"env_file": _or_null(_text), "model_base_url": _or_null(_text)},
+    "repeats": _whole(1, 100),
+    "limits": {
+        "max_active": _whole(1, MAX_ACTIVE_CEILING), "run_timeout_sec": _whole(1),
+        "batch_wall_sec": _whole(1), "admission_wait_sec": _whole(0), "lock_wait_sec": _whole(0),
+        "claim_grace_sec": _whole(1), "poll_sec": _positive,
+    },
+    "budget": {"meter": _text, "credits_per_attempt": _positive},
+    "resources": {"probe": _or_null(_argv), "docker": _argv},
+}
+
+AUTHORIZATION_SHAPE: dict[str, Any] = {
+    "decision": lambda v: v == "approved",
+    "approved_by": _text,
+    "reference": _text,
+    "expires_utc": _utc_time,
+    "evidence": lambda v: v in (PRACTICE, FIXTURE),
+    "entry_revision": _hex(40),
+    "scorer_revision": _hex(40),
+    "input_source": _text,
+    "input_revision": _text,
+    "task_ids": _texts,
+    "models": _texts,
+    "max_repeats": _whole(1),
+    "max_active": _whole(1),
+    "max_attempts": _whole(1),
+    "max_credits": _positive,
+    "meter": _text,
+    "gates": {gate: lambda v: v == "confirmed" for gate in GATES},
+}
+
+
+def check_shape(value: Any, shape: dict[str, Any], where: str) -> list[str]:
+    if not isinstance(value, dict):
+        return [f"{where}: must be a JSON object"]
+    problems = [f"{where}.{key}: unknown setting" for key in sorted(set(value) - set(shape))]
+    for key, check in shape.items():
+        name = f"{where}.{key}"
+        if key not in value:
+            problems.append(f"{name}: missing")
+        elif isinstance(check, dict):
+            problems += check_shape(value[key], check, name)
+        elif not check(value[key]):
+            problems.append(f"{name}: not an accepted value")
+    return problems
+
+
+def tree_sha256(path: Path) -> str:
+    """Digest of one file, or of every file name and content under a directory."""
+    if path.is_file():
+        return sha256_file(path)
+    digest = hashlib.sha256()
+    files = sorted((p.relative_to(path).as_posix(), p) for p in path.rglob("*") if p.is_file())
+    if not files:
+        raise PipelineError("input_missing", "no files at the input path")
+    for name, file in files:
+        digest.update(f"{name}\0{sha256_file(file)}\n".encode())
+    return digest.hexdigest()
+
+
+def git(*args: str, cwd: Path) -> bytes:
+    done = subprocess.run(
+        ["git", "-c", "core.autocrlf=false", *args],
+        cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, check=False,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    if done.returncode:
+        raise PipelineError("git_failed", f"git {args[0]} exited {done.returncode}")
+    return done.stdout
+
+
+def is_official_origin(url: str) -> bool:
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([^/]+/[^/]+?)(?:\.git)?/?", url.strip())
+    return match is not None and match.group(1).lower() == OFFICIAL_REPO
+
+
+@dataclass(frozen=True)
+class Prompt:
+    name: str
+    data: bytes
+
+    @property
+    def sha256(self) -> str:
+        return sha256_bytes(self.data)
+
+
+@dataclass
+class Settings:
+    raw: dict[str, Any]
+    base: Path
+    authorization: dict[str, Any]
+    authorization_sha256: str
+    baseline: Prompt | None
+    linter: LeakageLinter | None
+
+    def path(self, value: str) -> Path:
+        return (self.base / value).resolve()
+
+    @property
+    def state_dir(self) -> Path:
+        return self.path(self.raw["state_dir"])
+
+    def submission_blockers(self) -> list[str]:
+        """Reasons not to start new work. Work already started is still settled."""
+        blockers = []
+        if _expired(self.authorization["expires_utc"]):
+            blockers.append("authorization.expires_utc: the approval has expired")
+        if (self.state_dir / "STOP").exists():
+            blockers.append("state_dir/STOP: the stop file is present")
+        return blockers
+
+
+def _expired(value: str) -> bool:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
+
+
+def _load_json(path: Path, where: str, problems: list[str]) -> Any:
+    try:
+        return strict_json_load_file(path)
+    except FileNotFoundError:
+        problems.append(f"{where}: file not found: {path}")
+    except (OSError, GarageError, UnicodeDecodeError):
+        problems.append(f"{where}: not readable as strict JSON: {path}")
+    return None
+
+
+def _check_authorization(raw: dict[str, Any], auth: dict[str, Any], problems: list[str]) -> None:
+    exact = {
+        "evidence": raw["evidence"],
+        "entry_revision": raw["entry"]["revision"],
+        "scorer_revision": raw["scorer"]["revision"],
+        "input_source": raw["input"]["source"],
+        "input_revision": raw["input"]["revision"],
+        "meter": raw["budget"]["meter"],
+    }
+    problems += [f"authorization.{key}: does not match the config" for key, v in exact.items() if auth[key] != v]
+    if raw["task"]["id"] not in auth["task_ids"]:
+        problems.append("authorization.task_ids: does not cover the configured task")
+    if raw["model"]["id"] not in auth["models"]:
+        problems.append("authorization.models: does not cover the configured model")
+    if raw["repeats"] > auth["max_repeats"]:
+        problems.append("authorization.max_repeats: lower than config.repeats")
+    if raw["limits"]["max_active"] > auth["max_active"]:
+        problems.append("authorization.max_active: lower than config.limits.max_active")
+
+
+def _check_entry(raw: dict[str, Any], repo: Path, problems: list[str]) -> Prompt | None:
+    revision = raw["entry"]["revision"]
+    try:
+        manifest = git("show", f"{revision}:submission.yaml", cwd=repo).decode("utf-8")
+        prompt = git("show", f"{revision}:{PROMPT_PATH}", cwd=repo)
+        pins = git("show", f"{revision}:{PIN_PATH}", cwd=repo).decode("utf-8")
+    except (OSError, PipelineError):
+        problems.append("entry: the pinned revision or its frozen files are not available locally")
+        return None
+    model = re.search(r"^model_api:\s*(\S+)\s*$", manifest, re.MULTILINE)
+    effort = re.search(r"^\s+REASONING_EFFORT:\s*[\"']?([^\"'\s]+)", manifest, re.MULTILINE)
+    if not model or model.group(1) != raw["model"]["id"]:
+        problems.append("model.id: the pinned entry declares a different model")
+    if not effort or effort.group(1) != raw["model"]["reasoning_effort"]:
+        problems.append("model.reasoning_effort: the pinned entry declares a different effort")
+    baseline = Prompt("baseline", prompt)
+    if pins.count(baseline.sha256) != 1:
+        problems.append(f"entry: {PIN_PATH} does not pin the frozen prompt exactly once")
+    return baseline
+
+
+def _check_scorer(raw: dict[str, Any], checkout: Path, problems: list[str]) -> None:
+    try:
+        git("cat-file", "-e", f"{raw['scorer']['revision']}:eval/run.py", cwd=checkout)
+        origin = git("config", "--get", "remote.origin.url", cwd=checkout).decode()
+    except (OSError, PipelineError):
+        problems.append("scorer: the pinned official checkout is not available locally")
+        return
+    if raw["evidence"] == PRACTICE and not is_official_origin(origin):
+        problems.append(f"scorer.checkout: practice evidence needs a {OFFICIAL_REPO} checkout")
+
+
+def _check_input(raw: dict[str, Any], path: Path, linter: LeakageLinter | None, problems: list[str]) -> None:
+    try:
+        if tree_sha256(path) != raw["input"]["sha256"]:
+            problems.append("input.sha256: the local input does not match its approved digest")
+        instruction = sha256_file(path / raw["input"]["instruction"])
+    except (OSError, PipelineError):
+        problems.append("input: the approved local input is missing or unreadable")
+        return
+    if linter and linter.is_holdout_instruction_hash(instruction):
+        problems.append("input.instruction: this is a holdout task")
+
+
+def _ignored_or_outside(path: Path) -> bool:
+    if not path.is_relative_to(REPO_ROOT):
+        return True
+    return subprocess.run(
+        ["git", "check-ignore", "-q", str(path / "x")],
+        cwd=REPO_ROOT, stdin=subprocess.DEVNULL, capture_output=True, check=False,
+    ).returncode == 0
+
+
+def load_settings(config_path: Path, problems: list[str]) -> Settings | None:
+    """Checks configuration without starting anything. Appends every problem found."""
+    raw = _load_json(config_path, "config", problems)
+    if raw is None:
+        return None
+    shape_problems = check_shape(raw, CONFIG_SHAPE, "config")
+    base = config_path.resolve().parent
+    auth = None
+    auth_sha256 = ""
+    if isinstance(raw, dict) and _text(raw.get("authorization")):
+        auth_path = (base / raw["authorization"]).resolve()
+        auth = _load_json(auth_path, "authorization", problems)
+        if auth is not None:
+            auth_problems = check_shape(auth, AUTHORIZATION_SHAPE, "authorization")
+            problems += auth_problems
+            auth_sha256 = sha256_file(auth_path)
+            if auth_problems:
+                auth = None
+    problems += shape_problems
+    if shape_problems:
+        return None
+
+    def resolve(value: str) -> Path:
+        return (base / value).resolve()
+
+    if auth is not None:
+        _check_authorization(raw, auth, problems)
+    baseline = _check_entry(raw, resolve(raw["entry"]["repo"]), problems)
+    _check_scorer(raw, resolve(raw["scorer"]["checkout"]), problems)
+
+    linter = None
+    index_path = resolve(raw["leakage_index"]["path"])
+    try:
+        if sha256_file(index_path) != raw["leakage_index"]["sha256"]:
+            problems.append("leakage_index.sha256: does not match the file")
+        linter = LeakageLinter.from_file(index_path)
+    except (OSError, GarageError, KeyError, AttributeError, UnicodeDecodeError):
+        problems.append("leakage_index: missing or not a valid index")
+    if linter:
+        task = raw["task"]["id"]
+        if linter.is_holdout_task_id(task):
+            problems.append("task.id: holdout tasks are confirmation-only")
+        elif not linter.is_non_holdout_dev_task_id(task):
+            problems.append("task.id: not a known non-holdout dev task")
+    _check_input(raw, resolve(raw["input"]["path"]), linter, problems)
+
+    env_file = raw["route"]["env_file"]
+    if env_file and not resolve(env_file).is_file():
+        problems.append("route.env_file: file not found")
+    url = raw["route"]["model_base_url"]
+    if url and (urlsplit(url).scheme not in ("http", "https") or "@" in url or "?" in url):
+        problems.append("route.model_base_url: must be a plain http(s) URL without credentials")
+    if any(SECRET_NAME.search(name) for name in raw["scorer"]["env"]):
+        problems.append("scorer.env: looks like a secret; keep secrets in route.env_file")
+    if not _ignored_or_outside(resolve(raw["state_dir"])):
+        problems.append("state_dir: must be gitignored or outside the repository")
+    if raw["resources"]["probe"] is None and not sys.platform.startswith("linux"):
+        problems.append("resources.probe: required when the host is not Linux")
+
+    if auth is None:
+        return None
+    # The baseline or linter is None only together with a reported problem.
+    return Settings(raw, base, auth, auth_sha256, baseline, linter)
+
+
+def _prompt_items(source: str, problems: list[str]) -> list[tuple[str, bytes]]:
+    path = Path(source)
+    if path.is_dir():
+        files = sorted(p for p in path.iterdir() if p.suffix in (".txt", ".md") and p.is_file())
+        return [(p.stem, p.read_bytes()) for p in files]
+    if not path.is_file():
+        problems.append(f"prompts: not found: {source}")
+        return []
+    if path.suffix != ".json":
+        return [(path.stem, path.read_bytes())]
+    rows = _load_json(path, "prompts", problems)
+    if rows is None:
+        return []
+    items = []
+    for row in rows if isinstance(rows, list) else [None]:
+        if isinstance(row, str):
+            row = {"name": "prompt", "prompt": row}
+        if not (isinstance(row, dict) and set(row) == {"name", "prompt"} and all(isinstance(v, str) for v in row.values())):
+            problems.append(f"prompts: {source} must be a list of strings or {{name, prompt}} objects")
+            return []
+        # surrogatepass keeps a lone surrogate visible to the UTF-8 check below.
+        items.append((row["name"], row["prompt"].encode("utf-8", "surrogatepass")))
+    return items
+
+
+def load_prompts(sources: Sequence[str], linter: LeakageLinter | None, problems: list[str]) -> list[Prompt]:
+    """Reads the whole collection. The number of prompts is whatever is there."""
+    items = [item for source in sources for item in _prompt_items(source, problems)]
+    if not items and not any(p.startswith("prompts:") for p in problems):
+        problems.append("prompts: the collection is empty")
+    prompts = []
+    for index, (label, data) in enumerate(items, start=1):
+        name = f"{index:02d}-{re.sub(r'[^A-Za-z0-9._-]+', '-', label)[:60]}"
+        try:
+            text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeDecodeError:
+            problems.append(f"prompts: {name} is not UTF-8 text")
+            continue
+        if not text.strip():
+            problems.append(f"prompts: {name} is empty")
+        elif "\0" in text:
+            problems.append(f"prompts: {name} contains a NUL character")
+        elif len(text.encode("utf-8")) > MAX_PROMPT_BYTES:
+            problems.append(f"prompts: {name} is larger than {MAX_PROMPT_BYTES} bytes")
+        elif linter and not linter.lint_text(text, profile=PROFILE_A_AUTHORING).passed:
+            problems.append(f"prompts: {name} failed the leakage check")
+        prompts.append(Prompt(name, text.encode("utf-8")))
+    return prompts
+
+
+def describe(problems: Sequence[str]) -> str:
+    return json.dumps({"status": "not_ready", "compute_started": False, "problems": list(problems)}, indent=2)

@@ -149,6 +149,13 @@ uv run python eval/run.py ../pe-last-exam-agent         # dev runs -> artifacts/
 uv run python -m kit artifacts ../pe-last-exam-agent    # artifact validity
 ```
 
+Practice runs for one or many prompts (needs an approved local config; read
+its [README](tools/prompt_pipeline/README.md) first):
+
+```sh
+python -m tools.prompt_pipeline PROMPTS...
+```
+
 Kaggle CLI on Windows: `python -m kaggle ...` with `PYTHONIOENCODING=utf-8`.
 Never print or commit the Kaggle token, `HF_TOKEN` or model keys; pass keys
 with `--env-file` from a gitignored file.

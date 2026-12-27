@@ -1,0 +1,496 @@
+"""End-to-end tests of `python -m tools.prompt_pipeline`, fully offline."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from tests.prompt_pipeline_support import FROZEN_PROMPT, HOLDOUT, REPO_ROOT, Lab, wait_for
+from tools.prompt_pipeline.store import read_json
+
+
+def kill(pid: int) -> None:
+    os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+
+
+class PipelineTest(unittest.TestCase):
+    def lab(self, evidence: str = "practice", **behavior: dict) -> Lab:
+        lab = Lab(evidence, **behavior)
+        self.addCleanup(lab.close)
+        return lab
+
+    def assert_nothing_started(self, lab: Lab) -> None:
+        self.assertEqual(lab.calls(), [])
+        self.assertFalse((lab.state / "ledger.jsonl").exists())
+
+    # The same command for one prompt and for many
+
+    def test_one_prompt(self) -> None:
+        lab = self.lab(good={"score": 0.75})
+        before = FROZEN_PROMPT.read_bytes()
+        done = lab.run(lab.prompt("good"))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        summary = lab.summary()
+        self.assertEqual([p["name"] for p in summary["prompts"]], ["01-good"])
+        self.assertEqual(summary["prompts"][0]["mean_score"], 0.75)
+        self.assertEqual(
+            summary["prompts"][0]["comparison"], {"status": "compared", "matched_pairs": 1, "mean_delta": 0.25}
+        )
+        self.assertEqual(lab.keys(), ["baseline", "good"])
+        for call in lab.calls():
+            self.assertTrue(call["pinned"], "the packaged pin must match the packaged prompt")
+            self.assertEqual((call["stdin"], call["offline"]), ("", "1"))
+            self.assertEqual(call["argv"][:6], ["--tasks", "invented-bracket-task", "--trials", "1", "--attempts", "1"])
+        self.assertEqual(FROZEN_PROMPT.read_bytes(), before)
+
+    def test_many_prompts_above_the_cap_with_repeats(self) -> None:
+        lab = self.lab(baseline={"hold": True}, a={"score": 0.75, "hold": True}, b={"score": 0.5}, c={"score": 0.25})
+        lab.config["repeats"] = 2
+        lab.save()
+        for key in "abc":
+            lab.prompt(key)
+        lab.hold()
+        front = lab.start(str(lab.root / "prompts"))
+        wait_for(lambda: len(lab.calls()) == 2)
+        time.sleep(3)  # many polls with both slots taken and six attempts waiting
+        self.assertEqual(lab.keys(), ["a", "baseline"])
+        lab.let_go()
+        self.assertEqual(front.wait(300), 0)
+        self.assertEqual(lab.keys(), ["a", "a", "b", "b", "baseline", "baseline", "c", "c"])
+        self.assertEqual(lab.peak(), 2)
+        summary = lab.summary()
+        self.assertEqual(
+            {p["name"]: p["comparison"]["mean_delta"] for p in summary["prompts"]},
+            {"01-a": 0.25, "02-b": 0.0, "03-c": -0.25},
+        )
+        totals = summary["totals"]
+        self.assertEqual((totals["prompts"], totals["attempts"], totals["prompts_compared"]), (3, 8, 3))
+        self.assertEqual((totals["better"], totals["same"], totals["worse"]), (1, 1, 1))
+        jobs = [a["job_id"] for p in summary["prompts"] for a in p["attempts"]]
+        self.assertEqual(len(set(jobs)), 6)
+
+    def test_json_list_and_the_same_prompt_twice(self) -> None:
+        lab = self.lab()
+        text = "Work carefully. FIXTURE:twin"
+        (lab.root / "list.json").write_text(json.dumps([text, text]), encoding="utf-8")
+        self.assertEqual(lab.run(str(lab.root / "list.json")).returncode, 0)
+        self.assertEqual(lab.keys(), ["baseline", "twin", "twin"])
+
+    # Nothing starts unless everything is ready
+
+    def test_empty_collection(self) -> None:
+        lab = self.lab()
+        (lab.root / "empty").mkdir()
+        for sources in ([], [str(lab.root / "empty")]):
+            done = lab.run(*sources)
+            self.assertEqual(done.returncode, 2)
+            self.assertEqual(json.loads(done.stdout)["problems"], ["prompts: the collection is empty"])
+        self.assert_nothing_started(lab)
+
+    def test_every_problem_is_reported_in_one_go(self) -> None:
+        lab = self.lab()
+        lab.config["model"]["id"] = "google-cloud/other"
+        lab.config["input"]["sha256"] = "0" * 64
+        lab.config["scorer"]["env"]["HF_TOKEN"] = "x"
+        lab.config["route"]["env_file"] = "missing.env"
+        lab.authorization["expires_utc"] = "2020-01-01T00:00:00Z"
+        lab.save()
+        blank = lab.root / "blank.txt"
+        blank.write_text(" \n", encoding="utf-8")
+        done = lab.run(lab.prompt("good"), str(blank))
+        self.assertEqual(done.returncode, 2)
+        problems = json.loads(done.stdout)["problems"]
+        self.assertEqual(
+            sorted(p.split(":")[0] for p in problems),
+            sorted([
+                "authorization.models", "model.id", "input.sha256", "scorer.env", "route.env_file",
+                "prompts", "authorization.expires_utc",
+            ]),
+        )
+        self.assert_nothing_started(lab)
+
+    def test_refused_setups_start_nothing(self) -> None:
+        def change(lab: Lab, where: str, key: str, value: object) -> None:
+            target = getattr(lab, where)
+            *path, last = key.split(".")
+            for part in path:
+                target = target[part]
+            target[last] = value
+            lab.save()
+
+        lab = self.lab()
+        prompt = lab.prompt("good")
+        cases = [
+            ("authorization", "decision", "denied", "authorization.decision"),
+            ("authorization", "gates.data-permission", "held", "data-permission"),
+            ("authorization", "input_revision", "r2", "authorization.input_revision"),
+            ("authorization", "max_attempts", 1, "authorization.max_attempts"),
+            ("authorization", "max_credits", 1.5, "authorization.max_credits"),
+            ("config", "task.id", HOLDOUT, "holdout"),
+            ("config", "task.grading", "judge", "config.task.grading"),
+            ("config", "limits.max_active", 3, "config.limits.max_active"),
+            ("config", "scorer.revision", "0" * 40, "scorer:"),
+        ]
+        for where, key, value, expected in cases:
+            with self.subTest(key=key, value=value):
+                config, authorization = json.dumps(lab.config), json.dumps(lab.authorization)
+                change(lab, where, key, value)
+                done = lab.run(prompt)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(expected, done.stdout)
+                self.assert_nothing_started(lab)
+                lab.config, lab.authorization = json.loads(config), json.loads(authorization)
+                lab.save()
+
+    def test_a_prompt_carrying_task_text_is_refused_without_echoing_it(self) -> None:
+        lab = self.lab()
+        leak = lab.root / "leak.txt"
+        leak.write_text((lab.root / "input" / "instruction.md").read_text(), encoding="utf-8")
+        done = lab.run(str(leak))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("failed the leakage check", done.stdout)
+        self.assertNotIn("pretend", done.stdout)
+        self.assert_nothing_started(lab)
+
+    # Restart and concurrency
+
+    def test_rerun_starts_nothing_and_a_label_repeats_on_purpose(self) -> None:
+        lab = self.lab(good={"score": 0.75})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        first = lab.summary()
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        self.assertEqual(len(lab.calls()), 2)
+        self.assertEqual(lab.summary(), first)
+        self.assertEqual(lab.run(prompt, "--repeat-label", "again").returncode, 0)
+        self.assertEqual(len(lab.calls()), 4)
+        self.assertNotEqual(lab.summary()["batch"], first["batch"])
+
+    def test_the_batch_finishes_when_the_command_that_started_it_dies(self) -> None:
+        lab = self.lab(a={"hold": True}, b={}, c={})
+        lab.hold()
+        front = lab.start(lab.prompt("a"), lab.prompt("b"), lab.prompt("c"))
+        wait_for(lab.calls)
+        front.kill()
+        front.wait()
+        lab.let_go()
+        wait_for(lambda: list(lab.state.glob("batches/*/summary.json")))
+        self.assertEqual(lab.summary()["status"], "complete")
+        self.assertEqual(lab.keys(), ["a", "b", "baseline", "c"])
+
+    def test_killed_runner_is_replaced_without_a_second_run(self) -> None:
+        lab = self.lab(a={"hold": True}, b={})
+        lab.hold()
+        prompts = lab.prompt("a"), lab.prompt("b")
+        front = lab.start(*prompts)
+        wait_for(lambda: "a" in lab.keys() and any(e["event"] == "started" for e in lab.events()))
+        kill(lab.runner_pids()[0])
+        front.wait(300)
+        self.assertEqual(list(lab.state.glob("batches/*/summary.json")), [])
+        lab.let_go()
+        done = lab.run(*prompts)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(lab.keys(), ["a", "b", "baseline"])
+
+    def test_two_commands_at_once_share_one_batch(self) -> None:
+        lab = self.lab()
+        prompts = lab.prompt("a"), lab.prompt("b"), lab.prompt("c")
+        both = [lab.start(*prompts), lab.start(*prompts)]
+        self.assertEqual([p.wait(300) for p in both], [0, 0])
+        self.assertEqual(lab.keys(), ["a", "b", "baseline", "c"])
+        self.assertLessEqual(lab.peak(), 2)
+
+    def crash(self, lab: Lab, when: str, *prompts: str) -> None:
+        """Ends the runner hard at one exact point of the first submission."""
+        code = textwrap.dedent("""
+            import os, subprocess, sys
+            from pathlib import Path
+            from tools.prompt_pipeline import config, controller
+            dying_worker = (
+                "import os, pathlib, sys; from tools.prompt_pipeline import worker; "
+                "worker.subprocess.Popen = lambda *a, **k: os._exit(9); worker.main(pathlib.Path(sys.argv[1]))"
+            )
+            when, path, *sources = sys.argv[1:]
+            real = controller.start_detached
+            def start(*args):
+                if when == "before":
+                    os._exit(9)
+                if when == "during":
+                    subprocess.run([sys.executable, "-c", dying_worker, str(args[1])])
+                    os._exit(9)
+                real(*args)
+                os._exit(9)
+            controller.start_detached = start
+            problems = []
+            settings = config.load_settings(Path(path), problems)
+            prompts = config.load_prompts(sources, settings.linter, problems)
+            assert not problems, problems
+            controller.Controller(settings, prompts).run()
+        """)
+        done = subprocess.run(
+            [sys.executable, "-c", code, when, str(lab.root / "config.json"), *prompts],
+            cwd=REPO_ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False,
+        )
+        self.assertEqual(done.returncode, 9, done.stderr)
+
+    def test_crash_before_submission_starts_the_run_once(self) -> None:
+        lab = self.lab()
+        prompt = lab.prompt("a")
+        self.crash(lab, "before", prompt)
+        self.assertEqual([e["event"] for e in lab.events()], ["batch_planned", "reserved"])
+        self.assertEqual(lab.calls(), [])
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        self.assertEqual(lab.keys(), ["a", "baseline"])
+        self.assertIn("launch_voided", [e["event"] for e in lab.events()])
+
+    def test_crash_during_submission_is_unknown_and_never_resubmitted(self) -> None:
+        lab = self.lab()
+        prompt = lab.prompt("a")
+        self.crash(lab, "during", prompt)
+        for _ in range(2):
+            self.assertEqual(lab.run(prompt).returncode, 1)
+            summary = lab.summary()
+            self.assertEqual(summary["baseline"]["attempts"][0]["outcome"], "uncertain")
+            self.assertEqual(summary["prompts"][0]["comparison"]["status"], "withheld")
+            self.assertEqual(lab.keys(), ["a"])
+
+    def test_crash_after_submission_picks_up_the_same_job(self) -> None:
+        lab = self.lab()
+        prompt = lab.prompt("a")
+        self.crash(lab, "after", prompt)
+        self.assertEqual([e["event"] for e in lab.events()], ["batch_planned", "reserved"])
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        self.assertEqual(lab.keys(), ["a", "baseline"])
+        self.assertNotIn("launch_voided", [e["event"] for e in lab.events()])
+
+    def test_unknown_job_keeps_its_slot_and_containers_and_is_never_resubmitted(self) -> None:
+        lab = self.lab(a={"hold": True, "leak": True}, b={})
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        lab.hold()
+        prompts = lab.prompt("a"), lab.prompt("b")
+        front = lab.start(*prompts)
+        wait_for(lambda: "a" in lab.keys() and sum(e["event"] == "started" for e in lab.events()) == 2)
+        accepted = [e for e in lab.events() if e["event"] == "accepted"][-1]
+        kill(accepted["worker_pid"])
+        kill(lab.calls()[-1]["pid"])
+        self.assertEqual(front.wait(300), 1)
+        for _ in range(2):
+            summary = lab.summary()
+            outcomes = [p["attempts"][0]["outcome"] for p in summary["prompts"]]
+            self.assertEqual(outcomes, ["uncertain", "not_submitted"])
+            self.assertEqual(summary["stop_reason"], "uncertain_runs_hold_capacity")
+            self.assertEqual(lab.keys(), ["a", "baseline"])
+            self.assertEqual(lab.stopped(), [])
+            self.assertEqual(lab.run(*prompts).returncode, 1)
+
+        # Only the operator can say that it has really stopped.
+        launch = lab.state / "attempts" / accepted["attempt"] / "1"
+        (launch / "resolved.json").write_text('{"stopped": true}')
+        self.assertEqual(lab.run(*prompts).returncode, 1)
+        self.assertEqual(lab.keys(), ["a", "b", "baseline"], lab.summary())
+        self.assertEqual(lab.summary()["prompts"][0]["attempts"][0]["outcome"], "lost")
+        self.assertEqual(len(lab.stopped()), 1)
+
+    def test_status_files_survive_being_read_while_they_are_replaced(self) -> None:
+        lab = self.lab()
+        path = lab.root / "status.json"
+        writer = subprocess.Popen(
+            [sys.executable, "-c", "import sys, pathlib; from tools.prompt_pipeline.store import write_json\n"
+             "for n in range(400): write_json(pathlib.Path(sys.argv[1]), {'n': n})", str(path)],
+            cwd=REPO_ROOT, stdin=subprocess.DEVNULL,
+        )
+        while writer.poll() is None:
+            read_json(path)
+        self.assertEqual(writer.returncode, 0)
+        self.assertEqual(read_json(path), {"n": 399})
+
+    # Failures and clean-up
+
+    def test_failures_stay_visible_and_do_not_cancel_other_prompts(self) -> None:
+        cases = {
+            "crash": ({"rc": 3}, "run_failed"),
+            "partial": ({"partial": True}, "partial_result"),
+            "agent": ({"exception": {"type": "AgentError"}}, "agent_failed"),
+            "other": ({"task": "some-other-task"}, "task_mismatch"),
+        }
+        lab = self.lab(good={"score": 1.0}, **{key: behavior for key, (behavior, _) in cases.items()})
+        done = lab.run(*[lab.prompt(key) for key in cases], lab.prompt("good"))
+        self.assertEqual(done.returncode, 1)
+        summary = lab.summary()
+        self.assertEqual(
+            [p["attempts"][0]["outcome"] for p in summary["prompts"]],
+            [*(outcome for _, outcome in cases.values()), "complete"],
+        )
+        self.assertEqual([p["mean_score"] for p in summary["prompts"]], [None] * 4 + [1.0])
+        self.assertIsNone(summary["stop_reason"])
+        # One gap in the batch and nobody wins, however good the score.
+        self.assertEqual({p["comparison"]["status"] for p in summary["prompts"]}, {"withheld"})
+        self.assertEqual(summary["totals"]["better"], 0)
+
+    def test_timeout_stops_the_run_and_only_its_own_containers(self) -> None:
+        lab = self.lab(slow={"seconds": 600, "leak": True})
+        lab.config["limits"]["run_timeout_sec"] = 6
+        lab.save()
+        bystander = "someone-elses-service"
+        (lab.world / "containers" / bystander).write_text("x")
+        self.assertEqual(lab.run(lab.prompt("slow")).returncode, 1)
+        attempt = lab.summary()["prompts"][0]["attempts"][0]
+        self.assertEqual(attempt["outcome"], "timed_out")
+        trial = next(c["trial"] for c in lab.calls() if c["key"] == "slow")
+        self.assertEqual(lab.stopped(), [f"{trial.lower()}__env-main-1"])
+        self.assertEqual(attempt["released_containers"], lab.stopped())
+        self.assertTrue((lab.world / "containers" / bystander).exists())
+
+    def test_lost_access_stops_new_runs_once_and_is_not_retried(self) -> None:
+        lab = self.lab(denied={"rc": 1, "stderr": "huggingface_hub.errors.GatedRepoError: 403 Client Error"})
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        prompts = lab.prompt("denied"), lab.prompt("later")
+        done = lab.run(*prompts)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout.count("stopped   new submissions: access_denied"), 1)
+        self.assertEqual(
+            [p["attempts"][0]["outcome"] for p in lab.summary()["prompts"]], ["access_denied", "not_submitted"]
+        )
+        again = lab.run(*prompts)
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("access was denied earlier", again.stdout)
+        self.assertEqual(lab.keys(), ["baseline", "denied"])
+
+    def test_approval_expiring_mid_batch_settles_started_work_only(self) -> None:
+        lab = self.lab(baseline={"hold": True})
+        lab.hold()
+        lab.config["limits"]["max_active"] = 1
+        expires = datetime.now(timezone.utc) + timedelta(seconds=20)
+        lab.authorization["expires_utc"] = expires.isoformat()
+        lab.save()
+        front = lab.start(lab.prompt("a"), lab.prompt("b"))
+        wait_for(lab.calls)
+        wait_for(lambda: datetime.now(timezone.utc) > expires)
+        lab.let_go()
+        self.assertEqual(front.wait(300), 1)
+        summary = lab.summary()
+        self.assertEqual(summary["baseline"]["status"], "complete")
+        self.assertEqual([p["attempts"][0]["outcome"] for p in summary["prompts"]], ["not_submitted"] * 2)
+        self.assertIn("expired", summary["stop_reason"])
+        self.assertEqual(lab.keys(), ["baseline"])
+        log = next(lab.state.glob("runners/*/runner.log")).read_text(encoding="utf-8")
+        self.assertEqual(log.count("stopped   new submissions"), 1)
+
+    def test_stop_file_settles_started_work_only(self) -> None:
+        lab = self.lab(a={"hold": True})
+        lab.hold()
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        front = lab.start(lab.prompt("a"), lab.prompt("b"))
+        wait_for(lambda: "a" in lab.keys())
+        (lab.state / "STOP").touch()
+        lab.let_go()
+        self.assertEqual(front.wait(300), 1)
+        summary = lab.summary()
+        self.assertEqual([p["attempts"][0]["outcome"] for p in summary["prompts"]], ["complete", "not_submitted"])
+        self.assertIn("STOP", summary["stop_reason"])
+        self.assertEqual(lab.keys(), ["a", "baseline"])
+
+    def test_admission_waits_for_memory_and_for_other_peoples_tasks(self) -> None:
+        for reason, setup in {
+            "admission_docker_memory": lambda lab: lab.set_memory(docker_avail_mib=1900),
+            "admission_host_memory": lambda lab: lab.set_memory(host_avail_mib=3000),
+            "admission_commit_memory": lambda lab: lab.set_memory(commit_used_mib=51000),
+            "admission_external_task_container": lambda lab: (
+                lab.world / "containers" / "foreign__abc__env-main-1").write_text("x"),
+        }.items():
+            with self.subTest(reason=reason):
+                lab = self.lab()
+                setup(lab)
+                self.assertEqual(lab.run(lab.prompt("a")).returncode, 1)
+                self.assertEqual(lab.summary()["stop_reason"], reason)
+                self.assertEqual((lab.calls(), lab.stopped()), ([], []))
+
+    def test_our_own_container_starting_during_the_check_is_not_a_stranger(self) -> None:
+        lab = self.lab(baseline={"hold": True})
+        lab.hold()
+        (lab.world / "late-list").touch()  # docker answers only once the first run is up
+        front = lab.start(lab.prompt("a"))
+        wait_for(lambda: len(lab.calls()) == 2)
+        (lab.world / "late-list").unlink()
+        lab.let_go()
+        self.assertEqual(front.wait(300), 0)
+
+    # Honest comparisons
+
+    def test_a_real_zero_is_a_score(self) -> None:
+        lab = self.lab(zero={"score": 0.0})
+        self.assertEqual(lab.run(lab.prompt("zero")).returncode, 0)
+        row = lab.summary()["prompts"][0]
+        self.assertEqual((row["mean_score"], row["comparison"]["mean_delta"]), (0.0, -0.5))
+
+    def test_untrustworthy_results_are_not_compared(self) -> None:
+        cases = {
+            "failed baseline": ({"baseline": {"rc": 1}}, "complete", "baseline_not_complete"),
+            "other model": ({"good": {"served": "gemini-lite"}}, "model_mismatch", "candidate_not_complete"),
+            "score does not add up": ({"good": {"objective": 0.9}}, "score_mismatch", "candidate_not_complete"),
+            "one result used twice": (
+                {"good": {"result_id": "same"}, "baseline": {"result_id": "same"}}, "complete", "repeated_official_result",
+            ),
+        }
+        for name, (behavior, outcome, reason) in cases.items():
+            with self.subTest(name):
+                lab = self.lab(**behavior)
+                self.assertEqual(lab.run(lab.prompt("good")).returncode, 1)
+                row = lab.summary()["prompts"][0]
+                self.assertEqual(row["attempts"][0]["outcome"], outcome)
+                self.assertEqual(row["comparison"]["status"], "withheld")
+                self.assertIn(reason, row["comparison"]["reasons"])
+
+    def test_simulated_evidence_is_never_compared(self) -> None:
+        lab = self.lab("offline-fixture", good={"score": 1.0})
+        self.assertEqual(lab.run(lab.prompt("good")).returncode, 0)
+        summary = lab.summary()
+        self.assertEqual(summary["evidence_class"], "offline-fixture")
+        self.assertEqual(
+            summary["prompts"][0]["comparison"], {"status": "withheld", "reasons": ["simulated_evidence"]}
+        )
+
+    def test_edited_evidence_is_not_compared(self) -> None:
+        lab = self.lab(good={"score": 0.5})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        attempt = lab.summary()["prompts"][0]["attempts"][0]["attempt"]
+        path = lab.state / "evidence" / f"{attempt}.json"
+        path.write_text(path.read_text().replace('"score": 0.5', '"score": 0.9'))
+        self.assertEqual(lab.run(prompt).returncode, 1)
+        row = lab.summary()["prompts"][0]
+        self.assertEqual(row["attempts"][0]["outcome"], "evidence_changed")
+        self.assertEqual(row["comparison"]["status"], "withheld")
+
+    def test_a_changed_setting_never_reuses_or_pairs_with_older_runs(self) -> None:
+        lab = self.lab(good={"score": 0.75})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        lab.config["limits"]["run_timeout_sec"] = 50
+        lab.save()
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        self.assertEqual(lab.keys(), ["baseline", "baseline", "good", "good"])
+
+    def test_evidence_and_summary_hold_no_task_or_prompt_text(self) -> None:
+        lab = self.lab()
+        self.assertEqual(lab.run(lab.prompt("good")).returncode, 0)
+        saved = [lab.state / "ledger.jsonl", *lab.state.glob("evidence/*"), *lab.state.glob("batches/*/*")]
+        self.assertEqual(len(saved), 5)
+        for path in saved:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("pretend", text)
+            self.assertNotIn("careful engineer", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

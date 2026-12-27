@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-25 (practice host ownership and screen matching clarified).**
+**Last updated: 2026-12-27 (offline prompt pipeline added).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -65,6 +65,10 @@ Issues; each work item below becomes one Issue when it starts.
 - **GitHub Copilot adapter:** the [local route](../tools/copilot_adapter/README.md)
   works on invented tasks. Exam use still waits on
   [readiness](readiness.md#model-access-budget).
+- **Prompt pipeline:** [one command](../tools/prompt_pipeline/README.md) runs
+  one or many prompts through the official evaluator for practice and
+  compares each with the frozen prompt. It is proven offline with invented
+  data. A live run still waits on [readiness](readiness.md).
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
   fixed allowance and never runs a tool call from a cut reply. Within a
@@ -345,6 +349,9 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-27: added the [prompt pipeline](../tools/prompt_pipeline/README.md):
+  a restartable practice batch for one or many prompts, tested offline only.
+  No evaluation was run, so the run log and readiness gates are unchanged.
 - 2026-12-25: Added a [practice capacity note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol)
   and a pointer in [`AGENTS.md`](../AGENTS.md). The formal protocol and
   readiness gates are unchanged. No evaluation run.

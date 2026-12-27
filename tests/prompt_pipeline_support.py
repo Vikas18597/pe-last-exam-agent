@@ -1,0 +1,304 @@
+"""Offline stand-ins for everything outside the prompt pipeline.
+
+`Lab` builds a throwaway world: a git checkout that plays the official
+evaluator, a docker command that keeps containers in files, and a memory probe.
+Each records what it was asked to do. The pipeline code itself is never faked.
+All task content here is invented.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from tools.garage._common import sha256_file
+from tools.garage.card_linter import build_leakage_index
+from tools.prompt_pipeline.config import tree_sha256
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TASK = "invented-bracket-task"
+HOLDOUT = "invented-holdout-task"
+MODEL = "google-cloud/gemini-4-neon"
+FROZEN_PROMPT = REPO_ROOT / "harness" / "prompts" / "system_baseline.txt"
+
+# Plays google-research/ple's eval/run.py. What it does is set by the packaged
+# prompt: the text after "FIXTURE:" is looked up in behavior.json.
+FAKE_RUN = '''
+import argparse, hashlib, json, os, pathlib, re, sys, time, uuid
+p = argparse.ArgumentParser()
+p.add_argument("entry", type=pathlib.Path)
+for flag in ("--tasks", "--trials", "--attempts", "--env-file", "--model-base-url"):
+    p.add_argument(flag)
+a = p.parse_args()
+world = pathlib.Path(os.environ["FAKE_WORLD"])
+prompt = (a.entry / "harness/prompts/system_baseline.txt").read_bytes()
+pin = hashlib.sha256(prompt).hexdigest() in (a.entry / "harness/agent.py").read_text(encoding="utf-8")
+key = re.search(rb"FIXTURE:([a-z0-9-]+)", prompt)
+key = key.group(1).decode() if key else "baseline"
+do = {"score": 0.5, "seconds": 0.3, **json.loads((world / "behavior.json").read_text()).get(key, {})}
+trial = f"{a.tasks}__{uuid.uuid4().hex[:7].upper()}"
+name = trial.lower() + "__env-main-1"
+event = {"key": key, "trial": trial, "pid": os.getpid(), "pinned": pin, "argv": sys.argv[2:],
+         "stdin": sys.stdin.read(), "offline": os.environ.get("HF_HUB_OFFLINE")}
+def log(kind):
+    (world / "calls" / f"{time.time_ns()}-{kind}-{trial}.json").write_text(
+        json.dumps({**event, "kind": kind, "at": time.time()}))
+log("start")
+out = pathlib.Path("jobs") / "job" / trial
+(out / "verifier").mkdir(parents=True)
+(world / "containers" / name).write_text("100MiB")
+hold = world / "hold"
+time.sleep(do["seconds"])
+while do.get("hold") and hold.exists():
+    time.sleep(0.05)
+if do.get("stderr"):
+    print(do["stderr"], file=sys.stderr)
+if not do.get("leak"):
+    (world / "containers" / name).unlink(missing_ok=True)
+log("end")
+if do.get("rc"):
+    sys.exit(do["rc"])
+score = do["score"]
+metrics = {"valid": 1.0, "mean_p": score, "hard_pass_rate": 1.0, "mean_objective": do.get("objective", score)}
+(out / "verifier/metrics.json").write_text(json.dumps(metrics))
+if not do.get("partial"):
+    (out / "verifier/reward.txt").write_text(str(score))
+(out / "result.json").write_text(json.dumps({
+    "id": do.get("result_id") or str(uuid.uuid4()), "task_name": do.get("task", a.tasks), "trial_name": trial,
+    "agent_result": {"metadata": {"models": [do.get("served", "gemini-4-neon")]}},
+    "verifier_result": {"rewards": {"reward": score}},
+    "exception_info": do.get("exception"),
+}))
+(a.entry / "artifacts").mkdir()
+'''
+
+FAKE_KIT = '''
+import pathlib, sys
+sys.exit(0 if sys.argv[1] == "artifacts" and (pathlib.Path(sys.argv[2]) / "artifacts").is_dir() else 1)
+'''
+
+FAKE_DOCKER = '''
+import json, pathlib, sys, time
+world = pathlib.Path(__file__).parent
+if sys.argv[1] == "ps" and (world / "late-list").exists() and any(world.parent.glob("state/attempts/*/*/request.json")):
+    while not any((world / "containers").iterdir()):
+        time.sleep(0.05)
+names = sorted(p.name for p in (world / "containers").iterdir())
+if sys.argv[1] == "ps":
+    print("\\n".join(names))
+elif sys.argv[1] == "stats":
+    print("\\n".join(f"{n}\\t100MiB / 8GiB" for n in names if n in sys.argv))
+elif sys.argv[1] == "stop":
+    with open(world / "stopped.log", "a") as fh:
+        fh.write(sys.argv[2] + "\\n")
+    (world / "containers" / sys.argv[2]).unlink()
+'''
+
+FAKE_PROBE = '''
+import pathlib
+print((pathlib.Path(__file__).parent / "memory.json").read_text())
+'''
+
+
+def _git(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ["git", "-c", "core.autocrlf=false", "-c", "user.name=t", "-c", "user.email=t@localhost",
+         "-c", "commit.gpgsign=false", *args],
+        cwd=cwd, check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    ).stdout.strip()
+
+
+def _repo(path: Path, files: dict[str, bytes], origin: str | None = None) -> str:
+    for name, data in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_bytes(data)
+    _git("init", "--quiet", cwd=path)
+    _git("add", "-A", cwd=path)
+    _git("commit", "--quiet", "-m", "fixture", cwd=path)
+    if origin:
+        _git("remote", "add", "origin", origin, cwd=path)
+    return _git("rev-parse", "HEAD", cwd=path)
+
+
+class Lab:
+    """`evidence="practice"` tests comparison logic; the scores are still invented."""
+
+    def __init__(self, evidence: str = "practice", **behavior: dict[str, Any]) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="pp-")).resolve()
+        self.world = self.root / "world"
+        (self.world / "calls").mkdir(parents=True)
+        (self.world / "containers").mkdir()
+        self.state = self.root / "state"
+        self.set_behavior(**behavior)
+        self.set_memory()
+        for name, text in (("docker.py", FAKE_DOCKER), ("probe.py", FAKE_PROBE)):
+            (self.world / name).write_text(text, encoding="utf-8")
+
+        entry_files = {
+            name: (REPO_ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+            for name in ("submission.yaml", "harness/agent.py", "harness/prompts/system_baseline.txt")
+        }
+        entry = _repo(self.root / "entry-src", entry_files)
+        scorer = _repo(
+            self.root / "ple-src",
+            {"eval/run.py": FAKE_RUN.encode(), "kit/__main__.py": FAKE_KIT.encode(), ".gitignore": b"jobs/\n__pycache__/\n"},
+            origin="https://github.com/google-research/ple.git",
+        )
+        instruction = "Invented fixture: size a pretend bracket for a pretend shelf in a pretend room."
+        (self.root / "input").mkdir()
+        (self.root / "input" / "instruction.md").write_text(instruction, encoding="utf-8")
+        index = build_leakage_index(
+            task_sources=[
+                {"task_id": TASK, "is_holdout": False, "instruction_text": instruction},
+                {"task_id": HOLDOUT, "is_holdout": True, "instruction_text": "Another invented text."},
+            ]
+        )
+        self._write("index.json", index)
+        self._write("route.env", {})
+        self.config = {
+            "evidence": evidence,
+            "authorization": "authorization.json",
+            "state_dir": "state",
+            "entry": {"repo": "entry-src", "revision": entry},
+            "model": {"id": MODEL, "served_as": "gemini-4-neon", "reasoning_effort": "high"},
+            "task": {"id": TASK, "grading": "checks", "score_weights": [0.4, 0, 0.6], "verifier_peak_mib": 650},
+            "input": {
+                "source": "invented/fixture", "revision": "r1", "path": "input",
+                "sha256": tree_sha256(self.root / "input"), "instruction": "instruction.md",
+            },
+            "leakage_index": {"path": "index.json", "sha256": sha256_file(self.root / "index.json")},
+            "scorer": {
+                "checkout": "ple-src", "revision": scorer, "launcher": [sys.executable],
+                "env": {"FAKE_WORLD": str(self.world)},
+                "result_glob": "official/jobs/*/*/result.json",
+                "served_models_pointer": "/agent_result/metadata/models",
+            },
+            "route": {"env_file": "route.env", "model_base_url": None},
+            "repeats": 1,
+            "limits": {
+                "max_active": 2, "run_timeout_sec": 120, "batch_wall_sec": 600, "admission_wait_sec": 0,
+                "lock_wait_sec": 60, "claim_grace_sec": 15, "poll_sec": 0.05,
+            },
+            "budget": {"meter": "invented-meter", "credits_per_attempt": 1},
+            "resources": {
+                "probe": [sys.executable, str(self.world / "probe.py")],
+                "docker": [sys.executable, str(self.world / "docker.py")],
+            },
+        }
+        self.authorization = {
+            "decision": "approved", "approved_by": "fixture", "reference": "fixture-1",
+            "expires_utc": "2999-01-01T00:00:00Z", "evidence": evidence,
+            "entry_revision": entry, "scorer_revision": scorer,
+            "input_source": "invented/fixture", "input_revision": "r1",
+            "task_ids": [TASK], "models": [MODEL], "max_repeats": 5, "max_active": 2,
+            "max_attempts": 50, "max_credits": 50, "meter": "invented-meter",
+            "gates": {g: "confirmed" for g in ("data-permission", "runtime-location", "model-access-budget")},
+        }
+        self.save()
+
+    def _write(self, name: str, value: Any) -> None:
+        (self.root / name).write_text(json.dumps(value), encoding="utf-8")
+
+    def save(self) -> None:
+        self._write("config.json", self.config)
+        self._write("authorization.json", self.authorization)
+
+    def set_behavior(self, **behavior: dict[str, Any]) -> None:
+        self._write("world/behavior.json", {k.replace("_", "-"): v for k, v in behavior.items()})
+
+    def set_memory(self, **changes: float) -> None:
+        self._write(
+            "world/memory.json",
+            {"host_avail_mib": 32000, "commit_limit_mib": 64000, "commit_used_mib": 8000,
+             "docker_avail_mib": 32000, **changes},
+        )
+
+    def prompt(self, key: str, name: str | None = None) -> str:
+        path = self.root / "prompts" / f"{name or key}.txt"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"You are a careful engineer. FIXTURE:{key}\n", encoding="utf-8")
+        return str(path)
+
+    def command(self, *prompts: str) -> list[str]:
+        return [sys.executable, "-m", "tools.prompt_pipeline", *prompts, "--config", str(self.root / "config.json")]
+
+    def run(self, *prompts: str, timeout: float = 300) -> subprocess.CompletedProcess[str]:
+        """The real command, with no input available to it."""
+        return subprocess.run(
+            self.command(*prompts), cwd=REPO_ROOT, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+
+    def start(self, *prompts: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            self.command(*prompts), cwd=REPO_ROOT, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def calls(self, kind: str = "start") -> list[dict[str, Any]]:
+        return [json.loads(p.read_text()) for p in sorted((self.world / "calls").glob(f"*-{kind}-*.json"))]
+
+    def keys(self) -> list[str]:
+        return sorted(call["key"] for call in self.calls())
+
+    def peak(self) -> int:
+        """Most official runs that were ever going at once."""
+        steps = [(c["at"], 1) for c in self.calls()] + [(c["at"], -1) for c in self.calls("end")]
+        active = peak = 0
+        for _, step in sorted(steps):
+            active += step
+            peak = max(peak, active)
+        return peak
+
+    def hold(self) -> None:
+        (self.world / "hold").touch()
+
+    def let_go(self) -> None:
+        (self.world / "hold").unlink(missing_ok=True)
+
+    def stopped(self) -> list[str]:
+        log = self.world / "stopped.log"
+        return log.read_text().split() if log.exists() else []
+
+    def summary(self) -> dict[str, Any]:
+        newest = max((self.state / "batches").glob("*/summary.json"), key=lambda p: p.stat().st_mtime_ns)
+        return json.loads(newest.read_text(encoding="utf-8"))
+
+    def events(self) -> list[dict[str, Any]]:
+        ledger = self.state / "ledger.jsonl"
+        lines = ledger.read_text(encoding="utf-8").splitlines() if ledger.exists() else []
+        return [json.loads(line) for line in lines]
+
+    def runner_pids(self) -> list[int]:
+        return [int(p.read_text()) for p in (self.state / "runners").glob("*/pid")]
+
+    def close(self) -> None:
+        self.let_go()
+        for _ in range(100):
+            shutil.rmtree(self.root, onerror=_force)
+            if not self.root.exists():
+                return
+            time.sleep(0.1)
+
+
+def _force(func: Any, path: str, _: Any) -> None:
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except OSError:
+        pass
+
+
+def wait_for(check: Any, seconds: float = 120) -> None:
+    deadline = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for the fixture")
+        time.sleep(0.05)

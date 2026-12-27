@@ -1,0 +1,72 @@
+{
+  "evidence": "practice",
+  "authorization": "authorization.json",
+  "state_dir": "state",
+  "entry": {
+    "repo": "../..",
+    "revision": "0000000000000000000000000000000000000000"
+  },
+  "model": {
+    "id": "google-cloud/gemini-4-neon",
+    "served_as": "gemini-4-neon",
+    "reasoning_effort": "high"
+  },
+  "task": {
+    "id": "<task-id>",
+    "grading": "checks",
+    "score_weights": [
+      0.4,
+      0,
+      0.6
+    ],
+    "verifier_peak_mib": 650
+  },
+  "input": {
+    "source": "<dataset-name>",
+    "revision": "<dataset-revision>",
+    "path": "<local-task-folder>",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "instruction": "instruction.md"
+  },
+  "leakage_index": {
+    "path": "<leakage-index.json>",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "scorer": {
+    "checkout": "<local-google-research-ple-checkout>",
+    "revision": "0000000000000000000000000000000000000000",
+    "launcher": [
+      "uv",
+      "run",
+      "--offline",
+      "python"
+    ],
+    "env": {},
+    "result_glob": "<path-pattern-to-result.json-below-the-run-folder>",
+    "served_models_pointer": "</json/pointer/to/served/models>"
+  },
+  "route": {
+    "env_file": "<file-with-model-key.env>",
+    "model_base_url": null
+  },
+  "repeats": 1,
+  "limits": {
+    "max_active": 2,
+    "run_timeout_sec": 14400,
+    "batch_wall_sec": 172800,
+    "admission_wait_sec": 3600,
+    "lock_wait_sec": 60,
+    "claim_grace_sec": 60,
+    "poll_sec": 5
+  },
+  "budget": {
+    "meter": "<name-of-the-spend-meter>",
+    "credits_per_attempt": 1
+  },
+  "resources": {
+    "probe": null,
+    "docker": [
+      "docker"
+    ]
+  }
+}
