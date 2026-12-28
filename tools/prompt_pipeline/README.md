@@ -76,6 +76,21 @@ the pipeline reads that file for one reason: the official runner lets a
 `MODEL_PROXY_URL` in it win. Leave that line out, or write it once, plainly,
 with the approved address. Nothing from the file is printed or copied.
 
+`limits.run_timeout_sec` is how long one run may take before it is stopped. The
+example allows 9 hours (32400 seconds):
+
+| Part | Hours | From |
+|---|---|---|
+| Agent | 6 | the official [agent limit](https://github.com/google-research/ple/blob/40357c9/eval/run.py) (`AGENT_TIMEOUT_SEC`) |
+| Building task images | 1 | the official build limit (`LOCAL_BUILD_SEC`) |
+| Start-up, grading and cleanup | 2 | our allowance, the same margin the official [clean-up](https://github.com/google-research/ple/blob/40357c9/kit/stack.py) gives a run (`SWEEP_AGE_SEC`) |
+
+**A shorter limit can stop a healthy run.** That run is recorded as `timed_out`.
+It still counts against the approved attempts and credits, and nothing in the
+batch is compared. Allow more for a task whose own grader needs longer. This
+limit is not a spending cap. Changing it in a config you already use makes new
+runs, because runs with different limits are not comparable.
+
 Without `--model`, the model and effort must equal the ones in the pinned
 entry's `submission.yaml`. See [choosing a model](#choosing-a-model) to run
 another one.
@@ -95,21 +110,29 @@ run's private copy only. `submission.yaml` in the repo stays as it is.
 
 The official runner checks `submission.yaml` before it looks at
 `--model-base-url`. For an `openai-compatible/` model it wants a
-`model_base_url` with `https://` and a public DNS name. The private copy gets
-exactly the approved address, never a stand-in. **So an address such as
-`http://localhost:8765/v1`, where our adapter listens, is refused before
-anything starts.** A `google-cloud/` model must not have the field, so it is
-left out. An entry that already names the chosen model is not changed; its own
-`model_base_url` must pass the same rule.
+`model_base_url` with `https://` and a public DNS name. What the private copy
+gets depends on the approved address:
+
+- **A public `https://` address** is written there as it is.
+- **An address on this computer** (`http://localhost` or `http://127.0.0.1`,
+  such as our adapter's `http://localhost:8765/v1`) cannot stand there. The copy
+  gets a fixed placeholder, `https://local-adapter-placeholder.invalid/v1`, as
+  the [official guide](https://github.com/google-research/ple/blob/40357c9/docs/local-models.md#settings)
+  describes. No such host can exist, so nothing can be sent to it. It is refused
+  as an address to approve or use.
+- **Any other address** is refused before anything starts.
+
+Either way every run gets exactly the approved address as `--model-base-url`,
+and that is the only model address it uses. A `google-cloud/` model must not
+have the field, so it is left out. An entry that already names the chosen model
+is not changed; its own `model_base_url` must pass the official rule.
 
 The supported IDs are listed in [`models.py`](models.py). To use one:
 
 1. Give it a block under `models` in the config: the name it answers with
    (`served_as`), its key file and its address. For an `openai-compatible/`
-   model that is the public `https://` address of its
-   [adapter](../copilot_adapter/README.md). Making one reachable that way is a
-   separate decision for the repo owner; nothing here approves or does it.
-   The model in
+   model that is the address of its [adapter](../copilot_adapter/README.md).
+   A local one is accepted and does not need to be made public. The model in
    `config.model` uses `route` instead and must not be repeated there. Old
    configs without `models` still work.
 2. The repo owner lists the exact ID and address under `models` in the
@@ -233,11 +256,10 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
 
 ## What only a live run can prove
 
-- That a run on a chosen model works end to end. Opus 5.5 through our adapter
-  cannot be started on the Gemini entry yet: the adapter listens only on its own
-  computer's loopback address, which is refused (see
-  [choosing a model](#choosing-a-model)). It first needs an approved public
-  `https://` address.
+- That a run on a chosen model works end to end. For Opus 5.5 through our
+  adapter that includes the run's container reaching the adapter on this
+  computer, which plain Linux Docker does not allow
+  ([adapter limits](../copilot_adapter/README.md)).
 - The exact name a model answers with. A wrong `served_as` gives
   `model_mismatch`, and that run still counts against the approved attempts.
 - Where the official run writes `result.json` and records the model that
@@ -250,6 +272,7 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
   offline from a fresh checkout copy.
 - That the pinned evaluator takes `--tasks-dir` and records it in
   `results.json` above the trial folder. If it does not, no run is credited.
+- That two hours are enough for this task's grader and clean-up.
 - That a timed-out run cleans up in time. It gets 180 seconds after the
   interrupt; the official runner allows itself 120.
 - Memory on Docker Desktop. Off Linux, `resources.probe` must be a command that

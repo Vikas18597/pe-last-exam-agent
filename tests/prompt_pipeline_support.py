@@ -70,9 +70,11 @@ changed = subprocess.run(["git", "log", "--format=", "--name-only", "--grep=^Pra
                          capture_output=True, text=True, check=True).stdout.split()
 # Like the official runner: the key file wins over the environment.
 keys = dict(line.split("=", 1) for line in pathlib.Path(a.env_file).read_text().split())
-address = a.model_base_url
+if a.model_base_url and not re.match("https?://[^/]", a.model_base_url):
+    sys.exit("--model-base-url is not an http(s) URL with a host")
+address = a.model_base_url or own_address
 if manifest["model_api"].startswith("google-cloud/"):
-    if address:
+    if a.model_base_url:
         sys.exit("--model-base-url is not for this provider")
     address = {**os.environ, **keys}["MODEL_PROXY_URL"]
 event = {"model_api": manifest["model_api"], "address": address, "own_address": own_address,
@@ -270,12 +272,12 @@ class Lab:
         }
         self.save()
 
-    def allow_opus(self) -> None:
+    def allow_opus(self, address: str = ADAPTER_URL) -> None:
         """Sets up and approves Opus next to the default; the entry still names the default."""
         self.config["models"] = {
-            OPUS: {"served_as": OPUS_SERVED, "env_file": "adapter.env", "model_base_url": ADAPTER_URL},
+            OPUS: {"served_as": OPUS_SERVED, "env_file": "adapter.env", "model_base_url": address},
         }
-        self.authorization["models"] = {MODEL: PROXY_URL, OPUS: ADAPTER_URL}
+        self.authorization["models"] = {MODEL: PROXY_URL, OPUS: address}
         self.save()
 
     def declare_in_entry(self, model_lines: str) -> None:

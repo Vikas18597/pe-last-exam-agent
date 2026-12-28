@@ -22,6 +22,7 @@ from tools.prompt_pipeline import controller, worker
 from tools.prompt_pipeline.config import tree_sha256
 from tools.prompt_pipeline.store import Ledger, read_json
 
+PLACEHOLDER = "https://local-adapter-placeholder.invalid/v1"
 # Everything a private copy may differ in from the pinned entry on another model.
 CHANGED = {
     "baseline": ["submission.yaml"],
@@ -360,7 +361,9 @@ class PipelineTest(unittest.TestCase):
         lab.allow_opus()
         prompt = lab.prompt("good")
         for address in (
-            "http://localhost:8765/v1", "http://adapter.invalid/v1", "https://localhost/v1", "https://10.0.0.1/v1",
+            "http://localhost:0/v1", "http://localhost:99999/v1", "http://localhost:8765/v1/chat/completions",
+            "http://localhost.adapter.invalid/v1", "http://192.168.1.5:8765/v1", "http://0.0.0.0:8765/v1",
+            "http://adapter.invalid/v1", "https://localhost/v1", "https://10.0.0.1/v1",
             "https://[::1]/v1", "https://adapter.internal/v1", "https://-adapter.invalid/v1",
             "https://adapter.invalid:0/v1", "https://adapter.invalid:/v1", "https://adapter.invalid:x/v1",
             "https://adapter.invalid/v1/chat/completions", 'https://adapter.invalid/"v1',
@@ -373,6 +376,50 @@ class PipelineTest(unittest.TestCase):
                 problems = json.loads(done.stdout)["problems"]
                 self.assertEqual([p.split(":")[0] for p in problems], ["entry"])
                 self.assertIn("model_base_url", problems[0])
+                self.assert_nothing_started(lab)
+
+    def test_an_adapter_on_this_computer_is_used_only_at_its_approved_address(self) -> None:
+        for address in ("http://localhost:8765/v1", "http://127.0.0.1:8765/v1"):
+            with self.subTest(address):
+                lab = self.lab(baseline={"served": OPUS_SERVED}, good={"score": 0.75, "served": OPUS_SERVED})
+                lab.allow_opus(address)
+                manifest = (lab.root / "entry-src" / "submission.yaml").read_bytes()
+                done = lab.run(lab.prompt("good"), "--model", OPUS)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(lab.keys(), ["baseline", "good"])
+                for call in lab.calls():
+                    self.assertEqual(call["changed"], CHANGED[call["key"]])
+                    self.assertEqual(call["address"], address)
+                    self.assertEqual(call["argv"][call["argv"].index("--model-base-url") + 1], address)
+                    self.assertEqual(call["own_address"], PLACEHOLDER)
+                self.assertEqual(lab.summary()["prompts"][0]["comparison"]["mean_delta"], 0.25)
+                self.assertEqual((lab.root / "entry-src" / "submission.yaml").read_bytes(), manifest)
+
+    def test_a_local_adapter_without_its_exact_approved_address_starts_nothing(self) -> None:
+        approved = "http://localhost:8765/v1"
+        lab = self.lab()
+        lab.allow_opus(approved)
+        prompt = lab.prompt("good")
+        for configured in (None, "http://localhost:8766/v1", "http://127.0.0.1:8765/v1", ADAPTER_URL, PLACEHOLDER):
+            with self.subTest(configured=configured):
+                lab.config["models"][OPUS]["model_base_url"] = configured
+                lab.save()
+                done = lab.run(prompt, "--model", OPUS)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertIn("authorization.models: approves this model at another address", done.stdout)
+                self.assert_nothing_started(lab)
+
+    def test_the_placeholder_is_never_a_destination_even_when_approved(self) -> None:
+        for model in (OPUS, MODEL):
+            with self.subTest(model):
+                lab = self.lab()
+                lab.allow_opus(PLACEHOLDER)
+                lab.config["route"]["model_base_url"] = lab.authorization["models"][MODEL] = PLACEHOLDER
+                lab.save()
+                done = lab.run(lab.prompt("good"), "--model", model)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                problems = json.loads(done.stdout)["problems"]
+                self.assertEqual([p.split(":")[0] for p in problems], ["route.model_base_url"])
                 self.assert_nothing_started(lab)
 
     def test_an_entry_that_already_names_an_adapter_model(self) -> None:
@@ -692,6 +739,37 @@ class PipelineTest(unittest.TestCase):
         path = lab.root / "old.jsonl"
         Ledger(path).append("access_denied", attempt="a", authorization_sha256="f" * 64)
         self.assertEqual(Ledger(path).denied_authorizations, {"f" * 64})
+
+    def test_the_example_run_limit_covers_a_full_official_run(self) -> None:
+        lab = self.lab()
+        example = json.loads((REPO_ROOT / "tools/prompt_pipeline/config.example.json").read_text(encoding="utf-8"))
+        limit = example["limits"]["run_timeout_sec"]
+
+        def reason(needed_sec: int) -> str | None:
+            launch = lab.root / f"run-{needed_sec}"
+            (launch / "raw").mkdir(parents=True)
+            request = {"attempt": "invented", "command": [], "cwd": ".", "env": {}, "timeout_sec": limit}
+            (launch / "request.json").write_text(json.dumps(request), encoding="utf-8")
+
+            class Child:
+                pid, returncode = 4321, 0
+
+                def wait(self, timeout: float) -> int:
+                    if needed_sec > timeout:
+                        raise subprocess.TimeoutExpired("official run", timeout)
+                    return 0
+
+            with mock.patch.object(worker.subprocess, "Popen", return_value=Child()), \
+                    mock.patch.object(worker, "_stop_tree"), mock.patch.object(worker, "OsLock"):
+                self.assertEqual(worker.main(launch), 0)
+            return read_json(launch / "exit.json")["reason"]
+
+        # The official limits: 6 h for the agent and 1 h for building. Then 2 h to grade and clean up.
+        agent, build, rest = 21600, 3600, 7200
+        self.assertIsNone(reason(agent))
+        self.assertIsNone(reason(agent + build))
+        self.assertIsNone(reason(agent + build + rest))
+        self.assertEqual(reason(agent + build + rest + 1), "timeout")
 
     def test_a_timeout_leaves_the_official_clean_up_its_two_minutes(self) -> None:
         def stop(cleanup_sec: int) -> list[str]:

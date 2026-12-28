@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-28 (prompt pipeline review fixes).**
+**Last updated: 2026-12-28 (prompt pipeline: local adapter and run limit).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -72,9 +72,8 @@ Issues; each work item below becomes one Issue when it starts.
   a whole batch on another supported and approved model. Every run is tied to
   the approved task folder and model address. It is proven
   offline with invented data. A live run still waits on [readiness](readiness.md).
-  Opus 5.5 through our adapter also needs an approved public `https://`
-  address, because the official runner refuses a loopback one in
-  `submission.yaml`.
+  Opus 5.5 can use our adapter at its approved local address; the adapter does
+  not need to be public.
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
   fixed allowance and never runs a tool call from a cut reply. Within a
@@ -355,6 +354,12 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
+  now accepts our adapter's local address. The private copy then holds a fixed
+  placeholder that leads nowhere, and every run is given only the approved
+  address. The example run limit went from 4 to 9 hours, because the official
+  agent limit alone is 6. Real run, attempt and spending limits did not change.
+  Offline change; no evaluation was run.
 - 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
   now writes the approved model address into each private copy that needs it,
   because the official runner requires it there. An address that runner would

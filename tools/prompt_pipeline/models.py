@@ -27,6 +27,10 @@ SUPPORTED = (
 MODEL_LINE = re.compile(r"^model_api:[ \t]*(\S+)\s*$", re.MULTILINE)
 ADDRESS_LINE = re.compile(r"^model_base_url:[ \t]*([\"']?)(https?://[^\s\"'\\#]+)\1[ \t]*$\n?", re.MULTILINE)
 PUBLIC_HOST = re.compile(r"(?=.{1,253}$)(?:(?!-)[a-z0-9-]{1,63}(?<!-)\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+LOCAL_HOSTS = ("localhost", "127.0.0.1")
+# Fills the manifest's required field when the approved address is on this computer.
+# `.invalid` names never resolve (RFC 6761), so no request can reach it.
+PLACEHOLDER_ADDRESS = "https://local-adapter-placeholder.invalid/v1"
 # The adapter refuses a conversation whose earlier messages were rewritten.
 ELISION_ON = re.compile(r"^\s+HARNESS_OVERFLOW_ELISION:\s*[\"']?true\b", re.MULTILINE)
 
@@ -41,29 +45,44 @@ def with_model(manifest: str, model: str, address: str) -> str:
     """The manifest for a run on `model`; the same one when it already names it.
 
     Only the model line and `model_base_url` differ. The official runner requires
-    that address for an adapter model and refuses it for a `google-cloud/` one.
+    that field for an adapter model and refuses it for a `google-cloud/` one. It
+    also refuses a local address there, so the field then holds a placeholder. The
+    run itself always goes to `--model-base-url`, the approved address.
     """
     if declared_model(manifest) == model:
         return manifest
-    value = f'{model}\nmodel_base_url: "{address}"' if model.startswith(ADAPTER) else model
+    field = PLACEHOLDER_ADDRESS if _local_address(address) else address
+    value = f'{model}\nmodel_base_url: "{field}"' if model.startswith(ADAPTER) else model
     return MODEL_LINE.sub(lambda m: m.group(0).replace(m.group(1), value), ADDRESS_LINE.sub("", manifest))
 
 
-def _public_address(url: str) -> bool:
-    """The rule for `model_base_url` in the official `kit/models.py`."""
+def _host(url: str, scheme: str) -> str:
+    """The host of a usable base address with this scheme, or nothing."""
     try:
         parts = urlsplit(url)
         port = parts.port
     except ValueError:
-        return False
-    host = parts.hostname or ""
-    return (
-        url.isascii() and url.isprintable() and parts.scheme == "https"
+        return ""
+    usable = (
+        url.isascii() and url.isprintable() and parts.scheme == scheme
         and not {"@", "?"} & set(url) and port != 0 and not parts.netloc.endswith(":")
-        and PUBLIC_HOST.fullmatch(host) is not None
-        and not host.endswith((".local", ".internal", ".localhost"))
         and not parts.path.rstrip("/").endswith("/chat/completions")
     )
+    return parts.hostname or "" if usable else ""
+
+
+def _local_address(url: str) -> bool:
+    return _host(url, "http") in LOCAL_HOSTS
+
+
+def _public_address(url: str) -> bool:
+    """The rule for `model_base_url` in the official `kit/models.py`."""
+    host = _host(url, "https")
+    return PUBLIC_HOST.fullmatch(host) is not None and not host.endswith((".local", ".internal", ".localhost"))
+
+
+def is_placeholder(url: str) -> bool:
+    return urlsplit(url).hostname == urlsplit(PLACEHOLDER_ADDRESS).hostname
 
 
 def address_accepted(manifest: str, model: str) -> bool:

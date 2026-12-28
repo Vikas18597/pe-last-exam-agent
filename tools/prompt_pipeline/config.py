@@ -22,7 +22,7 @@ from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
 from .models import (
-    ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, select, with_model,
+    ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, is_placeholder, select, with_model,
 )
 from .proof import RULE_WEIGHTS
 
@@ -370,7 +370,8 @@ def _check_entry(raw: dict[str, Any], repo: Path, chosen: bool, problems: list[s
     elif not address_accepted(with_model(manifest, wanted, raw["route"]["model_base_url"] or ""), wanted):
         problems.append(
             f"entry: the official runner would refuse the model_base_url in {MANIFEST_PATH}; {ADAPTER} models "
-            f"need https on a public DNS name there, {PROXIED} models need none"
+            f"need https on a public DNS name there, or an approved address at http://localhost or http://127.0.0.1; "
+            f"{PROXIED} models need none"
         )
     if wanted.startswith(ADAPTER) and ELISION_ON.search(manifest):
         problems.append("entry: turns on HARNESS_OVERFLOW_ELISION, which the adapter refuses")
@@ -504,6 +505,8 @@ def load_settings(config_path: Path, problems: list[str], model: str | None = No
         problems.append("route.model_base_url: the exact address of the model is required")
     elif urlsplit(url).scheme not in ("http", "https") or re.search(r"[@?#$\s]", url):
         problems.append("route.model_base_url: must be a plain http(s) URL without credentials")
+    elif is_placeholder(url):
+        problems.append("route.model_base_url: is only a placeholder; name the real address of the model")
     elif env_file and resolve(env_file).is_file() and not _keeps_address(raw["model"]["id"], resolve(env_file), url):
         problems.append(f"route.env_file: may set {PROXY_VARIABLE} only to route.model_base_url, on one plain line")
     if any(SECRET_NAME.search(name) for name in raw["scorer"]["env"]):

@@ -765,6 +765,11 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
   flag only replaces the field: `submission.yaml` is checked first and must
   still hold a valid `model_base_url`
   ([local models](https://github.com/google-research/ple/blob/40357c9/docs/local-models.md#settings)).
+- One run can take much longer than the agent's 6 hours: building task images
+  may take another hour
+  ([`eval/run.py`](https://github.com/google-research/ple/blob/40357c9/eval/run.py)),
+  and the kit assumes a trial ends within 2 hours after the agent limit
+  ([`kit/stack.py`](https://github.com/google-research/ple/blob/40357c9/kit/stack.py)).
 - The kit specifies OpenAI Chat Completions with tool calls in both streamed
   and non-streamed modes. The [local adapter](../tools/copilot_adapter/README.md)
   only covers the non-streamed requests used by our packaged agent.

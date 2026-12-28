@@ -15,7 +15,7 @@
     "openai-compatible/claude-opus-5.5": {
       "served_as": "claude-opus-5.5",
       "env_file": "<file-with-adapter-key.env>",
-      "model_base_url": "<approved-public-https-address-of-the-adapter>"
+      "model_base_url": "<approved-address-of-the-adapter>"
     }
   },
   "task": {
@@ -68,7 +68,7 @@
   "repeats": 1,
   "limits": {
     "max_active": 2,
-    "run_timeout_sec": 14400,
+    "run_timeout_sec": 32400,
     "batch_wall_sec": 172800,
     "admission_wait_sec": 3600,
     "lock_wait_sec": 60,
