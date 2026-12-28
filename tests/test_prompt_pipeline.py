@@ -20,6 +20,7 @@ from tests.prompt_pipeline_support import (
 )
 from tools.prompt_pipeline import controller, worker
 from tools.prompt_pipeline.config import tree_sha256
+from tools.prompt_pipeline.grade import grade
 from tools.prompt_pipeline.store import Ledger, read_json
 
 PLACEHOLDER = "https://local-adapter-placeholder.invalid/v1"
@@ -1016,6 +1017,64 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual((row["attempts"][0]["outcome"], row["attempts"][0]["score"]), (outcome, None))
                 self.assertEqual((row["mean_score"], row["comparison"]["status"]), (None, "withheld"))
         self.assertEqual(summary["totals"]["scores_verified"], 1)
+
+    def test_an_unreadable_failed_solver_never_stops_the_other_prompts(self) -> None:
+        cases = {
+            "nothing-left": ({"score": 0.0, "no_deliverable": True, "totals_only": True}, "components_missing"),
+            "out-of-time": ({"score": 0.0, "exception": "AgentTimeoutError", "value": "none"}, "components_malformed"),
+        }
+        for name, (behavior, reason) in cases.items():
+            with self.subTest(name, first="baseline"):
+                lab = self.lab(baseline=behavior)
+                lab.config["limits"]["max_active"] = 1
+                lab.save()
+                prompts = lab.prompt("a"), lab.prompt("b")
+                self.assertEqual(lab.run(*prompts).returncode, 1)
+                summary = lab.summary()
+                self.assertEqual((lab.calls()[0]["key"], lab.keys()), ("baseline", ["a", "b", "baseline"]))
+                self.assertIsNone(summary["stop_reason"])
+                attempt = summary["baseline"]["attempts"][0]
+                self.assertEqual((attempt["score"], attempt["score_check"]["reason"]), (None, reason))
+                self.assertEqual([p["mean_score"] for p in summary["prompts"]], [0.5, 0.5])
+                for row in summary["prompts"]:
+                    self.assertEqual(row["comparison"]["status"], "withheld")
+                    self.assertIn("baseline_score_unverified", row["comparison"]["reasons"])
+                self.assertEqual(lab.run(*prompts).returncode, 1)
+                self.assertEqual(len(lab.calls()), 3)
+
+            with self.subTest(name, first="a prompt"):
+                lab = self.lab(baseline={"hold": True}, empty=behavior)
+                lab.hold()
+                front = lab.start(lab.prompt("empty"), lab.prompt("later"))
+                wait_for(lambda: "later" in lab.keys())
+                lab.let_go()
+                self.assertEqual(front.wait(300), 1)
+                summary = lab.summary()
+                self.assertIsNone(summary["stop_reason"])
+                self.assertEqual([p["mean_score"] for p in summary["prompts"]], [None, 0.5])
+                self.assertEqual({p["comparison"]["status"] for p in summary["prompts"]}, {"withheld"})
+
+    def test_an_unreadable_healthy_run_still_stops_after_an_empty_one(self) -> None:
+        lab = self.lab(baseline={"score": 0.0, "no_deliverable": True, "totals_only": True}, a={"totals_only": True})
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        self.assertEqual(lab.run(lab.prompt("a"), lab.prompt("later")).returncode, 1)
+        summary = lab.summary()
+        self.assertEqual((summary["stop_reason"], lab.keys()), ("components_missing", ["a", "baseline"]))
+        self.assertEqual(summary["prompts"][1]["attempts"][0]["outcome"], "not_submitted")
+
+    def test_an_artifact_check_that_could_not_run_is_not_a_rejection(self) -> None:
+        lab = self.lab(baseline={"score": 0.0, "no_deliverable": True})
+        self.assertEqual(lab.run(lab.prompt("good")).returncode, 0)
+        attempt = lab.summary()["baseline"]["attempts"][0]
+        self.assertIs(attempt["artifacts_accepted"], False)
+        launch = lab.state / "attempts" / attempt["attempt"] / "1"
+        request = read_json(launch / "request.json")
+        request["artifact_check"] = [str(lab.root / "no-such-program")]
+        finish = read_json(launch / "exit.json")
+        binding = read_json(lab.state / "proof" / attempt["attempt"] / "1" / "manifest.json")
+        again = grade(lab.state, launch, binding, request, finish)
+        self.assertEqual((again["outcome"], again["artifacts_accepted"]), ("complete", None))
 
     def test_a_measured_failure_that_lost_access_or_does_not_add_up_stops_the_batch(self) -> None:
         cases = {

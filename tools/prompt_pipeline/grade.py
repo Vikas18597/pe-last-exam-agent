@@ -50,7 +50,8 @@ def _denied(launch: Path, results: list[Path]) -> bool:
     return False
 
 
-def _artifacts_accepted(work: Path, request: dict[str, Any]) -> bool:
+def _artifacts_accepted(work: Path, request: dict[str, Any]) -> bool | None:
+    """The official answer, or None when the check itself could not be run."""
     try:
         return subprocess.run(
             request["artifact_check"], cwd=request["cwd"], env={**os.environ, **request["env"]},
@@ -58,7 +59,7 @@ def _artifacts_accepted(work: Path, request: dict[str, Any]) -> bool:
             timeout=900, check=False,
         ).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return None
 
 
 def _official_record(result: Path, work: Path) -> tuple[Path, dict[str, Any]]:

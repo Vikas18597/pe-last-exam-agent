@@ -378,6 +378,10 @@ class Controller:
 
     # The batch
 
+    def _solver_fell_short(self, attempt: dict[str, Any]) -> bool:
+        evidence = self._evidence(attempt) or {}
+        return evidence.get("solver_failed") is True or evidence.get("artifacts_accepted") is False
+
     def _why_stop(self) -> str | None:
         finished = [a for a in self._mine() if a["state"] == "finished"]
         halting = sorted(HALTING.intersection(a["outcome"] for a in finished))
@@ -385,7 +389,9 @@ class Controller:
         reasons = {check.get("reason") for check in checks}
         halting += sorted(proof.HALTING & reasons)
         if not any(check.get("status") == VERIFIED for check in checks):
-            halting += sorted(proof.UNREADABLE & reasons)
+            halting += sorted(proof.UNREADABLE.intersection(
+                a["score_check"]["reason"] for a in finished if a["score_check"] and not self._solver_fell_short(a)
+            ))
         if halting:
             return halting[0]
         if self.settings.authorization_sha256 in self.ledger.denied_authorizations:

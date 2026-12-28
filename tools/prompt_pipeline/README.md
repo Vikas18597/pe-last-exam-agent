@@ -246,8 +246,11 @@ result. **Run it before shutting down or deleting a machine**, and keep
 One failed run does not cancel the others. New runs stop only for a cause they
 all share: lost access, the wrong model, a changed or unconfirmed input, a key
 file that now names another address (`route_changed`), a result that could not
-be saved, a score that does not add up, no readable score at all so far,
-an expired approval, the `STOP` file, or a time, memory or disk limit.
+be saved, a score that does not add up, an unreadable score while none is
+verified yet, an expired approval, the `STOP` file, or a time, memory or disk
+limit. An unreadable score does not stop the batch when that run shows
+`solver_failed: true` or `artifacts_accepted: false`, because it says nothing
+about `score_map`.
 
 A prompt is compared with the baseline only when **every** run in the batch is
 complete, every score is verified and each pair has the same settings.
@@ -259,8 +262,8 @@ to grade also keeps its real score, zero or not. This follows the
 [official runner](https://github.com/google-research/ple/blob/40357c9/eval/run.py),
 which measures such runs and exits with 1 when the artifacts cannot be used.
 The attempt then shows `solver_failed` or `artifacts_accepted: false` next to
-the score. The score must still be rebuilt from its items. These are never a
-score:
+the score. `artifacts_accepted: null` means that check could not be run. The
+score must still be rebuilt from its items. These are never a score:
 
 | Outcome | Meaning |
 |---|---|
@@ -293,7 +296,8 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
   `results.json` above the trial folder. If it does not, no run is credited.
 - That two hours are enough for this task's grader and clean-up.
 - That the grader still saves every item when the solver left nothing. If it
-  does not, that score stays unverified and the comparison is withheld.
+  does not, that score stays unverified and the comparison is withheld, but the
+  other prompts still run.
 - That a timed-out run cleans up in time. It gets 180 seconds after the
   interrupt; the official runner allows itself 120.
 - Memory on Docker Desktop. Off Linux, `resources.probe` must be a command that

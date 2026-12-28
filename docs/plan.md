@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-28 (prompt pipeline: scores of failed solvers).**
+**Last updated: 2026-12-28 (prompt pipeline: a failed solver no longer stops a batch).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -354,6 +354,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: in the [prompt pipeline](../tools/prompt_pipeline/README.md#results),
+  a run whose solver failed or left nothing usable no longer stops the other
+  prompts when its score cannot be read. Its score stays unverified and the
+  comparison is withheld. An unreadable score from a healthy run still stops new
+  runs while no score is verified. Offline change; no evaluation was run.
 - 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#results)
   now keeps the real score of a run whose solver failed or left nothing to
   grade, as the official runner does. It needs the official record that the run

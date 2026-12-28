@@ -52,8 +52,9 @@ NEXT_STEP = {
 }
 # Every later run would hit these too, so nothing more is submitted.
 HALTING = frozenset({"evidence_not_saved", "score_mismatch", "records_disagree"})
-# One run may lack an item. While no score at all can be read, though, the score
-# map is probably wrong, and more runs would be spent before anyone noticed.
+# While no score at all can be read, the score map is probably wrong, and more runs
+# would be spent before anyone noticed. A run whose solver failed or left nothing
+# usable says nothing about the map, so the controller does not count it here.
 UNREADABLE = frozenset({"components_missing", "components_malformed"})
 
 
