@@ -43,6 +43,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("prompts", nargs="*", help="prompt files, folders of .txt/.md files, or .json lists")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument(
+        "--model", metavar="ID",
+        help="run the whole batch, baseline included, on this supported and approved model; "
+        "without it, on the model the pinned entry declares",
+    )
+    parser.add_argument(
         "--repeat-label", default="", metavar="NAME",
         help="run a finished batch again on purpose; without it the same command resumes and starts nothing twice",
     )
@@ -52,6 +57,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="prove every saved score again from the kept files alone, start nothing and exit",
     )
     args = parser.parse_args(argv)
+    if args.model is not None and (args.digest or args.audit):
+        parser.error("--model only applies to a batch; --audit already covers every model")
     if args.digest:
         try:
             print(tree_sha256(args.digest))
@@ -66,7 +73,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return code
 
     problems: list[str] = []
-    settings = load_settings(args.config, problems)
+    settings = load_settings(args.config, problems, args.model)
     prompts = load_prompts(args.prompts, settings.linter if settings else None, problems)
     if problems or settings is None:
         if settings:
@@ -80,6 +87,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         {
             "config": str(args.config.resolve()),
             "label": args.repeat_label,
+            "model": args.model,
             "prompts": [{"name": p.name, "prompt": p.data.decode("utf-8")} for p in prompts],
         },
     )

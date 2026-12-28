@@ -11,6 +11,13 @@
     "served_as": "gemini-4-neon",
     "reasoning_effort": "high"
   },
+  "models": {
+    "openai-compatible/claude-opus-5.5": {
+      "served_as": "claude-opus-5.5",
+      "env_file": "<file-with-adapter-key.env>",
+      "model_base_url": "http://localhost:8765/v1"
+    }
+  },
   "task": {
     "id": "<task-id>",
     "grading": "checks",

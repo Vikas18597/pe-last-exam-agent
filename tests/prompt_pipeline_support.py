@@ -26,6 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TASK = "invented-bracket-task"
 HOLDOUT = "invented-holdout-task"
 MODEL = "google-cloud/gemini-4-neon"
+OPUS = "openai-compatible/claude-opus-5.5"
+OPUS_SERVED = "claude-opus-5.5"
+ADAPTER_URL = "http://localhost:8765/v1"
 # /tmp can be memory-only on Linux, which the pipeline refuses for its state.
 DISK = "/var/tmp" if os.path.isdir("/var/tmp") else None
 FROZEN_PROMPT = REPO_ROOT / "harness" / "prompts" / "system_baseline.txt"
@@ -33,7 +36,7 @@ FROZEN_PROMPT = REPO_ROOT / "harness" / "prompts" / "system_baseline.txt"
 # Plays google-research/ple's eval/run.py. What it does is set by the packaged
 # prompt: the text after "FIXTURE:" is looked up in behavior.json.
 FAKE_RUN = '''
-import argparse, hashlib, json, os, pathlib, re, sys, time, uuid
+import argparse, hashlib, json, os, pathlib, re, subprocess, sys, time, uuid
 p = argparse.ArgumentParser()
 p.add_argument("entry", type=pathlib.Path)
 for flag in ("--tasks", "--trials", "--attempts", "--env-file", "--model-base-url"):
@@ -47,7 +50,13 @@ key = key.group(1).decode() if key else "baseline"
 do = {"score": 0.5, "seconds": 0.3, **json.loads((world / "behavior.json").read_text()).get(key, {})}
 trial = f"{a.tasks}__{uuid.uuid4().hex[:7].upper()}"
 name = trial.lower() + "__env-main-1"
-event = {"key": key, "trial": trial, "pid": os.getpid(), "pinned": pin, "argv": sys.argv[2:],
+manifest = (a.entry / "submission.yaml").read_text(encoding="utf-8")
+def declared(name):
+    return re.findall(rf'^ *{name}: *"?([^"\\s]+)', manifest, re.M)[0]
+changed = subprocess.run(["git", "log", "--format=", "--name-only", "--grep=^Practice "], cwd=a.entry,
+                         capture_output=True, text=True, check=True).stdout.split()
+event = {"model_api": declared("model_api"), "effort": declared("REASONING_EFFORT"), "changed": sorted(changed),
+         "key": key, "trial": trial, "pid": os.getpid(), "pinned": pin, "argv": sys.argv[2:],
          "stdin": sys.stdin.read(), "offline": os.environ.get("HF_HUB_OFFLINE")}
 def log(kind):
     (world / "calls" / f"{time.time_ns()}-{kind}-{trial}.json").write_text(
@@ -187,6 +196,7 @@ class Lab:
         )
         self._write("index.json", index)
         self._write("route.env", {})
+        self._write("adapter.env", {})
         self.config = {
             "evidence": evidence,
             "authorization": "authorization.json",
@@ -230,6 +240,14 @@ class Lab:
             "max_attempts": 50, "max_credits": 50, "meter": "invented-meter",
             "gates": {g: "confirmed" for g in ("data-permission", "runtime-location", "model-access-budget")},
         }
+        self.save()
+
+    def allow_opus(self) -> None:
+        """Sets up and approves Opus next to the default; the entry still names the default."""
+        self.config["models"] = {
+            OPUS: {"served_as": OPUS_SERVED, "env_file": "adapter.env", "model_base_url": ADAPTER_URL},
+        }
+        self.authorization["models"] = [MODEL, OPUS]
         self.save()
 
     def drop_scoring_rule(self) -> None:

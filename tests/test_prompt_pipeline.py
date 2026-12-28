@@ -13,8 +13,16 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from tests.prompt_pipeline_support import FROZEN_PROMPT, HOLDOUT, REPO_ROOT, Lab, wait_for
+from tests.prompt_pipeline_support import (
+    ADAPTER_URL, FROZEN_PROMPT, HOLDOUT, MODEL, OPUS, OPUS_SERVED, REPO_ROOT, Lab, wait_for,
+)
 from tools.prompt_pipeline.store import read_json
+
+# Everything a private copy may differ in from the pinned entry on another model.
+CHANGED = {
+    "baseline": ["submission.yaml"],
+    "good": ["harness/agent.py", "harness/prompts/system_baseline.txt", "submission.yaml"],
+}
 
 
 def kill(pid: int) -> None:
@@ -168,6 +176,112 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("pretend", done.stdout)
         self.assert_nothing_started(lab)
 
+    # One model for the whole batch, chosen on the command line
+
+    def test_the_chosen_model_runs_the_control_and_the_challenger(self) -> None:
+        lab = self.lab(**{"baseline": {"served": OPUS_SERVED}, "good": {"score": 0.75, "served": OPUS_SERVED}})
+        lab.allow_opus()
+        manifest = (lab.root / "entry-src" / "submission.yaml").read_bytes()
+        prompt = lab.prompt("good")
+        done = lab.run(prompt, "--model", OPUS)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(
+            {(c["key"], c["model_api"], c["pinned"], c["effort"]) for c in lab.calls()},
+            {("baseline", OPUS, True, "high"), ("good", OPUS, True, "high")},
+        )
+        for call in lab.calls():
+            self.assertEqual(call["changed"], CHANGED[call["key"]])
+            self.assertEqual(call["argv"][call["argv"].index("--model-base-url") + 1], ADAPTER_URL)
+            self.assertTrue(call["argv"][call["argv"].index("--env-file") + 1].endswith("adapter.env"))
+        summary = lab.summary()
+        self.assertEqual(summary["model"], OPUS)
+        self.assertEqual(summary["prompts"][0]["comparison"]["mean_delta"], 0.25)
+        self.assertEqual({row["model"] for row in lab.audit()[1]["attempts"]}, {OPUS_SERVED})
+        self.assertEqual((lab.root / "entry-src" / "submission.yaml").read_bytes(), manifest)
+
+        self.assertEqual(lab.run(prompt, "--model", OPUS).returncode, 0)
+        self.assertEqual((len(lab.calls()), lab.summary()), (2, summary))
+
+    def test_a_model_that_cannot_run_as_asked_is_refused_before_anything_starts(self) -> None:
+        lab = self.lab()
+        lab.allow_opus()
+        prompt = lab.prompt("good")
+        opus = lab.config["models"][OPUS]
+        direct = "google-cloud/claude-opus-5-5"
+        newer = "openai-compatible/claude-opus-5.6"
+        cases = [
+            ("unknown", "google-cloud/invented-9", {}, {}, "--model: not supported"),
+            ("empty", "", {}, {}, "--model: not supported"),
+            ("set up and approved but unsupported", newer,
+             {"models": {newer: {**opus, "served_as": "claude-opus-5.6"}}}, {"models": [newer]}, "--model: not supported"),
+            ("not approved", OPUS, {}, {"models": [MODEL]}, "authorization.models"),
+            ("not set up", direct, {}, {"models": [direct]}, "config.models: has no settings"),
+            ("no adapter address", OPUS, {"models": {OPUS: {**opus, "model_base_url": None}}}, {}, "route.model_base_url"),
+            ("would accept another model", OPUS,
+             {"models": {OPUS: {**opus, "served_as": "gemini-4-neon"}}}, {}, "model.served_as"),
+            ("other effort", OPUS, {"model": {**lab.config["model"], "reasoning_effort": "low"}}, {},
+             "model.reasoning_effort"),
+            ("set up twice", OPUS, {"models": {MODEL: opus}}, {}, "config.models: repeats"),
+            ("bad table", OPUS, {"models": []}, {}, "config.models: must be"),
+            ("mismatch without a choice", None,
+             {"model": {"id": OPUS, "served_as": OPUS_SERVED, "reasoning_effort": "high"}, "models": {}}, {}, "model.id"),
+        ]
+        config, authorization = lab.config, lab.authorization
+        for name, model, settings, approval, expected in cases:
+            with self.subTest(name):
+                lab.config, lab.authorization = {**config, **settings}, {**authorization, **approval}
+                lab.save()
+                done = lab.run(prompt, *([] if model is None else ["--model", model]))
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertIn(expected, done.stdout)
+                self.assert_nothing_started(lab)
+
+    def test_another_model_answering_stops_the_batch_and_is_not_compared(self) -> None:
+        lab = self.lab(first={"served": "gemini-4-neon", "score": 1.0}, baseline={"served": OPUS_SERVED})
+        lab.allow_opus()
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        self.assertEqual(lab.run(lab.prompt("first"), lab.prompt("later"), "--model", OPUS).returncode, 1)
+        summary = lab.summary()
+        self.assertEqual(summary["prompts"][0]["attempts"][0]["outcome"], "model_mismatch")
+        self.assertEqual(summary["prompts"][1]["attempts"][0]["outcome"], "not_submitted")
+        self.assertEqual({p["comparison"]["status"] for p in summary["prompts"]}, {"withheld"})
+        self.assertNotIn("later", lab.keys())
+
+    def test_models_never_share_runs(self) -> None:
+        lab = self.lab(good={"score": 0.75})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        default = lab.summary()
+        lab.allow_opus()
+        lab.set_behavior(baseline={"served": OPUS_SERVED}, good={"served": OPUS_SERVED})
+        self.assertEqual(lab.run(prompt, "--model", OPUS).returncode, 0)
+        self.assertEqual([c["model_api"] for c in lab.calls()], [MODEL] * 2 + [OPUS] * 2)
+        self.assertEqual({c["changed"] == [] for c in lab.calls()[:2]}, {True, False})
+        other = lab.summary()
+        attempts = [{a["attempt"] for row in (s["baseline"], *s["prompts"]) for a in row["attempts"]}
+                    for s in (default, other)]
+        self.assertFalse(attempts[0] & attempts[1])
+
+        # Naming the default is the same batch as not naming it.
+        self.assertEqual(lab.run(prompt, "--model", MODEL).returncode, 0)
+        self.assertEqual((len(lab.calls()), lab.summary()), (4, default))
+
+    def test_recovery_on_the_chosen_model_does_not_grade_again(self) -> None:
+        lab = self.lab(a={"served": OPUS_SERVED}, baseline={"served": OPUS_SERVED})
+        lab.config["model"] = {"id": OPUS, "served_as": OPUS_SERVED, "reasoning_effort": "high"}
+        lab.config["route"] = {"env_file": "adapter.env", "model_base_url": ADAPTER_URL}
+        lab.authorization["models"] = [OPUS]
+        lab.save()
+        prompt = lab.prompt("a")
+        self.crash(lab, "saved", prompt, model=OPUS)
+        kept = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in lab.state.glob("proof/*/1/**/*") if p.is_file()}
+        self.assertTrue(kept)
+        self.assertEqual(lab.run(prompt, "--model", OPUS).returncode, 0)
+        self.assertEqual(lab.keys(), ["a", "baseline"])
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in kept}, kept)
+        self.assertEqual(lab.summary()["totals"]["scores_verified"], 2)
+
     # Restart and concurrency
 
     def test_rerun_starts_nothing_and_a_label_repeats_on_purpose(self) -> None:
@@ -216,7 +330,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(lab.keys(), ["a", "b", "baseline", "c"])
         self.assertLessEqual(lab.peak(), 2)
 
-    def crash(self, lab: Lab, when: str, *prompts: str) -> None:
+    def crash(self, lab: Lab, when: str, *prompts: str, model: str | None = None) -> None:
         """Ends the runner hard at one exact point of the first submission or result."""
         code = textwrap.dedent("""
             import os, subprocess, sys
@@ -226,7 +340,7 @@ class PipelineTest(unittest.TestCase):
                 "import os, pathlib, sys; from tools.prompt_pipeline import worker; "
                 "worker.subprocess.Popen = lambda *a, **k: os._exit(9); worker.main(pathlib.Path(sys.argv[1]))"
             )
-            when, path, *sources = sys.argv[1:]
+            when, path, model, *sources = sys.argv[1:]
             real = controller.start_detached
             def start(*args):
                 if when == "before":
@@ -244,13 +358,13 @@ class PipelineTest(unittest.TestCase):
             else:
                 controller.start_detached = start
             problems = []
-            settings = config.load_settings(Path(path), problems)
+            settings = config.load_settings(Path(path), problems, model or None)
             prompts = config.load_prompts(sources, settings.linter, problems)
             assert not problems, problems
             controller.Controller(settings, prompts).run()
         """)
         done = subprocess.run(
-            [sys.executable, "-c", code, when, str(lab.root / "config.json"), *prompts],
+            [sys.executable, "-c", code, when, str(lab.root / "config.json"), model or "", *prompts],
             cwd=REPO_ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False,
         )
         self.assertEqual(done.returncode, 9, done.stderr)

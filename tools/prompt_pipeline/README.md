@@ -59,19 +59,51 @@ machine, so check that yourself.
 Keep keys in the file named by `route.env_file`. The pipeline passes on its
 path and never reads or copies it.
 
-The model and effort must equal the ones in the pinned entry's
-`submission.yaml`. The pipeline refuses a mismatch; it does not switch models.
+Without `--model`, the model and effort must equal the ones in the pinned
+entry's `submission.yaml`. See [choosing a model](#choosing-a-model) to run
+another one.
 
 If anything is missing, the command lists **every** problem at once, starts
 nothing and exits with 2.
+
+## Choosing a model
+
+```sh
+python -m tools.prompt_pipeline prompts/ --model openai-compatible/claude-opus-5.5
+```
+
+The whole batch, frozen prompt included, then runs on that model. No separate
+entry revision is needed: the model line is changed in each run's private copy
+only. `submission.yaml` in the repo stays as it is.
+
+The supported IDs are listed in [`models.py`](models.py). To use one:
+
+1. Give it a block under `models` in the config: the name it answers with
+   (`served_as`), its key file and, for an `openai-compatible/` model, the
+   address of its [adapter](../copilot_adapter/README.md). The model in
+   `config.model` uses `route` instead and must not be repeated there. Old
+   configs without `models` still work.
+2. The repo owner lists the exact ID under `models` in the authorization.
+
+The command refuses, before any run starts, a model that is unsupported, not
+approved or not set up, or whose `served_as` names a different model. It never
+falls back to another one. The effort stays the one the pinned entry declares;
+a model that would not keep it is refused.
+
+If another model answers, the outcome is `model_mismatch`: new runs stop and
+nothing is compared.
+
+Each model has its own runs, so results are never mixed. **Use the same
+`--model` when you restart.** Without it, the command means the default
+model's batch.
 
 ## What it does
 
 1. Checks the whole batch, including that no prompt contains task text.
 2. Plans every attempt: `repeats` per prompt, plus the frozen prompt as the
    baseline.
-3. For each attempt, makes a private copy of the entry with only the prompt
-   and its hash pin changed. The real `harness/` files are never touched.
+3. For each attempt, makes a private copy of the entry with only the prompt,
+   its hash pin and any chosen model changed. The real `harness/` files are never touched.
 4. Starts at most `limits.max_active` runs (never more than 2) and only when
    memory allows and no other task containers are running. The rest wait.
 5. When a run ends, copies the official result and grader files to
@@ -165,6 +197,11 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
 
 ## What only a live run can prove
 
+- That a run on a chosen model works end to end. The adapter listens only on
+  its own computer's loopback address, which containers on plain Linux Docker
+  cannot reach.
+- The exact name a model answers with. A wrong `served_as` gives
+  `model_mismatch`, and that run still counts against the approved attempts.
 - Where the official run writes `result.json` and records the model that
   answered. Set `scorer.result_glob` and `scorer.served_models_pointer` from a
   real result. Wrong values give a failure, not a score.

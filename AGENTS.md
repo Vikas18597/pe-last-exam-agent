@@ -153,7 +153,7 @@ Practice runs for one or many prompts (needs an approved local config; read
 its [README](tools/prompt_pipeline/README.md) first):
 
 ```sh
-python -m tools.prompt_pipeline PROMPTS...
+python -m tools.prompt_pipeline PROMPTS... [--model ID]    # restart with the same --model
 python -m tools.prompt_pipeline --audit    # prove saved scores again; run before deleting a machine
 ```
 

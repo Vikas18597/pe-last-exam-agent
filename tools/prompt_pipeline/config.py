@@ -20,12 +20,14 @@ from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
+from .models import ADAPTER, ELISION_ON, declared_model, select
 from .proof import RULE_WEIGHTS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "runs" / "prompt_pipeline" / "config.json"
 PROMPT_PATH = "harness/prompts/system_baseline.txt"
 PIN_PATH = "harness/agent.py"
+MANIFEST_PATH = "submission.yaml"
 OFFICIAL_REPO = "google-research/ple"
 PRACTICE = "practice"
 FIXTURE = "offline-fixture"
@@ -102,6 +104,10 @@ SCORE_MAP_SHAPE: dict[str, Any] = {
     "naive_objective": _or_null(_pointer),
 }
 
+ROUTE_SHAPE: dict[str, Any] = {"env_file": _or_null(_text), "model_base_url": _or_null(_text)}
+# One entry of the optional `models` table: what `--model` may choose from.
+OTHER_MODEL_SHAPE: dict[str, Any] = {"served_as": _text, **ROUTE_SHAPE}
+
 CONFIG_SHAPE: dict[str, Any] = {
     "evidence": lambda v: v in (PRACTICE, FIXTURE),
     "authorization": _text,
@@ -123,7 +129,7 @@ CONFIG_SHAPE: dict[str, Any] = {
         "result_glob": _text, "served_models_pointer": _pointer,
         "score_map": SCORE_MAP_SHAPE,
     },
-    "route": {"env_file": _or_null(_text), "model_base_url": _or_null(_text)},
+    "route": ROUTE_SHAPE,
     "repeats": _whole(1, 100),
     "limits": {
         "max_active": _whole(1, MAX_ACTIVE_CEILING), "run_timeout_sec": _whole(1),
@@ -285,26 +291,30 @@ def _check_authorization(raw: dict[str, Any], auth: dict[str, Any], problems: li
     if raw["task"]["id"] not in auth["task_ids"]:
         problems.append("authorization.task_ids: does not cover the configured task")
     if raw["model"]["id"] not in auth["models"]:
-        problems.append("authorization.models: does not cover the configured model")
+        problems.append("authorization.models: does not cover the model of this batch")
     if raw["repeats"] > auth["max_repeats"]:
         problems.append("authorization.max_repeats: lower than config.repeats")
     if raw["limits"]["max_active"] > auth["max_active"]:
         problems.append("authorization.max_active: lower than config.limits.max_active")
 
 
-def _check_entry(raw: dict[str, Any], repo: Path, problems: list[str]) -> Prompt | None:
+def _check_entry(raw: dict[str, Any], repo: Path, chosen: bool, problems: list[str]) -> Prompt | None:
     revision = raw["entry"]["revision"]
     try:
-        manifest = git("show", f"{revision}:submission.yaml", cwd=repo).decode("utf-8")
+        manifest = git("show", f"{revision}:{MANIFEST_PATH}", cwd=repo).decode("utf-8")
         prompt = git("show", f"{revision}:{PROMPT_PATH}", cwd=repo)
         pins = git("show", f"{revision}:{PIN_PATH}", cwd=repo).decode("utf-8")
     except (OSError, PipelineError):
         problems.append("entry: the pinned revision or its frozen files are not available locally")
         return None
-    model = re.search(r"^model_api:\s*(\S+)\s*$", manifest, re.MULTILINE)
+    declared, wanted = declared_model(manifest), raw["model"]["id"]
     effort = re.search(r"^\s+REASONING_EFFORT:\s*[\"']?([^\"'\s]+)", manifest, re.MULTILINE)
-    if not model or model.group(1) != raw["model"]["id"]:
-        problems.append("model.id: the pinned entry declares a different model")
+    if declared is None:
+        problems.append(f"entry: {MANIFEST_PATH} does not declare exactly one model")
+    elif declared != wanted and not chosen:
+        problems.append("model.id: the pinned entry declares a different model; name it with --model to run it anyway")
+    if wanted.startswith(ADAPTER) and ELISION_ON.search(manifest):
+        problems.append("entry: turns on HARNESS_OVERFLOW_ELISION, which the adapter refuses")
     if not effort or effort.group(1) != raw["model"]["reasoning_effort"]:
         problems.append("model.reasoning_effort: the pinned entry declares a different effort")
     baseline = Prompt("baseline", prompt)
@@ -351,12 +361,24 @@ def _ignored_or_outside(path: Path) -> bool:
     ).returncode == 0
 
 
-def load_settings(config_path: Path, problems: list[str]) -> Settings | None:
-    """Checks configuration without starting anything. Appends every problem found."""
+def load_settings(config_path: Path, problems: list[str], model: str | None = None) -> Settings | None:
+    """Checks configuration without starting anything. Appends every problem found.
+
+    `model` is an explicit choice for the whole batch. Without it, the batch runs
+    on the configured model, which must be the one the pinned entry declares.
+    """
     raw = _load_json(config_path, "config", problems)
     if raw is None:
         return None
+    others = raw.pop("models", {}) if isinstance(raw, dict) else {}
     shape_problems = check_shape(raw, CONFIG_SHAPE, "config")
+    if isinstance(others, dict):
+        for name, other in others.items():
+            shape_problems += check_shape(other, OTHER_MODEL_SHAPE, f"config.models.{name}")
+        if not shape_problems and raw["model"]["id"] in others:
+            shape_problems.append("config.models: repeats the model that config.model already sets up")
+    else:
+        shape_problems.append("config.models: must be a JSON object")
     base = config_path.resolve().parent
     auth = None
     auth_sha256 = ""
@@ -376,9 +398,11 @@ def load_settings(config_path: Path, problems: list[str]) -> Settings | None:
     def resolve(value: str) -> Path:
         return (base / value).resolve()
 
+    if model is not None:
+        select(raw, others, model, problems)
     if auth is not None:
         _check_authorization(raw, auth, problems)
-    baseline = _check_entry(raw, resolve(raw["entry"]["repo"]), problems)
+    baseline = _check_entry(raw, resolve(raw["entry"]["repo"]), model is not None, problems)
     _check_scorer(raw, resolve(raw["scorer"]["checkout"]), problems)
 
     linter = None

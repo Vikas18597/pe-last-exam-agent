@@ -19,7 +19,7 @@ def main(run_dir: Path) -> int:
     request = strict_json_load_file(run_dir / "request.json")
     prompts = [Prompt(row["name"], row["prompt"].encode("utf-8")) for row in request["prompts"]]
     problems: list[str] = []
-    settings = load_settings(Path(request["config"]), problems)
+    settings = load_settings(Path(request["config"]), problems, request["model"])
     if problems or settings is None:
         print(describe(problems))
         return 2

@@ -211,6 +211,7 @@ class Controller:
                 launch / "work" / "entry",
                 self.settings.baseline,
                 self.data[attempt["prompt_sha256"]],
+                self.raw["model"]["id"],
             )
         except (OSError, PipelineError):
             self._finish(attempt, "package_failed")
@@ -464,7 +465,7 @@ class Controller:
                 write_json(self.state / "batches" / self.batch / "plan.json", self.plan)
             _say(
                 f"batch {self.batch}: {len(self.prompts)} prompt(s), {len(self.plan['order'])} attempts "
-                f"with baseline, at most {self.limits['max_active']} at a time"
+                f"with baseline, all on {self.raw['model']['id']}, at most {self.limits['max_active']} at a time"
             )
             self._loop()
             self._release([a for a in self._mine() if a["state"] == "finished"])
