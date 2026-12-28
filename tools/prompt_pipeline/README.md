@@ -246,8 +246,9 @@ result. **Run it before shutting down or deleting a machine**, and keep
 One failed run does not cancel the others. New runs stop only for a cause they
 all share: lost access, the wrong model, a changed or unconfirmed input, a key
 file that now names another address (`route_changed`), a result that could not
-be saved, a score that does not add up, an unreadable score while none is
-verified yet, an expired approval, the `STOP` file, or a time, memory or disk
+be saved, a score that does not add up, official files that contradict each
+other, an unreadable score while none is verified yet, an expired approval, the
+`STOP` file, `uncertain` runs that hold every slot, or a time, memory or disk
 limit. An unreadable score does not stop the batch when that run shows
 `solver_failed: true` or `artifacts_accepted: false`, because it says nothing
 about `score_map`.
@@ -299,7 +300,8 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
   does not, that score stays unverified and the comparison is withheld, but the
   other prompts still run.
 - That a timed-out run cleans up in time. It gets 180 seconds after the
-  interrupt; the official runner allows itself 120.
+  interrupt; the official runner allows itself 120. On Windows the run is ended
+  at once, with no time to clean up.
 - Memory on Docker Desktop. Off Linux, `resources.probe` must be a command that
   prints `host_avail_mib`, `commit_limit_mib`, `commit_used_mib` and
   `docker_avail_mib` as JSON.

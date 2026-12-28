@@ -55,7 +55,7 @@ The to-do list is [GitHub Issues](https://github.com/Vikas18597/pe-last-exam-age
 | `tools/garage/` | Idea Intake & Decision Council tooling (v2.2.1) |
 | `tools/copilot_adapter/` | [Local model server](tools/copilot_adapter/README.md) that lets the agent use GitHub Copilot in local runs; not used by the submission |
 | `tools/prompt_pipeline/` | [One command](tools/prompt_pipeline/README.md) that runs a collection of prompts through the official evaluator for practice; proven offline only |
-| `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, and `tests/garage/` |
+| `tests/` | Offline unit tests for submission server, prompt caching, protocol, `pre_exit_gate.py`, the prompt pipeline, and `tests/garage/` |
 | `docs/competition-notes.md` | Cited facts: rules, harness interface, scoring, state of the art, the Copilot question |
 | `docs/experiment-architecture.md` | Paired A/A and A/B experiment protocol (v2.1.0 + v2.2.1): isolation, capacity guards, failure taxonomy, noise floor and decision gates |
 | `docs/plan.md` | Status, work items, calendar, budget, risks |

@@ -21,6 +21,7 @@ from typing import Any
 from tools.garage._common import sha256_file
 from tools.garage.card_linter import build_leakage_index
 from tools.prompt_pipeline.config import tree_sha256
+from tools.prompt_pipeline.store import when_free
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TASK = "invented-bracket-task"
@@ -364,7 +365,8 @@ class Lab:
         )
 
     def calls(self, kind: str = "start") -> list[dict[str, Any]]:
-        return [json.loads(p.read_text()) for p in sorted((self.world / "calls").glob(f"*-{kind}-*.json"))]
+        records = sorted((self.world / "calls").glob(f"*-{kind}-*.json"))
+        return [json.loads(when_free(record.read_text)) for record in records]
 
     def keys(self) -> list[str]:
         return sorted(call["key"] for call in self.calls())

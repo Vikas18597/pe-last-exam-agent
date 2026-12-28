@@ -38,6 +38,11 @@ entry copy whose `submission.yaml` says:
 model_api: openai-compatible/claude-opus-5.5
 ```
 
+That copy must also hold a valid `model_base_url`, which the flag then replaces
+([notes §9](../../docs/competition-notes.md#9-development-environment)).
+The [prompt pipeline](../prompt_pipeline/README.md#choosing-a-model) makes such a
+copy for you.
+
 Give the kit the key with `--env-file`. To count credits per task, add a label
 after the key: `MODEL_API_KEY=<key>.<task-label>`. Calls with the same label
 share one task limit, judge calls included. Without a label, each conversation
