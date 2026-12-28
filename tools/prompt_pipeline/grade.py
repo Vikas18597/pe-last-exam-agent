@@ -1,12 +1,15 @@
 """Reads one finished official run and says whether the run itself worked.
 
 This does not score anything and does not vouch for the score: `proof` does
-that. Whatever went wrong is a named failure, never a zero.
+that. A run counts only when the official runner recorded a measured reward for
+it, even if the solver itself failed. Anything else that went wrong is a named
+failure, never a zero.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -17,7 +20,7 @@ from tools.garage._common import GarageError, sha256_file, strict_json_load_file
 from . import PipelineError
 from .config import PROMPT_PATH, tree_sha256
 from .package import is_unchanged
-from .proof import COMPLETE, number, pointer, seal
+from .proof import CHK6_TOLERANCE, COMPLETE, number, pointer, seal
 
 # These have a cause every run shares, so nothing more is submitted. Any other
 # failure belongs to one attempt and never cancels the rest of the batch.
@@ -58,19 +61,34 @@ def _artifacts_accepted(work: Path, request: dict[str, Any]) -> bool:
         return False
 
 
-def _used_input(result: Path, work: Path) -> Path | None:
-    """The tasks folder that the official run recorded above this trial's own folder."""
+def _official_record(result: Path, work: Path) -> tuple[Path, dict[str, Any]]:
+    """The official `results.json` above this trial's own folder, and where it is."""
     for parent in result.parent.parents:
         if parent == work:
             break
         try:
-            used = strict_json_load_file(parent / "results.json").get("tasks_dir")
+            record = strict_json_load_file(parent / "results.json")
         except FileNotFoundError:
             continue
-        except (OSError, GarageError, AttributeError, UnicodeDecodeError):
+        except (OSError, GarageError, UnicodeDecodeError):
             break
-        return Path(used) if isinstance(used, str) else None
-    return None
+        return parent, record if isinstance(record, dict) else {}
+    return work, {}
+
+
+def _measured_reward(folder: Path, record: dict[str, Any], trial: Path, task: str) -> float | None:
+    """The reward the official runner measured for exactly this trial, if it did.
+
+    It measures a solver that failed or left nothing behind, but not a run that
+    its own side broke. An exit code or an exception alone cannot tell these apart.
+    """
+    rows = record.get("tasks")
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+    if not isinstance(row, dict) or row.get("id") != task or row.get("measured") is not True:
+        return None
+    if not isinstance(row.get("trial"), str) or Path(os.path.normpath(folder / row["trial"])) != trial:
+        return None
+    return number(row.get("reward"))
 
 
 def _outcome(launch: Path, prompt_sha256: str, request: dict[str, Any], finish: dict[str, Any]) -> dict[str, Any]:
@@ -85,7 +103,9 @@ def _outcome(launch: Path, prompt_sha256: str, request: dict[str, Any], finish: 
 
     if finish["reason"]:
         return failed("timed_out" if finish["reason"] == "timeout" else "launch_failed")
-    if finish["rc"] != 0:
+    folder, record = _official_record(results[0], work) if len(results) == 1 else (work, {})
+    measured = _measured_reward(folder, record, results[0].parent, rules["task"]) if record else None
+    if finish["rc"] != 0 and (finish["rc"] != 1 or measured is None or _denied(launch, results)):
         return failed("run_failed")
     try:
         packaged = sha256_file(work / "entry" / PROMPT_PATH)
@@ -102,7 +122,8 @@ def _outcome(launch: Path, prompt_sha256: str, request: dict[str, Any], finish: 
         return failed("input_changed")
     if len(results) != 1:
         return failed("no_result" if not results else "extra_results")
-    if _used_input(results[0], work) != Path(rules["input_path"]).parent:
+    used = record.get("tasks_dir")
+    if not isinstance(used, str) or Path(used) != Path(rules["input_path"]).parent:
         return failed("input_unconfirmed")
 
     try:
@@ -112,19 +133,25 @@ def _outcome(launch: Path, prompt_sha256: str, request: dict[str, Any], finish: 
         return failed("partial_result")
     if not isinstance(result, dict) or not isinstance(result.get("id"), str):
         return failed("partial_result")
-    if result.get("exception_info") is not None:
+    solver_failed = result.get("exception_info") is not None
+    if solver_failed and _denied(launch, results):
         return failed("agent_failed")
     if str(result.get("task_name", "")).rsplit("/", 1)[-1] != rules["task"]:
         return failed("task_mismatch")
-    if pointer(result, rules["served_models_pointer"]) != [rules["served_as"]]:
-        return failed("model_mismatch")
+    served = pointer(result, rules["served_models_pointer"])
+    if served != [rules["served_as"]]:
+        return failed("agent_failed" if solver_failed and not served else "model_mismatch")
     reward = number(pointer(result, "/verifier_result/rewards/reward"))
     if reward is None or not 0.0 <= reward <= 1.0:
         return failed("partial_result")
-    if not _artifacts_accepted(work, request):
+    if measured is None or not math.isclose(measured, reward, rel_tol=0, abs_tol=CHK6_TOLERANCE):
+        return failed("not_measured")
+    accepted = _artifacts_accepted(work, request)
+    if finish["rc"] == 0 and not accepted:
         return failed("artifacts_rejected")
     return {
         "outcome": COMPLETE, "reported_reward": reward,
+        "solver_failed": solver_failed, "artifacts_accepted": accepted,
         "official_trial_id": result["id"], "official_result_sha256": digest,
     }
 

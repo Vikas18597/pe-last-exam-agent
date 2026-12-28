@@ -56,6 +56,18 @@ def with_model(manifest: str, model: str, address: str) -> str:
     return MODEL_LINE.sub(lambda m: m.group(0).replace(m.group(1), value), ADDRESS_LINE.sub("", manifest))
 
 
+def is_plain_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https") and bool(parts.hostname) and port != 0
+        and re.search(r"[@?#$\s]", url) is None
+    )
+
+
 def _host(url: str, scheme: str) -> str:
     """The host of a usable base address with this scheme, or nothing."""
     try:

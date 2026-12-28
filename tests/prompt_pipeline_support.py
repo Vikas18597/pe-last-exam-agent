@@ -116,22 +116,39 @@ else:
         {"valid": 1.0, "mean_p": met / 8, "hard_pass_rate": 1.0, "mean_objective": design}))
     (out / "verifier/reward.txt").write_text(str(score))
 (out / "verifier/grade.json").write_text(json.dumps(grade))
+if do.get("grader_failed"):
+    (out / "verifier/GRADER_FAILED.txt").write_text("invented")
 rewards = {} if do.get("partial") else {"reward": score, **do.get("extra", {})}
 (out / "result.json").write_text(json.dumps({
     "id": do.get("result_id") or str(uuid.uuid4()), "task_name": do.get("task", a.tasks), "trial_name": trial,
-    "agent_result": {"metadata": {"models": [do.get("served", "gemini-4-neon")]}},
+    "agent_result": {"metadata": {"models": [m for m in [do.get("served", "gemini-4-neon")] if m]}},
     "verifier_result": {"rewards": rewards},
-    "exception_info": do.get("exception"),
+    "exception_info": {"exception_type": do["exception"], "exception_message": do.get("message", "invented")}
+                      if do.get("exception") else None,
 }))
-record = {"tasks_dir": do.get("recorded_dir", str(tasks_dir))} if do.get("records", True) else {"tasks_repo": "x"}
-(run / "results.json").write_text(json.dumps(record))
+# Like the official runner: only these exceptions are the solver's own doing, and it exits
+# with 1 when a task was not measured or its artifacts could not be used.
+own_doing = do.get("exception") in (None, "AgentTimeoutError", "NonZeroAgentExitCodeError", "AgentSafetyRefusalError",
+                                    "OutputTokenExceededError", "ContextWindowExceededError")
+measured = own_doing and not do.get("grader_failed") and not do.get("partial")
+row = {"id": a.tasks, "score": round(score, 6) if measured else 0.0, "reward": round(score, 6) if measured else None,
+       "measured": measured, "kind": "harness" if do.get("exception") else "ok",
+       "trial": os.path.relpath(out, run), **do.get("row", {})}
+record = {"tasks_dir": do.get("recorded_dir", str(tasks_dir)), "complete": measured, "tasks": [row]}
+if not do.get("records", True):
+    del record["tasks_dir"]
+if not do.get("no_record"):
+    (run / "results.json").write_text(json.dumps(record))
 if do.get("edits_input"):
     (tasks_dir / a.tasks / "instruction.md").write_text("changed")
 if do.get("block_proof"):
     attempt = pathlib.Path.cwd().parents[2]
     (attempt.parents[1] / "proof").mkdir(exist_ok=True)
     (attempt.parents[1] / "proof" / attempt.name).write_text("in the way")
-(a.entry / "artifacts").mkdir()
+usable = measured and not do.get("no_deliverable")
+if usable:
+    (a.entry / "artifacts").mkdir()
+sys.exit(do.get("exit", 0 if usable else 1))
 '''
 
 RULES = """Items score `s = 0.4 p + 0.6 G O'`, where

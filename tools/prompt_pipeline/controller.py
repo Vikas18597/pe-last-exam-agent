@@ -562,6 +562,8 @@ class Controller:
             },
             "released_containers": attempt.get("released", []),
         }
+        if evidence and outcome == COMPLETE:
+            report.update({key: evidence[key] for key in ("solver_failed", "artifacts_accepted") if key in evidence})
         if evidence and outcome == COMPLETE and check["status"] != VERIFIED:
             report["unverified_reward"] = evidence.get("reported_reward")
         return report

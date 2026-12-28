@@ -166,9 +166,11 @@ model's batch.
 5. When a run ends, copies the official result and grader files to
    `state/proof/` before anything else, whether the run worked or not. The
    copy records the attempt, job, prompt, model, input and scorer.
-6. Decides whether **the run worked**: the right task, model, input and
-   artifacts, and a reward. The official `results.json` must name the approved
-   tasks folder. If it does not, the outcome is `input_unconfirmed`.
+6. Decides whether **the run worked**: the right task, model and input, and a
+   reward that the official `results.json` marks as measured for this exact
+   trial. That file must also name the approved tasks folder. If it does not,
+   the outcome is `input_unconfirmed`. A solver that failed or left no files
+   can still have a measured run; see [Results](#results).
 7. Separately decides whether **the score is proven**, by rebuilding it from
    every item in that copy.
 8. Stops leftover containers that belong to its own finished runs, even when
@@ -203,7 +205,8 @@ stop it. Run the same command again at any time:
 `state/batches/<batch>/summary.json` has one row per prompt and one set of
 totals. Each attempt has two separate answers:
 
-- `outcome`: did the run work? `complete` means yes.
+- `outcome`: did the run work? `complete` means the official runner measured
+  it. The solver itself may still have failed.
 - `score_check`: is the score proven? `verified` means the pipeline rebuilt it
   from every graded item to within 0.000001.
 
@@ -251,6 +254,22 @@ complete, every score is verified and each pair has the same settings.
 Otherwise the comparison says `withheld` and why. A real score of zero counts
 as a score.
 
+A solver that ran out of time or tokens, stopped with an error or left nothing
+to grade also keeps its real score, zero or not. This follows the
+[official runner](https://github.com/google-research/ple/blob/40357c9/eval/run.py),
+which measures such runs and exits with 1 when the artifacts cannot be used.
+The attempt then shows `solver_failed` or `artifacts_accepted: false` next to
+the score. The score must still be rebuilt from its items. These are never a
+score:
+
+| Outcome | Meaning |
+|---|---|
+| `run_failed` | The official run failed and recorded no measured reward for this trial. |
+| `not_measured` | The official records contradict each other about the reward. |
+| `agent_failed` | The solver failed and no model is on record as having answered. |
+| `artifacts_rejected` | The official run reported success, but its artifacts are not accepted. |
+| `timed_out` | Our own `limits.run_timeout_sec` ended the run. |
+
 Exit codes: `0` all runs complete and all scores verified, `1` finished with
 failures or gaps, `2` not ready. `--audit` uses the same codes.
 
@@ -273,6 +292,8 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
 - That the pinned evaluator takes `--tasks-dir` and records it in
   `results.json` above the trial folder. If it does not, no run is credited.
 - That two hours are enough for this task's grader and clean-up.
+- That the grader still saves every item when the solver left nothing. If it
+  does not, that score stays unverified and the comparison is withheld.
 - That a timed-out run cleans up in time. It gets 180 seconds after the
   interrupt; the official runner allows itself 120.
 - Memory on Docker Desktop. Off Linux, `resources.probe` must be a command that

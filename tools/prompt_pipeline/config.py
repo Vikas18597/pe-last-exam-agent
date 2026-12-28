@@ -15,14 +15,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
-from urllib.parse import urlsplit
 
 from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_json_load_file
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
 from .models import (
-    ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, is_placeholder, select, with_model,
+    ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, is_placeholder,
+    is_plain_url, select, with_model,
 )
 from .proof import RULE_WEIGHTS
 
@@ -503,7 +503,7 @@ def load_settings(config_path: Path, problems: list[str], model: str | None = No
         problems.append(f"model.id: only {PROXIED} and {ADAPTER} models can be held to an approved address")
     if not url:
         problems.append("route.model_base_url: the exact address of the model is required")
-    elif urlsplit(url).scheme not in ("http", "https") or re.search(r"[@?#$\s]", url):
+    elif not is_plain_url(url):
         problems.append("route.model_base_url: must be a plain http(s) URL without credentials")
     elif is_placeholder(url):
         problems.append("route.model_base_url: is only a placeholder; name the real address of the model")

@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-28 (prompt pipeline: local adapter and run limit).**
+**Last updated: 2026-12-28 (prompt pipeline: scores of failed solvers).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -354,6 +354,12 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#results)
+  now keeps the real score of a run whose solver failed or left nothing to
+  grade, as the official runner does. It needs the official record that the run
+  was measured and a score rebuilt from its items. Before, one such run blocked
+  every comparison in the batch. A malformed model address is now a listed
+  problem instead of a crash. Offline change; no evaluation was run.
 - 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
   now accepts our adapter's local address. The private copy then holds a fixed
   placeholder that leads nowhere, and every run is given only the approved

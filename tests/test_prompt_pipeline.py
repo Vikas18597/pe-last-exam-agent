@@ -361,11 +361,11 @@ class PipelineTest(unittest.TestCase):
         lab.allow_opus()
         prompt = lab.prompt("good")
         for address in (
-            "http://localhost:0/v1", "http://localhost:99999/v1", "http://localhost:8765/v1/chat/completions",
+            "http://localhost:8765/v1/chat/completions",
             "http://localhost.adapter.invalid/v1", "http://192.168.1.5:8765/v1", "http://0.0.0.0:8765/v1",
             "http://adapter.invalid/v1", "https://localhost/v1", "https://10.0.0.1/v1",
             "https://[::1]/v1", "https://adapter.internal/v1", "https://-adapter.invalid/v1",
-            "https://adapter.invalid:0/v1", "https://adapter.invalid:/v1", "https://adapter.invalid:x/v1",
+            "https://adapter.invalid:/v1",
             "https://adapter.invalid/v1/chat/completions", 'https://adapter.invalid/"v1',
         ):
             with self.subTest(address):
@@ -377,6 +377,24 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual([p.split(":")[0] for p in problems], ["entry"])
                 self.assertIn("model_base_url", problems[0])
                 self.assert_nothing_started(lab)
+
+    def test_a_malformed_address_is_a_listed_problem_even_when_approved(self) -> None:
+        for model, expected in ((MODEL, ["route.model_base_url"]), (OPUS, ["entry", "route.model_base_url"])):
+            lab = self.lab()
+            prompt = lab.prompt("good")
+            for address in (
+                "http://[::1:8765/v1", "https://adapter.invalid]/v1", "http:///v1", "http://localhost:0/v1",
+                "http://localhost:99999/v1", "https://adapter.invalid:x/v1",
+            ):
+                with self.subTest(model=model, address=address):
+                    lab.allow_opus(address)
+                    lab.config["route"]["model_base_url"] = lab.authorization["models"][MODEL] = address
+                    lab.save()
+                    done = lab.run(prompt, "--model", model)
+                    self.assertEqual((done.returncode, done.stderr), (2, ""), done.stdout)
+                    problems = json.loads(done.stdout)["problems"]
+                    self.assertEqual([p.split(":")[0] for p in problems], expected)
+                    self.assert_nothing_started(lab)
 
     def test_an_adapter_on_this_computer_is_used_only_at_its_approved_address(self) -> None:
         for address in ("http://localhost:8765/v1", "http://127.0.0.1:8765/v1"):
@@ -674,8 +692,8 @@ class PipelineTest(unittest.TestCase):
     def test_failures_stay_visible_and_do_not_cancel_other_prompts(self) -> None:
         cases = {
             "crash": ({"rc": 3}, "run_failed"),
-            "partial": ({"partial": True}, "partial_result"),
-            "agent": ({"exception": {"type": "AgentError"}}, "agent_failed"),
+            "partial": ({"partial": True}, "run_failed"),
+            "agent": ({"exception": "NonZeroAgentExitCodeError", "served": None}, "agent_failed"),
             "other": ({"task": "some-other-task"}, "task_mismatch"),
         }
         lab = self.lab(good={"score": 1.0}, **{key: behavior for key, (behavior, _) in cases.items()})
@@ -946,6 +964,84 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(lab.run(lab.prompt("zero")).returncode, 0)
         row = lab.summary()["prompts"][0]
         self.assertEqual((row["mean_score"], row["comparison"]["mean_delta"]), (0.0, -0.5))
+
+    def test_a_measured_solver_failure_keeps_its_proven_score(self) -> None:
+        cases = {
+            "nothing-left": ({"score": 0.0, "no_deliverable": True}, 0.0, False, False),
+            "out-of-time": ({"score": 0.25, "exception": "AgentTimeoutError"}, 0.25, True, True),
+            "token-limit": (
+                {"score": 0.0, "exception": "OutputTokenExceededError", "no_deliverable": True}, 0.0, True, False),
+            "bad-exit": ({"score": 0.75, "exception": "NonZeroAgentExitCodeError"}, 0.75, True, True),
+        }
+        lab = self.lab(**{key: case[0] for key, case in cases.items()})
+        prompts = [lab.prompt(key) for key in cases]
+        done = lab.run(*prompts)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        summary = lab.summary()
+        for row, (_, score, solver_failed, accepted) in zip(summary["prompts"], cases.values(), strict=True):
+            with self.subTest(row["name"]):
+                attempt = row["attempts"][0]
+                self.assertEqual((attempt["outcome"], attempt["score"]), ("complete", score))
+                self.assertEqual(attempt["score_check"]["status"], "verified")
+                self.assertEqual((attempt["solver_failed"], attempt["artifacts_accepted"]), (solver_failed, accepted))
+                self.assertEqual(
+                    row["comparison"], {"status": "compared", "matched_pairs": 1, "mean_delta": score - 0.5})
+        self.assertEqual((summary["totals"]["better"], summary["totals"]["worse"]), (1, 3))
+        self.assertEqual(lab.run(*prompts).returncode, 0)
+        self.assertEqual(len(lab.calls()), 5)
+
+    def test_a_failure_without_a_measured_and_proven_score_is_never_a_score(self) -> None:
+        empty = {"score": 0.0, "no_deliverable": True}
+        cases = {
+            "evaluator-broke": ({"exception": "InfraError"}, "run_failed"),
+            "cut-off": ({"exception": "CancelledError", "score": 0.0}, "run_failed"),
+            "checks-broke": ({"grader_failed": True}, "run_failed"),
+            "no-reward": ({"exception": "AgentTimeoutError", "partial": True}, "run_failed"),
+            "no-record": ({**empty, "no_record": True}, "run_failed"),
+            "other-trial": ({**empty, "row": {"trial": "attempt1/jobs/dev/another"}}, "run_failed"),
+            "other-task": ({**empty, "row": {"id": "another-task"}}, "run_failed"),
+            "other-exit": ({**empty, "exit": 130}, "run_failed"),
+            "other-reward": ({**empty, "row": {"reward": 0.5}}, "not_measured"),
+            "said-unmeasured": ({"exit": 0, "row": {"measured": False}}, "not_measured"),
+            "refused-files": ({**empty, "exit": 0}, "artifacts_rejected"),
+            "no-model": ({**empty, "exception": "NonZeroAgentExitCodeError", "served": None}, "agent_failed"),
+            "no-items": ({**empty, "totals_only": True}, "complete"),
+        }
+        lab = self.lab(**{key: behavior for key, (behavior, _) in cases.items()})
+        self.assertEqual(lab.run(*[lab.prompt(key) for key in cases]).returncode, 1)
+        summary = lab.summary()
+        self.assertIsNone(summary["stop_reason"])
+        for row, (_, outcome) in zip(summary["prompts"], cases.values(), strict=True):
+            with self.subTest(row["name"]):
+                self.assertEqual((row["attempts"][0]["outcome"], row["attempts"][0]["score"]), (outcome, None))
+                self.assertEqual((row["mean_score"], row["comparison"]["status"]), (None, "withheld"))
+        self.assertEqual(summary["totals"]["scores_verified"], 1)
+
+    def test_a_measured_failure_that_lost_access_or_does_not_add_up_stops_the_batch(self) -> None:
+        cases = {
+            "denied": (
+                {"score": 0.0, "exception": "NonZeroAgentExitCodeError", "message": "AuthenticationError"},
+                "access_denied", "access_denied"),
+            "denied-and-empty": (
+                {"score": 0.0, "no_deliverable": True, "stderr": "401 Unauthorized"}, "access_denied", "access_denied"),
+            "wrong-items": (
+                {"score": 0.0, "exception": "AgentTimeoutError", "value": 0.9}, "complete", "score_mismatch"),
+            "other-model": (
+                {"score": 0.0, "exception": "AgentTimeoutError", "served": "gemini-lite"},
+                "model_mismatch", "model_mismatch"),
+        }
+        for key, (behavior, outcome, stop) in cases.items():
+            with self.subTest(key):
+                lab = self.lab(**{key: behavior})
+                lab.config["limits"]["max_active"] = 1
+                lab.save()
+                self.assertEqual(lab.run(lab.prompt(key), lab.prompt("later")).returncode, 1)
+                summary = lab.summary()
+                attempts = [p["attempts"][0] for p in summary["prompts"]]
+                self.assertEqual([a["outcome"] for a in attempts], [outcome, "not_submitted"])
+                self.assertEqual((attempts[0]["score"], summary["stop_reason"]), (None, stop))
+                self.assertEqual({p["comparison"]["status"] for p in summary["prompts"]}, {"withheld"})
+                self.assertNotIn("later", lab.keys())
 
     def test_untrustworthy_results_are_not_compared(self) -> None:
         cases = {
