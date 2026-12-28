@@ -30,15 +30,19 @@ made. See [what only a live run can prove](#what-only-a-live-run-can-prove).
    folder is gitignored. Use `--config PATH` for another place. Paths inside
    the config are relative to the config file.
 2. Fill in the config. `--digest PATH` prints the digest of a file or folder
-   for the `sha256` fields.
+   for the `sha256` fields. `input.path` is the task's own folder: it must be
+   named after the task ID and hold `task.toml`. The official runner is
+   pointed at exactly this folder.
 3. The repo owner fills in the authorization. It must say `approved`, must not
    have expired, must match the config exactly and must confirm the three
-   [readiness gates](../../docs/readiness.md). The example is deliberately
-   not approved.
+   [readiness gates](../../docs/readiness.md). `models` lists each approved
+   model ID with the one address it may use. The example is deliberately not
+   approved.
 
 `scorer.score_map` says where this task's grader saves each graded item. Read
 it from the grader in the approved local task folder; never guess it. `file`
-is relative to the trial folder. The rest are JSON pointers: `items` is the
+is relative to the trial folder and must be `result.json` or start with
+`verifier/`, because only those files are kept. The rest are JSON pointers: `items` is the
 list, and the others are looked up inside each item.
 
 | Field | Meaning in the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md) |
@@ -48,6 +52,10 @@ list, and the others are looked up inside each item.
 | `objective` | the raw objective `O` |
 | `naive_objective` | the baseline `O_naive`; `null` when the task has none |
 
+`scorer.result_glob` says where a run writes its result, starting from the
+run's work folder. It must end in `/result.json`, stay below that folder (no
+`..`) and spell out every level (no `**`).
+
 A task that reports only one ready-made total is refused, because comparing a
 total with itself proves nothing.
 
@@ -56,8 +64,15 @@ total with itself proves nothing.
 folder on Linux. It cannot tell whether a cloud disk is deleted with its
 machine, so check that yourself.
 
-Keep keys in the file named by `route.env_file`. The pipeline passes on its
-path and never reads or copies it.
+`route.model_base_url` is required and must equal the approved address of the
+model. A `google-cloud/` model gets it as `MODEL_PROXY_URL`, an
+`openai-compatible/` model as `--model-base-url`. Any difference is refused
+before a run starts.
+
+Keep keys in the file named by `route.env_file`. For a `google-cloud/` model
+the pipeline reads that file for one reason: the official runner lets a
+`MODEL_PROXY_URL` in it win. Leave that line out, or write it once, plainly,
+with the approved address. Nothing from the file is printed or copied.
 
 Without `--model`, the model and effort must equal the ones in the pinned
 entry's `submission.yaml`. See [choosing a model](#choosing-a-model) to run
@@ -79,11 +94,13 @@ only. `submission.yaml` in the repo stays as it is.
 The supported IDs are listed in [`models.py`](models.py). To use one:
 
 1. Give it a block under `models` in the config: the name it answers with
-   (`served_as`), its key file and, for an `openai-compatible/` model, the
-   address of its [adapter](../copilot_adapter/README.md). The model in
+   (`served_as`), its key file and its address. For an `openai-compatible/`
+   model that is the address of its [adapter](../copilot_adapter/README.md).
+   The model in
    `config.model` uses `route` instead and must not be repeated there. Old
    configs without `models` still work.
-2. The repo owner lists the exact ID under `models` in the authorization.
+2. The repo owner lists the exact ID and address under `models` in the
+   authorization.
 
 The command refuses, before any run starts, a model that is unsupported, not
 approved or not set up, or whose `served_as` names a different model. It never
@@ -106,11 +123,15 @@ model's batch.
    its hash pin and any chosen model changed. The real `harness/` files are never touched.
 4. Starts at most `limits.max_active` runs (never more than 2) and only when
    memory allows and no other task containers are running. The rest wait.
+   `limits.admission_wait_sec` limits only waits that our own runs do not
+   explain. Right before each start it checks the input and the model address
+   again.
 5. When a run ends, copies the official result and grader files to
    `state/proof/` before anything else, whether the run worked or not. The
    copy records the attempt, job, prompt, model, input and scorer.
 6. Decides whether **the run worked**: the right task, model, input and
-   artifacts, and a reward.
+   artifacts, and a reward. The official `results.json` must name the approved
+   tasks folder. If it does not, the outcome is `input_unconfirmed`.
 7. Separately decides whether **the score is proven**, by rebuilding it from
    every item in that copy.
 8. Stops leftover containers that belong to its own finished runs, even when
@@ -156,7 +177,7 @@ is shown as `unverified_reward`, with a `reason` and a `next_step`:
 |---|---|
 | `run_not_complete` | There is no finished run to check. |
 | `components_missing` | The items, or a field in one of them, are not where `score_map` says. |
-| `components_malformed` | A saved value cannot be used. |
+| `components_malformed` | A saved value cannot be used, or `items` does not point at a list. Correct `score_map` and run the command again; no run is repeated. |
 | `score_mismatch` | The items do not add up to the reward. |
 | `records_disagree` | The official files contradict each other. |
 | `evidence_not_saved` | The files could not be copied. |
@@ -183,8 +204,9 @@ result. **Run it before shutting down or deleting a machine**, and keep
 `state/` if anything is unproven.
 
 One failed run does not cancel the others. New runs stop only for a cause they
-all share: lost access, the wrong model, a changed input, a result that could
-not be saved, a score that does not add up, no readable score at all so far,
+all share: lost access, the wrong model, a changed or unconfirmed input, a key
+file that now names another address (`route_changed`), a result that could not
+be saved, a score that does not add up, no readable score at all so far,
 an expired approval, the `STOP` file, or a time, memory or disk limit.
 
 A prompt is compared with the baseline only when **every** run in the batch is
@@ -210,8 +232,10 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
   score stays unverified.
 - That `kit artifacts` accepts a run of one task, and that the launcher works
   offline from a fresh checkout copy.
-- That offline Hugging Face mode makes the evaluator use the approved input
-  revision.
+- That the pinned evaluator takes `--tasks-dir` and records it in
+  `results.json` above the trial folder. If it does not, no run is credited.
+- That a timed-out run cleans up in time. It gets 180 seconds after the
+  interrupt; the official runner allows itself 120.
 - Memory on Docker Desktop. Off Linux, `resources.probe` must be a command that
   prints `host_avail_mib`, `commit_limit_mib`, `commit_used_mib` and
   `docker_avail_mib` as JSON.

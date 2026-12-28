@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-28 (prompt pipeline can run a batch on a chosen model).**
+**Last updated: 2026-12-28 (prompt pipeline review fixes).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -69,7 +69,8 @@ Issues; each work item below becomes one Issue when it starts.
   one or many prompts through the official evaluator for practice and
   compares each with the frozen prompt. It keeps the official grader files of
   every run and compares only scores it can rebuild from them. `--model` runs
-  a whole batch on another supported and approved model. It is proven
+  a whole batch on another supported and approved model. Every run is tied to
+  the approved task folder and model address. It is proven
   offline with invented data. A live run still waits on [readiness](readiness.md).
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
@@ -351,6 +352,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: [prompt pipeline](../tools/prompt_pipeline/README.md) review
+  fixes. Runs use the approved task folder and must prove it. The approval
+  names each model's address. Bad paths are refused early. Waiting for our own
+  runs no longer stops a batch, a crash no longer forgets lost access, and a
+  timed-out run gets time to clean up. Offline change; no evaluation was run.
 - 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
   takes `--model ID`. The frozen prompt and every new prompt then run on that
   model, without a separate entry revision. Unsupported or unapproved models

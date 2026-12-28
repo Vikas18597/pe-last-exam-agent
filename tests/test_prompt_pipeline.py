@@ -12,11 +12,15 @@ import textwrap
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
 
 from tests.prompt_pipeline_support import (
-    ADAPTER_URL, FROZEN_PROMPT, HOLDOUT, MODEL, OPUS, OPUS_SERVED, REPO_ROOT, Lab, wait_for,
+    ADAPTER_URL, FROZEN_PROMPT, HOLDOUT, MODEL, OPUS, OPUS_SERVED, PROXY_URL, REPO_ROOT, Lab, wait_for,
 )
-from tools.prompt_pipeline.store import read_json
+from tools.prompt_pipeline import controller, worker
+from tools.prompt_pipeline.config import tree_sha256
+from tools.prompt_pipeline.store import Ledger, read_json
 
 # Everything a private copy may differ in from the pinned entry on another model.
 CHANGED = {
@@ -57,6 +61,8 @@ class PipelineTest(unittest.TestCase):
             self.assertTrue(call["pinned"], "the packaged pin must match the packaged prompt")
             self.assertEqual((call["stdin"], call["offline"]), ("", "1"))
             self.assertEqual(call["argv"][:6], ["--tasks", "invented-bracket-task", "--trials", "1", "--attempts", "1"])
+            self.assertEqual(call["argv"][6:8], ["--tasks-dir", str(lab.root / "input")])
+            self.assertEqual(call["address"], PROXY_URL)
         self.assertEqual(FROZEN_PROMPT.read_bytes(), before)
 
     def test_many_prompts_above_the_cap_with_repeats(self) -> None:
@@ -147,6 +153,13 @@ class PipelineTest(unittest.TestCase):
             ("config", "limits.max_active", 3, "config.limits.max_active"),
             ("config", "scorer.revision", "0" * 40, "scorer:"),
             ("config", "scorer.score_map.file", "../elsewhere.json", "config.scorer.score_map.file"),
+            ("config", "scorer.score_map.file", "agent/grade.json", "config.scorer.score_map.file"),
+            ("config", "scorer.score_map.file", "verifier/./grade.json", "config.scorer.score_map.file"),
+            *(("config", "scorer.result_glob", bad, "config.scorer.result_glob") for bad in (
+                "/runs/*/result.json", "official/../runs/*/result.json", "official\\runs\\*\\result.json",
+                "C:/runs/*/result.json", "official/**/result.json", "official/a**/result.json",
+                "official//result.json", "result.json", "official/runs/*/*.json",
+            )),
             ("config", "task.score_weights", [1.0, 0.0, 0.0], "its score cannot be proven"),
             ("config", "resources.min_free_disk_mib", 10**9, "results could not be kept"),
         ]
@@ -166,10 +179,91 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("does not document the scoring rule", done.stdout)
         self.assert_nothing_started(lab)
 
+    def test_a_folder_that_is_not_a_task_is_refused(self) -> None:
+        lab = self.lab()
+        prompt = lab.prompt("good")
+        other = shutil.copytree(lab.task, lab.root / "input" / "another-task")
+        (lab.task / "task.toml").unlink()
+        for name, folder in (("another task's name", other), ("no task.toml", lab.task)):
+            with self.subTest(name):
+                lab.config["input"].update(path=str(folder), sha256=tree_sha256(folder))
+                lab.save()
+                done = lab.run(prompt)
+                self.assertEqual(done.returncode, 2)
+                problems = json.loads(done.stdout)["problems"]
+                self.assertEqual([p.split(":")[0] for p in problems], ["input.path"])
+                self.assert_nothing_started(lab)
+
+    def test_a_model_may_only_use_its_approved_address(self) -> None:
+        lab = self.lab()
+        lab.allow_opus()
+        prompt = lab.prompt("good")
+        elsewhere = "http://elsewhere.invalid/v1"
+        opus = lab.config["models"][OPUS]
+        route = lab.config["route"]
+        moved = {"models": {OPUS: {**opus, "model_base_url": elsewhere}}}
+        as_default = {"model": {"id": OPUS, "served_as": OPUS_SERVED, "reasoning_effort": "high"}, "models": {}}
+        cases = [
+            ("default, other address", None, {"route": {**route, "model_base_url": elsewhere}}, {}, ""),
+            ("default, no address", None, {"route": {**route, "model_base_url": None}}, {}, ""),
+            ("chosen, other address", OPUS, moved, {}, ""),
+            ("configured adapter, no address", OPUS,
+             {**as_default, "route": {"env_file": "adapter.env", "model_base_url": None}}, {}, ""),
+            ("configured adapter, other address", OPUS,
+             {**as_default, "route": {"env_file": "adapter.env", "model_base_url": elsewhere}}, {}, ""),
+            ("approved without an address", None, {}, {"models": [MODEL]}, ""),
+            ("approved with an empty address", None, {}, {"models": {MODEL: None}}, ""),
+            ("another model's address", None, {}, {"models": {MODEL: ADAPTER_URL, OPUS: PROXY_URL}}, ""),
+            ("key file sends it elsewhere", None, {}, {}, f"MODEL_PROXY_URL={elsewhere}\n"),
+            ("key file, exported and quoted", None, {}, {}, f"export MODEL_PROXY_URL='{elsewhere}'\n"),
+            ("key file says it twice", None, {}, {}, f"MODEL_PROXY_URL={PROXY_URL}\nMODEL_PROXY_URL={elsewhere}\n"),
+        ]
+        config, authorization = lab.config, lab.authorization
+        for name, model, settings, approval, keys in cases:
+            with self.subTest(name):
+                lab.config, lab.authorization = {**config, **settings}, {**authorization, **approval}
+                lab.save()
+                (lab.root / "route.env").write_text("INVENTED_KEY=none\n" + keys, encoding="utf-8")
+                done = lab.run(prompt, *([] if model is None else ["--model", model]))
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertRegex(done.stdout, r"authorization\.models|route\.(model_base_url|env_file)")
+                self.assertNotIn(elsewhere, done.stdout + done.stderr)
+                self.assert_nothing_started(lab)
+
+    def test_the_approved_address_wins_over_the_surroundings(self) -> None:
+        lab = self.lab()
+        lab.config["scorer"]["env"]["MODEL_PROXY_URL"] = "http://elsewhere.invalid/v1"
+        lab.save()
+        (lab.root / "route.env").write_text(f"INVENTED_KEY=none\nMODEL_PROXY_URL={PROXY_URL}\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, MODEL_PROXY_URL="http://elsewhere.invalid/v1"):
+            self.assertEqual(lab.run(lab.prompt("good")).returncode, 0)
+        self.assertEqual({call["address"] for call in lab.calls()}, {PROXY_URL})
+
+    def test_a_change_after_the_checks_starts_nothing(self) -> None:
+        def change_input(lab: Lab) -> None:
+            (lab.task / "instruction.md").write_text("Another invented text.", encoding="utf-8")
+
+        def change_keys(lab: Lab) -> None:
+            (lab.root / "route.env").write_text("MODEL_PROXY_URL=http://elsewhere.invalid/v1\n", encoding="utf-8")
+
+        for reason, change in {"input_changed": change_input, "route_changed": change_keys}.items():
+            with self.subTest(reason):
+                lab = self.lab()
+                lab.config["limits"]["admission_wait_sec"] = 300
+                lab.save()
+                lab.set_memory(docker_avail_mib=0)
+                front = lab.start(lab.prompt("a"))
+                wait_for(lab.events)
+                change(lab)
+                lab.set_memory()
+                self.assertEqual(front.wait(300), 1)
+                self.assertEqual((lab.calls(), lab.summary()["stop_reason"]), ([], reason))
+                self.assertNotIn("reserved", [e["event"] for e in lab.events()])
+
     def test_a_prompt_carrying_task_text_is_refused_without_echoing_it(self) -> None:
         lab = self.lab()
         leak = lab.root / "leak.txt"
-        leak.write_text((lab.root / "input" / "instruction.md").read_text(), encoding="utf-8")
+        leak.write_text((lab.task / "instruction.md").read_text(), encoding="utf-8")
         done = lab.run(str(leak))
         self.assertEqual(done.returncode, 2)
         self.assertIn("failed the leakage check", done.stdout)
@@ -213,9 +307,9 @@ class PipelineTest(unittest.TestCase):
             ("unknown", "google-cloud/invented-9", {}, {}, "--model: not supported"),
             ("empty", "", {}, {}, "--model: not supported"),
             ("set up and approved but unsupported", newer,
-             {"models": {newer: {**opus, "served_as": "claude-opus-5.6"}}}, {"models": [newer]}, "--model: not supported"),
-            ("not approved", OPUS, {}, {"models": [MODEL]}, "authorization.models"),
-            ("not set up", direct, {}, {"models": [direct]}, "config.models: has no settings"),
+             {"models": {newer: {**opus, "served_as": "claude-opus-5.6"}}}, {"models": {newer: ADAPTER_URL}}, "--model: not supported"),
+            ("not approved", OPUS, {}, {"models": {MODEL: PROXY_URL}}, "authorization.models"),
+            ("not set up", direct, {}, {"models": {direct: PROXY_URL}}, "config.models: has no settings"),
             ("no adapter address", OPUS, {"models": {OPUS: {**opus, "model_base_url": None}}}, {}, "route.model_base_url"),
             ("would accept another model", OPUS,
              {"models": {OPUS: {**opus, "served_as": "gemini-4-neon"}}}, {}, "model.served_as"),
@@ -271,7 +365,7 @@ class PipelineTest(unittest.TestCase):
         lab = self.lab(a={"served": OPUS_SERVED}, baseline={"served": OPUS_SERVED})
         lab.config["model"] = {"id": OPUS, "served_as": OPUS_SERVED, "reasoning_effort": "high"}
         lab.config["route"] = {"env_file": "adapter.env", "model_base_url": ADAPTER_URL}
-        lab.authorization["models"] = [OPUS]
+        lab.authorization["models"] = {OPUS: ADAPTER_URL}
         lab.save()
         prompt = lab.prompt("a")
         self.crash(lab, "saved", prompt, model=OPUS)
@@ -335,7 +429,7 @@ class PipelineTest(unittest.TestCase):
         code = textwrap.dedent("""
             import os, subprocess, sys
             from pathlib import Path
-            from tools.prompt_pipeline import config, controller, proof
+            from tools.prompt_pipeline import config, controller, proof, store
             dying_worker = (
                 "import os, pathlib, sys; from tools.prompt_pipeline import worker; "
                 "worker.subprocess.Popen = lambda *a, **k: os._exit(9); worker.main(pathlib.Path(sys.argv[1]))"
@@ -355,6 +449,14 @@ class PipelineTest(unittest.TestCase):
                 proof.write_json = lambda *a: os._exit(9)
             elif when == "saved":
                 controller.grade = lambda *a: (grade(*a), os._exit(9))
+            elif when == "finished":
+                append = store.append_jsonl_chained
+                def append_and_die(path, row):
+                    done = append(path, row)
+                    if row["event"] == "finished":
+                        os._exit(9)
+                    return done
+                store.append_jsonl_chained = append_and_die
             else:
                 controller.start_detached = start
             problems = []
@@ -506,6 +608,48 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("access was denied earlier", again.stdout)
         self.assertEqual(lab.keys(), ["baseline", "denied"])
 
+    def test_a_crash_right_after_lost_access_does_not_forget_it(self) -> None:
+        lab = self.lab(baseline={"rc": 1, "stderr": "huggingface_hub.errors.GatedRepoError: 403 Client Error"})
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        prompt = lab.prompt("later")
+        self.crash(lab, "finished", prompt)
+        self.assertEqual(lab.events()[-1]["outcome"], "access_denied")
+        again = lab.run(prompt)
+        self.assertEqual(again.returncode, 2, again.stdout)
+        self.assertIn("access was denied earlier", again.stdout)
+        self.assertEqual(lab.keys(), ["baseline"])
+
+    def test_lost_access_recorded_by_an_earlier_version_still_counts(self) -> None:
+        lab = self.lab()
+        path = lab.root / "old.jsonl"
+        Ledger(path).append("access_denied", attempt="a", authorization_sha256="f" * 64)
+        self.assertEqual(Ledger(path).denied_authorizations, {"f" * 64})
+
+    def test_a_timeout_leaves_the_official_clean_up_its_two_minutes(self) -> None:
+        def stop(cleanup_sec: int) -> list[str]:
+            sent = []
+
+            class Child:
+                pid = 4321
+
+                def wait(self, timeout: float | None = None) -> int:
+                    if timeout is not None and cleanup_sec >= timeout:
+                        raise subprocess.TimeoutExpired("official run", timeout)
+                    return 0
+
+            posix = SimpleNamespace(name="posix", killpg=lambda pid, sig: sent.append(sig))
+            signals = SimpleNamespace(SIGINT="interrupt", SIGKILL="kill")
+            with mock.patch.object(worker, "os", posix), mock.patch.object(worker, "signal", signals):
+                worker._stop_tree(Child())
+            return sent
+
+        # The official runner allows itself 120 s and then sweeps up.
+        self.assertEqual(stop(120), ["interrupt"])
+        self.assertEqual(stop(150), ["interrupt"])
+        self.assertEqual(stop(3600), ["interrupt", "kill"])
+        self.assertGreater(controller.STOP_ALLOWANCE_SEC, worker.TERM_GRACE_SEC)
+
     def test_approval_expiring_mid_batch_settles_started_work_only(self) -> None:
         lab = self.lab(baseline={"hold": True})
         lab.hold()
@@ -555,6 +699,12 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(lab.run(lab.prompt("a")).returncode, 1)
                 self.assertEqual(lab.summary()["stop_reason"], reason)
                 self.assertEqual((lab.calls(), lab.stopped()), ([], []))
+
+    def test_waiting_for_our_own_run_never_uses_up_the_admission_wait(self) -> None:
+        lab = self.lab(baseline={"seconds": 3})
+        lab.set_memory(docker_avail_mib=2500)  # room for one run at a time
+        self.assertEqual(lab.run(lab.prompt("a"), lab.prompt("b")).returncode, 0)
+        self.assertEqual((lab.keys(), lab.peak()), (["a", "b", "baseline"], 1))
 
     def test_our_own_container_starting_during_the_check_is_not_a_stranger(self) -> None:
         lab = self.lab(baseline={"hold": True})
@@ -657,6 +807,10 @@ class PipelineTest(unittest.TestCase):
             "failed baseline": ({"baseline": {"rc": 1}}, "complete", "baseline_not_complete"),
             "other model": ({"good": {"served": "gemini-lite"}}, "model_mismatch", "candidate_not_complete"),
             "score does not add up": ({"good": {"value": 0.9}}, "complete", "candidate_score_unverified"),
+            "another input folder": (
+                {"good": {"recorded_dir": "elsewhere"}}, "input_unconfirmed", "candidate_not_complete"),
+            "no word on the input": ({"good": {"records": False}}, "input_unconfirmed", "candidate_not_complete"),
+            "input edited during the run": ({"good": {"edits_input": True}}, "input_changed", "candidate_not_complete"),
             "one result used twice": (
                 {"good": {"result_id": "same"}, "baseline": {"result_id": "same"}}, "complete", "repeated_official_result",
             ),

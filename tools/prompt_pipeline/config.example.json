@@ -31,7 +31,7 @@
   "input": {
     "source": "<dataset-name>",
     "revision": "<dataset-revision>",
-    "path": "<local-task-folder>",
+    "path": "<local-tasks-folder>/<task-id>",
     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "instruction": "instruction.md"
   },
@@ -49,7 +49,7 @@
       "python"
     ],
     "env": {},
-    "result_glob": "<path-pattern-to-result.json-below-the-run-folder>",
+    "result_glob": "<path-pattern-below-the-work-folder>/result.json",
     "served_models_pointer": "/<json>/<pointer>/<to-served-models>",
     "score_map": {
       "file": "verifier/<file-with-one-entry-per-graded-item>",
@@ -63,7 +63,7 @@
   },
   "route": {
     "env_file": "<file-with-model-key.env>",
-    "model_base_url": null
+    "model_base_url": "<address-of-the-model-proxy>"
   },
   "repeats": 1,
   "limits": {

@@ -11,9 +11,9 @@
   "task_ids": [
     "<task-id>"
   ],
-  "models": [
-    "google-cloud/gemini-4-neon"
-  ],
+  "models": {
+    "google-cloud/gemini-4-neon": "<address-of-the-model-proxy>"
+  },
   "max_repeats": 1,
   "max_active": 2,
   "max_attempts": 1,

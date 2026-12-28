@@ -12,6 +12,9 @@ from typing import Any
 from harness.model_rules import effort_for
 
 ADAPTER = "openai-compatible/"
+PROXIED = "google-cloud/"
+# How the official runner is told the address of a `google-cloud/` model.
+PROXY_VARIABLE = "MODEL_PROXY_URL"
 # Models our harness and routes are known to handle. Opus 5.6 is left out: its
 # provider may keep prompts, and the adapter needs a separate yes for that.
 SUPPORTED = (
@@ -53,6 +56,7 @@ def select(raw: dict[str, Any], others: dict[str, Any], model: str, problems: li
             raw["route"] = {key: chosen[key] for key in ("env_file", "model_base_url")}
         elif model in SUPPORTED:
             problems.append("config.models: has no settings for the chosen model")
+            raw["route"] = {"env_file": None, "model_base_url": None}
             return
     if model not in SUPPORTED:
         problems.append(f"--model: not supported; choose one of {', '.join(SUPPORTED)}")
@@ -65,5 +69,3 @@ def select(raw: dict[str, Any], others: dict[str, Any], model: str, problems: li
         kept = False
     if not kept:
         problems.append("model.reasoning_effort: the harness would not keep this effort on the chosen model")
-    if model.startswith(ADAPTER) and not raw["route"]["model_base_url"]:
-        problems.append("route.model_base_url: the chosen model needs the address of its adapter")

@@ -166,7 +166,7 @@ class Ledger:
                     attempt["id"], {**attempt, "batch": row["batch"], "launches": 0, "state": "planned"}
                 )
             return
-        if event == "access_denied":
+        if event == "access_denied":  # written by earlier versions only
             self.denied_authorizations.add(row["authorization_sha256"])
             return
         attempt = self.attempts[row["attempt"]]
@@ -191,6 +191,10 @@ class Ledger:
                 state="finished", outcome=row["outcome"], evidence_sha256=row["evidence_sha256"],
                 score_check=row.get("score_check"),
             )
+            # One event carries both facts, so no crash can keep the result and
+            # forget that this approval lost its access.
+            if row["outcome"] == "access_denied":
+                self.denied_authorizations.add(attempt["authorization_sha256"])
         elif event == "rechecked":
             attempt.update(score_check=row["score_check"])
         elif event == "released":

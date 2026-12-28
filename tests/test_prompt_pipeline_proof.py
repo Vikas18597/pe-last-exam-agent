@@ -107,6 +107,8 @@ class ProofTest(unittest.TestCase):
              {"items": None, "metrics_json": '{"mean_p": 0.625, "mean_objective": 0.25}', "reward_txt": "0.4"},
              "components_missing"),
             ("no items in the list", {"items": []}, "components_missing"),
+            ("items kept by name instead of in a list", {"items": {"first": SOUND, "second": GATED}},
+             "components_malformed"),
             ("an item without its gate", {"items": [{"met": 3, "of": 4, "value": 0.6, "plain": 0.2}]},
              "components_missing"),
             ("an item without its objective", {"items": [{"met": 3, "of": 4, "hard_ok": True, "plain": 0.2}]},
@@ -124,6 +126,12 @@ class ProofTest(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertEqual(self.reason(**case), expected)
+
+    def test_a_corrected_map_proves_a_kept_result(self) -> None:
+        evidence = self.saved(items={"list": [SOUND, GATED]})
+        self.assertEqual(proof.check(self.root, evidence, MAP)["reason"], "components_malformed")
+        found = proof.check(self.root, evidence, {**MAP, "items": "/designs/list"})
+        self.assertEqual((found["status"], found["score"]), ("verified", 0.4))
 
     def test_only_the_untouched_files_of_the_same_run_count(self) -> None:
         def reason(evidence: dict[str, Any]) -> str:

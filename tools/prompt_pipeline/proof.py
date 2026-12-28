@@ -45,7 +45,7 @@ NEXT_STEP = {
     "unsupported_rule": "this task has no documented per-item rule, so its score stays unverified",
     "components_missing": "check that scorer.score_map names the file and fields where this grader saves each item, "
     + AGAIN + ". If the grader did not save them, the score stays unverified",
-    "components_malformed": "compare scorer.score_map with the kept grader files, " + AGAIN,
+    "components_malformed": "compare scorer.score_map with the kept grader files (items must point at a list), " + AGAIN,
     "score_mismatch": "do not use this score; find out which rule or values the grader used, correct "
     "scorer.score_map if it was wrong, " + AGAIN,
     "records_disagree": "do not use this score; the official files contradict each other",
@@ -205,10 +205,10 @@ def rebuild(trial: Path, weights: list[float], where: dict[str, Any]) -> dict[st
     if reward is None:
         raise _Unproven("components_malformed")
     rows = pointer(_read(trial / where["file"]), where["items"])
-    if isinstance(rows, dict):
-        rows = list(rows.values())
-    if not isinstance(rows, list) or not rows:
+    if rows is None or rows == []:
         raise _Unproven("components_missing")
+    if not isinstance(rows, list):
+        raise _Unproven("components_malformed")
     items = [_item(row, where) for row in rows]
     mean_p = math.fsum(met / total for met, total, _, _ in items) / len(items)
     design = math.fsum(o for *_, o in items) / len(items)

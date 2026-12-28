@@ -19,15 +19,16 @@ from tools.garage._common import (
 from . import PipelineError, proof, resources
 from .config import PRACTICE, Prompt, Settings
 from .grade import HALTING, grade, trial_dirs
+from .models import PROXIED, PROXY_VARIABLE
 from .package import build_entry, clone_at
 from .proof import COMPLETE, VERIFIED
 from .store import Ledger, OsLock, create_exclusive, is_held, read_json, write_json
-from .worker import start_detached
+from .worker import TERM_GRACE_SEC, start_detached
 
 ACTIVE = frozenset({"reserved", "accepted", "started", "uncertain"})
 MAX_LAUNCHES = 2
 # Time past the run limit in which the worker stops the run and saves its exit.
-STOP_ALLOWANCE_SEC = 180
+STOP_ALLOWANCE_SEC = TERM_GRACE_SEC + 120
 
 
 def _say(message: str) -> None:
@@ -160,20 +161,26 @@ class Controller:
     def _request(self, attempt: dict[str, Any], launch: Path, commit: str) -> dict[str, Any]:
         raw, scorer = self.raw, self.raw["scorer"]
         entry = str(launch / "work" / "entry")
+        task_folder = self.settings.path(raw["input"]["path"])
         command = [
             *scorer["launcher"], "eval/run.py", entry,
             "--tasks", raw["task"]["id"], "--trials", "1", "--attempts", "1",
+            # Without this the runner would pick whichever download it finds newest.
+            "--tasks-dir", str(task_folder.parent),
         ]
+        env = {**scorer["env"], "HF_HUB_OFFLINE": "1", "GIT_TERMINAL_PROMPT": "0"}
         if raw["route"]["env_file"]:
             command += ["--env-file", str(self.settings.path(raw["route"]["env_file"]))]
-        if raw["route"]["model_base_url"]:
+        if raw["model"]["id"].startswith(PROXIED):
+            env[PROXY_VARIABLE] = raw["route"]["model_base_url"]
+        else:
             command += ["--model-base-url", raw["route"]["model_base_url"]]
         return {
             "attempt": attempt["id"],
             "command": command,
             "artifact_check": [*scorer["launcher"], "-m", "kit", "artifacts", entry],
             "cwd": str(launch / "work" / "official"),
-            "env": {**scorer["env"], "HF_HUB_OFFLINE": "1", "GIT_TERMINAL_PROMPT": "0"},
+            "env": env,
             "timeout_sec": self.limits["run_timeout_sec"],
             "package_commit": commit,
             "scorer_revision": scorer["revision"],
@@ -183,7 +190,7 @@ class Controller:
                 "served_as": raw["model"]["served_as"],
                 "served_models_pointer": scorer["served_models_pointer"],
                 "result_glob": scorer["result_glob"],
-                "input_path": str(self.settings.path(raw["input"]["path"])),
+                "input_path": str(task_folder),
                 "input_sha256": raw["input"]["sha256"],
             },
         }
@@ -338,10 +345,6 @@ class Controller:
             # The run is over either way, so a full disk must not leave it holding containers.
             self._release([attempt])
         _say(f"finished  {self._label(attempt)} run {outcome}; {self._verdict(check)}")
-        if outcome == "access_denied" and attempt["authorization_sha256"] not in self.ledger.denied_authorizations:
-            self.ledger.append(
-                "access_denied", attempt=attempt["id"], authorization_sha256=attempt["authorization_sha256"]
-            )
 
     def _trials(self, attempt: dict[str, Any]) -> list[str]:
         root = self.state / "attempts" / attempt["id"]
@@ -412,7 +415,14 @@ class Controller:
         )
         if blocked is None:
             self.waiting_since = None
-            self._launch(pending[0])
+            self.stop_reason = self.settings.launch_blocker()
+            if not self.stop_reason:
+                self._launch(pending[0])
+            return
+        if any(a["state"] != "uncertain" for a in active):
+            # Our own runs hold the room and will give it back. Each has its own
+            # time limit, so this is not the outside wait that is limited below.
+            self.waiting_since = None
             return
         now = time.monotonic()
         self.waiting_since = self.waiting_since or now

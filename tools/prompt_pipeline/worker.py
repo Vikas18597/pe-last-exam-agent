@@ -19,7 +19,9 @@ from tools.garage._common import utc_now_iso
 
 from .store import OsLock, create_exclusive, write_json
 
-TERM_GRACE_SEC = 60
+# The official runner gives its own clean-up up to 120 s after an interrupt and
+# then removes what is left. Killing it sooner would leave containers behind.
+TERM_GRACE_SEC = 180
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 

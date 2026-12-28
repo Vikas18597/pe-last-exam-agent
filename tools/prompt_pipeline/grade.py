@@ -21,7 +21,7 @@ from .proof import COMPLETE, number, pointer, seal
 
 # These have a cause every run shares, so nothing more is submitted. Any other
 # failure belongs to one attempt and never cancels the rest of the batch.
-HALTING = frozenset({"model_mismatch", "input_changed"})
+HALTING = frozenset({"model_mismatch", "input_changed", "input_unconfirmed"})
 ACCESS_MARKERS = (
     b"GatedRepoError", b"401 Client Error", b"403 Client Error", b"401 Unauthorized", b"403 Forbidden",
     b"PERMISSION_DENIED", b"UNAUTHENTICATED", b"invalid_api_key", b"AuthenticationError", b"PermissionDeniedError",
@@ -58,6 +58,21 @@ def _artifacts_accepted(work: Path, request: dict[str, Any]) -> bool:
         return False
 
 
+def _used_input(result: Path, work: Path) -> Path | None:
+    """The tasks folder that the official run recorded above this trial's own folder."""
+    for parent in result.parent.parents:
+        if parent == work:
+            break
+        try:
+            used = strict_json_load_file(parent / "results.json").get("tasks_dir")
+        except FileNotFoundError:
+            continue
+        except (OSError, GarageError, AttributeError, UnicodeDecodeError):
+            break
+        return Path(used) if isinstance(used, str) else None
+    return None
+
+
 def _outcome(launch: Path, prompt_sha256: str, request: dict[str, Any], finish: dict[str, Any]) -> dict[str, Any]:
     work = launch / "work"
     rules = request["grading"]
@@ -87,6 +102,8 @@ def _outcome(launch: Path, prompt_sha256: str, request: dict[str, Any], finish: 
         return failed("input_changed")
     if len(results) != 1:
         return failed("no_result" if not results else "extra_results")
+    if _used_input(results[0], work) != Path(rules["input_path"]).parent:
+        return failed("input_unconfirmed")
 
     try:
         result = strict_json_load_file(results[0])

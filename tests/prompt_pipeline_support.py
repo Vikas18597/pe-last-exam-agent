@@ -29,6 +29,7 @@ MODEL = "google-cloud/gemini-4-neon"
 OPUS = "openai-compatible/claude-opus-5.5"
 OPUS_SERVED = "claude-opus-5.5"
 ADAPTER_URL = "http://localhost:8765/v1"
+PROXY_URL = "http://proxy.invalid:9000/models"
 # /tmp can be memory-only on Linux, which the pipeline refuses for its state.
 DISK = "/var/tmp" if os.path.isdir("/var/tmp") else None
 FROZEN_PROMPT = REPO_ROOT / "harness" / "prompts" / "system_baseline.txt"
@@ -39,9 +40,12 @@ FAKE_RUN = '''
 import argparse, hashlib, json, os, pathlib, re, subprocess, sys, time, uuid
 p = argparse.ArgumentParser()
 p.add_argument("entry", type=pathlib.Path)
-for flag in ("--tasks", "--trials", "--attempts", "--env-file", "--model-base-url"):
+for flag in ("--tasks", "--trials", "--attempts", "--env-file", "--model-base-url", "--tasks-dir"):
     p.add_argument(flag)
 a = p.parse_args()
+tasks_dir = pathlib.Path(a.tasks_dir).resolve()
+if not (tasks_dir / a.tasks / "task.toml").is_file():
+    sys.exit("no such task")
 world = pathlib.Path(os.environ["FAKE_WORLD"])
 prompt = (a.entry / "harness/prompts/system_baseline.txt").read_bytes()
 pin = hashlib.sha256(prompt).hexdigest() in (a.entry / "harness/agent.py").read_text(encoding="utf-8")
@@ -55,14 +59,22 @@ def declared(name):
     return re.findall(rf'^ *{name}: *"?([^"\\s]+)', manifest, re.M)[0]
 changed = subprocess.run(["git", "log", "--format=", "--name-only", "--grep=^Practice "], cwd=a.entry,
                          capture_output=True, text=True, check=True).stdout.split()
-event = {"model_api": declared("model_api"), "effort": declared("REASONING_EFFORT"), "changed": sorted(changed),
+# Like the official runner: the key file wins over the environment.
+keys = dict(line.split("=", 1) for line in pathlib.Path(a.env_file).read_text().split())
+address = a.model_base_url
+if declared("model_api").startswith("google-cloud/"):
+    if address:
+        sys.exit("--model-base-url is not for this provider")
+    address = {**os.environ, **keys}["MODEL_PROXY_URL"]
+event = {"model_api": declared("model_api"), "address": address, "effort": declared("REASONING_EFFORT"), "changed": sorted(changed),
          "key": key, "trial": trial, "pid": os.getpid(), "pinned": pin, "argv": sys.argv[2:],
          "stdin": sys.stdin.read(), "offline": os.environ.get("HF_HUB_OFFLINE")}
 def log(kind):
     (world / "calls" / f"{time.time_ns()}-{kind}-{trial}.json").write_text(
         json.dumps({**event, "kind": kind, "at": time.time()}))
 log("start")
-out = pathlib.Path("jobs") / "job" / trial
+run = pathlib.Path("runs") / "invented-20260101"
+out = run / "attempt1" / "jobs" / "dev" / trial
 (out / "verifier").mkdir(parents=True)
 (world / "containers" / name).write_text("100MiB")
 hold = world / "hold"
@@ -99,6 +111,10 @@ rewards = {} if do.get("partial") else {"reward": score, **do.get("extra", {})}
     "verifier_result": {"rewards": rewards},
     "exception_info": do.get("exception"),
 }))
+record = {"tasks_dir": do.get("recorded_dir", str(tasks_dir))} if do.get("records", True) else {"tasks_repo": "x"}
+(run / "results.json").write_text(json.dumps(record))
+if do.get("edits_input"):
+    (tasks_dir / a.tasks / "instruction.md").write_text("changed")
 if do.get("block_proof"):
     attempt = pathlib.Path.cwd().parents[2]
     (attempt.parents[1] / "proof").mkdir(exist_ok=True)
@@ -181,13 +197,15 @@ class Lab:
             self.root / "ple-src",
             {
                 "docs/rules.md": RULES.encode(), "eval/run.py": FAKE_RUN.encode(),
-                "kit/__main__.py": FAKE_KIT.encode(), ".gitignore": b"jobs/\n__pycache__/\n",
+                "kit/__main__.py": FAKE_KIT.encode(), ".gitignore": b"runs/\n__pycache__/\n",
             },
             origin="https://github.com/google-research/ple.git",
         )
         instruction = "Invented fixture: size a pretend bracket for a pretend shelf in a pretend room."
-        (self.root / "input").mkdir()
-        (self.root / "input" / "instruction.md").write_text(instruction, encoding="utf-8")
+        self.task = self.root / "input" / TASK
+        self.task.mkdir(parents=True)
+        (self.task / "instruction.md").write_text(instruction, encoding="utf-8")
+        (self.task / "task.toml").write_text("# invented\n", encoding="utf-8")
         index = build_leakage_index(
             task_sources=[
                 {"task_id": TASK, "is_holdout": False, "instruction_text": instruction},
@@ -195,8 +213,8 @@ class Lab:
             ]
         )
         self._write("index.json", index)
-        self._write("route.env", {})
-        self._write("adapter.env", {})
+        for name in ("route.env", "adapter.env"):
+            (self.root / name).write_text("INVENTED_KEY=none\n", encoding="utf-8")
         self.config = {
             "evidence": evidence,
             "authorization": "authorization.json",
@@ -205,21 +223,21 @@ class Lab:
             "model": {"id": MODEL, "served_as": "gemini-4-neon", "reasoning_effort": "high"},
             "task": {"id": TASK, "grading": "checks", "score_weights": [0.4, 0, 0.6], "verifier_peak_mib": 650},
             "input": {
-                "source": "invented/fixture", "revision": "r1", "path": "input",
-                "sha256": tree_sha256(self.root / "input"), "instruction": "instruction.md",
+                "source": "invented/fixture", "revision": "r1", "path": f"input/{TASK}",
+                "sha256": tree_sha256(self.task), "instruction": "instruction.md",
             },
             "leakage_index": {"path": "index.json", "sha256": sha256_file(self.root / "index.json")},
             "scorer": {
                 "checkout": "ple-src", "revision": scorer, "launcher": [sys.executable],
                 "env": {"FAKE_WORLD": str(self.world)},
-                "result_glob": "official/jobs/*/*/result.json",
+                "result_glob": "official/runs/*/attempt*/jobs/dev/*/result.json",
                 "served_models_pointer": "/agent_result/metadata/models",
                 "score_map": {
                     "file": "verifier/grade.json", "items": "/designs", "met": "/met", "total": "/of",
                     "gate": "/hard_ok", "objective": "/value", "naive_objective": "/plain",
                 },
             },
-            "route": {"env_file": "route.env", "model_base_url": None},
+            "route": {"env_file": "route.env", "model_base_url": PROXY_URL},
             "repeats": 1,
             "limits": {
                 "max_active": 2, "run_timeout_sec": 120, "batch_wall_sec": 600, "admission_wait_sec": 0,
@@ -236,7 +254,7 @@ class Lab:
             "expires_utc": "2999-01-01T00:00:00Z", "evidence": evidence,
             "entry_revision": entry, "scorer_revision": scorer,
             "input_source": "invented/fixture", "input_revision": "r1",
-            "task_ids": [TASK], "models": [MODEL], "max_repeats": 5, "max_active": 2,
+            "task_ids": [TASK], "models": {MODEL: PROXY_URL}, "max_repeats": 5, "max_active": 2,
             "max_attempts": 50, "max_credits": 50, "meter": "invented-meter",
             "gates": {g: "confirmed" for g in ("data-permission", "runtime-location", "model-access-budget")},
         }
@@ -247,7 +265,7 @@ class Lab:
         self.config["models"] = {
             OPUS: {"served_as": OPUS_SERVED, "env_file": "adapter.env", "model_base_url": ADAPTER_URL},
         }
-        self.authorization["models"] = [MODEL, OPUS]
+        self.authorization["models"] = {MODEL: PROXY_URL, OPUS: ADAPTER_URL}
         self.save()
 
     def drop_scoring_rule(self) -> None:

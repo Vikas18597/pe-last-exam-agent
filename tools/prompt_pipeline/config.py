@@ -20,7 +20,7 @@ from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
-from .models import ADAPTER, ELISION_ON, declared_model, select
+from .models import ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, declared_model, select
 from .proof import RULE_WEIGHTS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -77,6 +77,26 @@ def _below(value: Any) -> bool:
     return _text(value) and not value.startswith("/") and not {"..", "\\", ":"} & {*value.split("/"), *value}
 
 
+def _plain_below(value: Any) -> bool:
+    """A path below some folder, with every step spelled out."""
+    return _below(value) and "**" not in value and not {"", "."} & set(value.split("/"))
+
+
+def _result_glob(value: Any) -> bool:
+    # The folder that holds result.json is the trial: its name finds the run's
+    # containers and its files are the proof, so it must be a real folder.
+    return _plain_below(value) and value.endswith("/result.json")
+
+
+def _kept_file(value: Any) -> bool:
+    """Only these files of a trial are kept as proof; see `proof.seal`."""
+    return _plain_below(value) and (value == "result.json" or value.startswith("verifier/"))
+
+
+def _addresses(value: Any) -> bool:
+    return isinstance(value, dict) and bool(value) and all(_text(k) and _text(v) for k, v in value.items())
+
+
 def _or_null(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
     return lambda value: value is None or check(value)
 
@@ -95,7 +115,7 @@ def _env(value: Any) -> bool:
 # Where this task's grader saves each graded item. Read it from the approved
 # local grader; nothing here is guessed.
 SCORE_MAP_SHAPE: dict[str, Any] = {
-    "file": _below,
+    "file": _kept_file,
     "items": _pointer,
     "met": _pointer,
     "total": _pointer,
@@ -126,7 +146,7 @@ CONFIG_SHAPE: dict[str, Any] = {
     "leakage_index": {"path": _text, "sha256": _hex(64)},
     "scorer": {
         "checkout": _text, "revision": _hex(40), "launcher": _argv, "env": _env,
-        "result_glob": _text, "served_models_pointer": _pointer,
+        "result_glob": _result_glob, "served_models_pointer": _pointer,
         "score_map": SCORE_MAP_SHAPE,
     },
     "route": ROUTE_SHAPE,
@@ -151,7 +171,7 @@ AUTHORIZATION_SHAPE: dict[str, Any] = {
     "input_source": _text,
     "input_revision": _text,
     "task_ids": _texts,
-    "models": _texts,
+    "models": _addresses,  # each approved model with the one address it may use
     "max_repeats": _whole(1),
     "max_active": _whole(1),
     "max_attempts": _whole(1),
@@ -243,6 +263,35 @@ class Settings:
             blockers.append(f"state_dir: must be writable with {needed} MiB free, or results could not be kept")
         return blockers
 
+    def launch_blocker(self) -> str | None:
+        """What changed on disk since the batch was checked. Ask right before each run."""
+        try:
+            if tree_sha256(self.path(self.raw["input"]["path"])) != self.raw["input"]["sha256"]:
+                return "input_changed"
+        except (OSError, PipelineError):
+            return "input_changed"
+        route = self.raw["route"]
+        env_file = self.path(route["env_file"]) if route["env_file"] else None
+        if not _keeps_address(self.raw["model"]["id"], env_file, route["model_base_url"]):
+            return "route_changed"
+        return None
+
+
+def _keeps_address(model: str, env_file: Path | None, address: str) -> bool:
+    """False when the key file could send this model somewhere else.
+
+    The official runner lets that file win over the environment. So it may leave
+    the address out or repeat it on one plain line, and nothing else.
+    """
+    if env_file is None or not model.startswith(PROXIED):
+        return True
+    try:
+        text = env_file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    named = [line.strip() for line in re.split(r"[\r\n]+", text) if PROXY_VARIABLE in line]
+    return named in ([], [f"{PROXY_VARIABLE}={address}"])
+
 
 def _can_keep_files(state: Path, needed_mib: int) -> bool:
     try:
@@ -292,6 +341,8 @@ def _check_authorization(raw: dict[str, Any], auth: dict[str, Any], problems: li
         problems.append("authorization.task_ids: does not cover the configured task")
     if raw["model"]["id"] not in auth["models"]:
         problems.append("authorization.models: does not cover the model of this batch")
+    elif raw["route"]["model_base_url"] != auth["models"][raw["model"]["id"]]:
+        problems.append("authorization.models: approves this model at another address than the configured one")
     if raw["repeats"] > auth["max_repeats"]:
         problems.append("authorization.max_repeats: lower than config.repeats")
     if raw["limits"]["max_active"] > auth["max_active"]:
@@ -348,6 +399,9 @@ def _check_input(raw: dict[str, Any], path: Path, linter: LeakageLinter | None, 
     except (OSError, PipelineError):
         problems.append("input: the approved local input is missing or unreadable")
         return
+    # The official runner is pointed at this very folder and finds it by task ID.
+    if path.name != raw["task"]["id"] or not (path / "task.toml").is_file():
+        problems.append("input.path: must be the task's own folder, named after the task ID and holding task.toml")
     if linter and linter.is_holdout_instruction_hash(instruction):
         problems.append("input.instruction: this is a holdout task")
 
@@ -425,8 +479,14 @@ def load_settings(config_path: Path, problems: list[str], model: str | None = No
     if env_file and not resolve(env_file).is_file():
         problems.append("route.env_file: file not found")
     url = raw["route"]["model_base_url"]
-    if url and (urlsplit(url).scheme not in ("http", "https") or "@" in url or "?" in url):
+    if not raw["model"]["id"].startswith((ADAPTER, PROXIED)):
+        problems.append(f"model.id: only {PROXIED} and {ADAPTER} models can be held to an approved address")
+    if not url:
+        problems.append("route.model_base_url: the exact address of the model is required")
+    elif urlsplit(url).scheme not in ("http", "https") or re.search(r"[@?#$\s]", url):
         problems.append("route.model_base_url: must be a plain http(s) URL without credentials")
+    elif env_file and resolve(env_file).is_file() and not _keeps_address(raw["model"]["id"], resolve(env_file), url):
+        problems.append(f"route.env_file: may set {PROXY_VARIABLE} only to route.model_base_url, on one plain line")
     if any(SECRET_NAME.search(name) for name in raw["scorer"]["env"]):
         problems.append("scorer.env: looks like a secret; keep secrets in route.env_file")
     if not _ignored_or_outside(resolve(raw["state_dir"])):
