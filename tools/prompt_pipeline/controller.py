@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -15,10 +16,11 @@ from tools.garage._common import (
     utc_now_iso,
 )
 
-from . import PipelineError, resources
+from . import PipelineError, proof, resources
 from .config import PRACTICE, Prompt, Settings
-from .grade import COMPLETE, HALTING, grade, trial_dirs
+from .grade import HALTING, grade, trial_dirs
 from .package import build_entry, clone_at
+from .proof import COMPLETE, VERIFIED
 from .store import Ledger, OsLock, create_exclusive, is_held, read_json, write_json
 from .worker import start_detached
 
@@ -178,7 +180,6 @@ class Controller:
             "run_identity": self.identity,
             "grading": {
                 "task": raw["task"]["id"],
-                "score_weights": raw["task"]["score_weights"],
                 "served_as": raw["model"]["served_as"],
                 "served_models_pointer": scorer["served_models_pointer"],
                 "result_glob": scorer["result_glob"],
@@ -242,8 +243,7 @@ class Controller:
             _say(f"started   {self._label(attempt)} job {job['job_id']}")
         finish = read_json(launch / "exit.json")
         if finish:
-            verdict = grade(launch, read_json(launch / "request.json") or {}, finish)
-            self._finish(attempt, verdict.pop("outcome"), **verdict, ended_at=finish["ended_at"], exit_code=finish["rc"])
+            self._settle(attempt, finish)
         elif alive:
             return
         elif (read_json(launch / "resolved.json") or {}).get("stopped") is True:
@@ -255,6 +255,39 @@ class Controller:
             self._uncertain(attempt, "the run ended without a saved exit")
         elif time.time() > (launch / "job.json").stat().st_mtime + self._request_timeout(launch) + STOP_ALLOWANCE_SEC:
             self._uncertain(attempt, "the run lost its worker and outlived its time limit")
+
+    def _settle(self, attempt: dict[str, Any], finish: dict[str, Any]) -> None:
+        launch = self._launch_dir(attempt)
+        request = read_json(launch / "request.json") or {}
+        binding = {
+            **{key: attempt.get(key) for key in ("id", "launches", "arm", "prompt_sha256", "job_id")},
+            "package_commit": request["package_commit"],
+            "run_identity": request["run_identity"],
+        }
+        verdict = grade(self.state, launch, binding, request, finish)
+        self._finish(attempt, verdict.pop("outcome"), **verdict, ended_at=finish["ended_at"], exit_code=finish["rc"])
+
+    def _recheck(self) -> None:
+        """Proves finished runs again from their kept files. Never starts one."""
+        for attempt in self._mine():
+            if attempt["state"] != "finished" or attempt["outcome"] != COMPLETE:
+                continue
+            evidence = self._evidence(attempt)
+            if evidence is None:
+                continue
+            new = proof.check(self.state, evidence, self.raw["scorer"]["score_map"])
+            launch = self._launch_dir(attempt)
+            if new.get("reason") == "evidence_not_saved" and (launch / "work").is_dir():
+                self._settle(attempt, read_json(launch / "exit.json"))
+            elif new != attempt["score_check"]:
+                self.ledger.append("rechecked", attempt=attempt["id"], score_check=new)
+                _say(f"rechecked {self._label(attempt)} {self._verdict(new)}")
+
+    @staticmethod
+    def _verdict(check: dict[str, Any]) -> str:
+        if check["status"] == VERIFIED:
+            return f"score {check['score']} verified"
+        return f"score not verified: {check['reason']}; {check['next_step']}"
 
     def _request_timeout(self, launch: Path) -> int:
         return (read_json(launch / "request.json") or {})["timeout_sec"]
@@ -280,7 +313,7 @@ class Controller:
             self.ledger.append("uncertain", attempt=attempt["id"], reason=reason)
             _say(f"uncertain {self._label(attempt)}: {reason}; it will not be resubmitted")
 
-    def _finish(self, attempt: dict[str, Any], outcome: str, score: float | None = None, **details: Any) -> None:
+    def _finish(self, attempt: dict[str, Any], outcome: str, **details: Any) -> None:
         request = read_json(self._launch_dir(attempt) / "request.json") or {}
         identity = request.get("run_identity", self.identity)
         evidence = {
@@ -292,19 +325,22 @@ class Controller:
             "run_identity_sha256": canonical_sha256(identity),
             "package_commit": request.get("package_commit"),
             "outcome": outcome,
-            "score": score,
             **details,
         }
-        digest = write_json(self.state / "evidence" / f"{attempt['id']}.json", evidence)
-        self.ledger.append(
-            "finished", attempt=attempt["id"], outcome=outcome, evidence_sha256=digest
-        )
-        _say(f"finished  {self._label(attempt)} {outcome} score {score}")
+        try:
+            digest = write_json(self.state / "evidence" / f"{attempt['id']}.json", evidence)
+            check = proof.check(self.state, evidence, self.raw["scorer"]["score_map"])
+            self.ledger.append(
+                "finished", attempt=attempt["id"], outcome=outcome, evidence_sha256=digest, score_check=check
+            )
+        finally:
+            # The run is over either way, so a full disk must not leave it holding containers.
+            self._release([attempt])
+        _say(f"finished  {self._label(attempt)} run {outcome}; {self._verdict(check)}")
         if outcome == "access_denied" and attempt["authorization_sha256"] not in self.ledger.denied_authorizations:
             self.ledger.append(
                 "access_denied", attempt=attempt["id"], authorization_sha256=attempt["authorization_sha256"]
             )
-        self._release([attempt])
 
     def _trials(self, attempt: dict[str, Any]) -> list[str]:
         root = self.state / "attempts" / attempt["id"]
@@ -316,7 +352,7 @@ class Controller:
 
     def _release(self, attempts: Sequence[dict[str, Any]]) -> None:
         """Stops leftover containers that belong to finished runs, and nothing else."""
-        trials = {a["id"]: self._trials(a) for a in attempts if a["state"] == "finished"}
+        trials = {a["id"]: self._trials(a) for a in attempts}
         if not any(trials.values()):
             return
         docker = self.raw["resources"]["docker"]
@@ -338,8 +374,13 @@ class Controller:
     # The batch
 
     def _why_stop(self) -> str | None:
-        outcomes = [a["outcome"] for a in self._mine() if a["state"] == "finished"]
-        halting = sorted(HALTING.intersection(outcomes))
+        finished = [a for a in self._mine() if a["state"] == "finished"]
+        halting = sorted(HALTING.intersection(a["outcome"] for a in finished))
+        checks = [a["score_check"] or {} for a in finished]
+        reasons = {check.get("reason") for check in checks}
+        halting += sorted(proof.HALTING & reasons)
+        if not any(check.get("status") == VERIFIED for check in checks):
+            halting += sorted(proof.UNREADABLE & reasons)
         if halting:
             return halting[0]
         if self.settings.authorization_sha256 in self.ledger.denied_authorizations:
@@ -409,6 +450,7 @@ class Controller:
             if self.batch not in self.ledger.batches:
                 # Check before recording, so a refused batch leaves no trace.
                 self._fold_plan(new)
+            self._recheck()
             pending = any(a["state"] == "planned" for a in self._mine())
             unsettled = any(a["state"] in ACTIVE for a in self._mine())
             if pending:
@@ -425,7 +467,7 @@ class Controller:
                 f"with baseline, at most {self.limits['max_active']} at a time"
             )
             self._loop()
-            self._release(self._mine())
+            self._release([a for a in self._mine() if a["state"] == "finished"])
             summary = self._summary()
             write_json(self.summary_path, summary)
             return (0 if summary["status"] == "complete" else 1), summary
@@ -448,14 +490,23 @@ class Controller:
             return None
         return read_json(path)
 
+    def _score_check(self, attempt: dict[str, Any]) -> dict[str, Any]:
+        """The latest check, which counts only while its evidence is unchanged."""
+        if attempt["state"] != "finished":
+            return proof.unverified("run_not_complete")
+        if self._evidence(attempt) is None:
+            return proof.unverified("evidence_changed")
+        return attempt["score_check"] or proof.unverified("evidence_not_saved")
+
     def _repeated(self) -> set[str]:
         """Attempts that point at an official result some other attempt also uses."""
         users: dict[str, set[str]] = {}
         for attempt in self.ledger.attempts.values():
             evidence = self._evidence(attempt)
             if evidence and evidence["outcome"] == COMPLETE:
-                for key in (evidence["official_trial_id"], evidence["official_files_sha256"]["result"]):
-                    users.setdefault(key, set()).add(attempt["id"])
+                for key in (evidence["official_trial_id"], evidence.get("official_result_sha256")):
+                    if key:
+                        users.setdefault(key, set()).add(attempt["id"])
         return {attempt for group in users.values() if len(group) > 1 for attempt in group}
 
     def _compare(self, attempts: list[dict[str, Any]], repeated: set[str], whole: bool) -> dict[str, Any]:
@@ -465,18 +516,19 @@ class Controller:
         deltas = []
         for attempt in attempts:
             pair = self.ledger.attempts[attempt["pair"]]
-            ours, base = self._evidence(attempt), self._evidence(pair)
-            if not ours or ours["outcome"] != COMPLETE:
-                reasons.add("candidate_not_complete")
-            if not base or base["outcome"] != COMPLETE:
-                reasons.add("baseline_not_complete")
+            for side, run in (("candidate", attempt), ("baseline", pair)):
+                report = self._report(run)
+                if report["outcome"] != COMPLETE:
+                    reasons.add(f"{side}_not_complete")
+                elif report["score_check"]["status"] != VERIFIED:
+                    reasons.add(f"{side}_score_unverified")
             if {attempt["id"], pair["id"]} & repeated:
                 reasons.add("repeated_official_result")
-            if ours and base:
-                if ours["run_identity_sha256"] != base["run_identity_sha256"]:
-                    reasons.add("unmatched_settings")
-                elif ours["outcome"] == base["outcome"] == COMPLETE:
-                    deltas.append(ours["score"] - base["score"])
+            ours, base = self._evidence(attempt), self._evidence(pair)
+            if ours and base and ours["run_identity_sha256"] != base["run_identity_sha256"]:
+                reasons.add("unmatched_settings")
+            if not reasons:
+                deltas.append(self._score_check(attempt)["score"] - self._score_check(pair)["score"])
         if reasons:
             return {"status": "withheld", "reasons": sorted(reasons)}
         return {"status": "compared", "matched_pairs": len(deltas), "mean_delta": sum(deltas) / len(deltas)}
@@ -487,26 +539,36 @@ class Controller:
         outcome = attempt["outcome"] if state == "finished" else {"planned": "not_submitted"}.get(state, state)
         if state == "finished" and evidence is None:
             outcome = "evidence_changed"
-        return {
+        check = self._score_check(attempt)
+        report = {
             "attempt": attempt["id"],
             "job_id": attempt.get("job_id"),
             "outcome": outcome,
-            "score": evidence["score"] if evidence else None,
+            "score": check.get("score"),
+            "score_check": {
+                key: check[key] for key in ("status", "reason", "next_step", "unexplained_values") if key in check
+            },
             "released_containers": attempt.get("released", []),
         }
+        if evidence and outcome == COMPLETE and check["status"] != VERIFIED:
+            report["unverified_reward"] = evidence.get("reported_reward")
+        return report
+
+    def _proven(self, attempt: dict[str, Any]) -> bool:
+        return self._report(attempt)["outcome"] == COMPLETE and self._score_check(attempt)["status"] == VERIFIED
 
     def _group(self, attempts: list[dict[str, Any]]) -> dict[str, Any]:
         reports = [self._report(attempt) for attempt in attempts]
-        complete = all(report["outcome"] == COMPLETE for report in reports)
+        proven = all(self._proven(attempt) for attempt in attempts)
         return {
-            "status": "complete" if complete else "incomplete",
+            "status": "complete" if proven else "incomplete",
             "attempts": reports,
-            "mean_score": sum(r["score"] for r in reports) / len(reports) if complete else None,
+            "mean_score": sum(r["score"] for r in reports) / len(reports) if proven else None,
         }
 
     def _summary(self) -> dict[str, Any]:
         repeated = self._repeated()
-        whole = all(self._report(a)["outcome"] == COMPLETE and a["id"] not in repeated for a in self._mine())
+        whole = all(self._proven(a) and a["id"] not in repeated for a in self._mine())
         rows = []
         for row in self.plan["prompts"]:
             attempts = [self.ledger.attempts[a["id"]] for a in row["attempts"]]
@@ -520,10 +582,9 @@ class Controller:
             )
         mine = self._mine()
         baseline = self._group([a for a in mine if a["arm"] == "baseline"])
-        outcomes: dict[str, int] = {}
-        for attempt in mine:
-            outcome = self._report(attempt)["outcome"]
-            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        reports = [self._report(attempt) for attempt in mine]
+        outcomes = Counter(report["outcome"] for report in reports)
+        checks = Counter(r["score_check"].get("reason", VERIFIED) for r in reports)
         deltas = [r["comparison"]["mean_delta"] for r in rows if r["comparison"]["status"] == "compared"]
         return {
             "batch": self.batch,
@@ -542,6 +603,9 @@ class Controller:
                 "prompts_complete": sum(r["status"] == "complete" for r in rows),
                 "attempts": len(mine),
                 "attempt_outcomes": dict(sorted(outcomes.items())),
+                "runs_completed": outcomes[COMPLETE],
+                "scores_verified": checks[VERIFIED],
+                "score_checks": dict(sorted(checks.items())),
                 "prompts_compared": len(deltas),
                 "better": sum(d > 1e-9 for d in deltas),
                 "same": sum(abs(d) <= 1e-9 for d in deltas),

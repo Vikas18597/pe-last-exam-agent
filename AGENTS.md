@@ -154,7 +154,11 @@ its [README](tools/prompt_pipeline/README.md) first):
 
 ```sh
 python -m tools.prompt_pipeline PROMPTS...
+python -m tools.prompt_pipeline --audit    # prove saved scores again; run before deleting a machine
 ```
+
+It trusts a score only when it can rebuild it from every graded item, so it
+refuses the total-only `(1.0, 0.0, 0.0)` tasks that `CHK-6` allows.
 
 Kaggle CLI on Windows: `python -m kaggle ...` with `PYTHONIOENCODING=utf-8`.
 Never print or commit the Kaggle token, `HF_TOKEN` or model keys; pass keys

@@ -43,7 +43,16 @@
     ],
     "env": {},
     "result_glob": "<path-pattern-to-result.json-below-the-run-folder>",
-    "served_models_pointer": "</json/pointer/to/served/models>"
+    "served_models_pointer": "/<json>/<pointer>/<to-served-models>",
+    "score_map": {
+      "file": "verifier/<file-with-one-entry-per-graded-item>",
+      "items": "/<pointer-to-the-list-of-items>",
+      "met": "/<constraints-met-after-any-forfeits>",
+      "total": "/<constraints-in-total>",
+      "gate": "/<true-when-every-hard-constraint-is-met>",
+      "objective": "/<objective-O>",
+      "naive_objective": null
+    }
   },
   "route": {
     "env_file": "<file-with-model-key.env>",
@@ -67,6 +76,7 @@
     "probe": null,
     "docker": [
       "docker"
-    ]
+    ],
+    "min_free_disk_mib": 2048
   }
 }

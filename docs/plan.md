@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-27 (offline prompt pipeline added).**
+**Last updated: 2026-12-28 (prompt pipeline now proves scores from kept files).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -67,8 +67,9 @@ Issues; each work item below becomes one Issue when it starts.
   [readiness](readiness.md#model-access-budget).
 - **Prompt pipeline:** [one command](../tools/prompt_pipeline/README.md) runs
   one or many prompts through the official evaluator for practice and
-  compares each with the frozen prompt. It is proven offline with invented
-  data. A live run still waits on [readiness](readiness.md).
+  compares each with the frozen prompt. It keeps the official grader files of
+  every run and compares only scores it can rebuild from them. It is proven
+  offline with invented data. A live run still waits on [readiness](readiness.md).
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
   fixed allowance and never runs a tool call from a cut reply. Within a
@@ -349,6 +350,12 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#results)
+  now reports "the run worked" and "the score is proven" separately. It keeps
+  the grader files before clean-up, rebuilds each score from its items, says
+  why when it cannot, and can repeat that check later with `--audit`. Tasks
+  that report only a total are refused there. Offline change; no evaluation
+  was run.
 - 2026-12-27: added the [prompt pipeline](../tools/prompt_pipeline/README.md):
   a restartable practice batch for one or many prompts, tested offline only.
   No evaluation was run, so the run log and readiness gates are unchanged.

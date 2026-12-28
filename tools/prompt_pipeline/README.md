@@ -36,6 +36,26 @@ made. See [what only a live run can prove](#what-only-a-live-run-can-prove).
    [readiness gates](../../docs/readiness.md). The example is deliberately
    not approved.
 
+`scorer.score_map` says where this task's grader saves each graded item. Read
+it from the grader in the approved local task folder; never guess it. `file`
+is relative to the trial folder. The rest are JSON pointers: `items` is the
+list, and the others are looked up inside each item.
+
+| Field | Meaning in the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md) |
+|---|---|
+| `met`, `total` | constraints met (after any forfeits) and constraints in total |
+| `gate` | true when every hard constraint is met |
+| `objective` | the raw objective `O` |
+| `naive_objective` | the baseline `O_naive`; `null` when the task has none |
+
+A task that reports only one ready-made total is refused, because comparing a
+total with itself proves nothing.
+
+`state_dir` must be on a disk that survives a shutdown, with at least
+`resources.min_free_disk_mib` free. The pipeline can detect a memory-only
+folder on Linux. It cannot tell whether a cloud disk is deleted with its
+machine, so check that yourself.
+
 Keep keys in the file named by `route.env_file`. The pipeline passes on its
 path and never reads or copies it.
 
@@ -54,10 +74,16 @@ nothing and exits with 2.
    and its hash pin changed. The real `harness/` files are never touched.
 4. Starts at most `limits.max_active` runs (never more than 2) and only when
    memory allows and no other task containers are running. The rest wait.
-5. Grades from the official result files only. It checks the task, the model
-   that answered, the input, the artifacts and the score arithmetic.
-6. Stops leftover containers that belong to its own finished runs.
-7. Writes evidence per attempt and one summary per batch.
+5. When a run ends, copies the official result and grader files to
+   `state/proof/` before anything else, whether the run worked or not. The
+   copy records the attempt, job, prompt, model, input and scorer.
+6. Decides whether **the run worked**: the right task, model, input and
+   artifacts, and a reward.
+7. Separately decides whether **the score is proven**, by rebuilding it from
+   every item in that copy.
+8. Stops leftover containers that belong to its own finished runs, even when
+   saving failed.
+9. Writes evidence per attempt and one summary per batch.
 
 ## Restarting
 
@@ -69,6 +95,8 @@ stop it. Run the same command again at any time:
 | Batch still running | Waits up to `lock_wait_sec`, then exits with 2 if it is still busy. Starts nothing twice. |
 | Batch finished | Prints the same summary. Starts nothing. |
 | Runner crashed | Picks up runs that are still going, then starts the rest. |
+| Runner crashed while saving a result | Saves and checks that result. Does not repeat the run. |
+| A score could not be proven | Checks the kept files again, for example after a `score_map` fix. Does not repeat the run. |
 | A run's fate is unknown | Marks it `uncertain`. It is never started again and keeps its slot and containers. |
 
 - To repeat a finished batch on purpose, add `--repeat-label NAME`.
@@ -83,26 +111,66 @@ stop it. Run the same command again at any time:
 ## Results
 
 `state/batches/<batch>/summary.json` has one row per prompt and one set of
-totals. `state/evidence/` has one file per attempt. Neither holds task text or
-prompt text. `state/attempts/` and `state/runners/` hold raw logs and prompts:
-keep them local.
+totals. Each attempt has two separate answers:
+
+- `outcome`: did the run work? `complete` means yes.
+- `score_check`: is the score proven? `verified` means the pipeline rebuilt it
+  from every graded item to within 0.000001.
+
+`score` is filled in only when it is verified. Otherwise the official number
+is shown as `unverified_reward`, with a `reason` and a `next_step`:
+
+| Reason | Meaning |
+|---|---|
+| `run_not_complete` | There is no finished run to check. |
+| `components_missing` | The items, or a field in one of them, are not where `score_map` says. |
+| `components_malformed` | A saved value cannot be used. |
+| `score_mismatch` | The items do not add up to the reward. |
+| `records_disagree` | The official files contradict each other. |
+| `evidence_not_saved` | The files could not be copied. |
+| `proof_missing`, `proof_changed`, `proof_of_another_run`, `evidence_changed` | The kept files are gone, edited or from another run. |
+| `unsupported_rule` | The task has no documented rule per item. |
+
+Totals that agree with each other are not proof. A number next to the score
+with no documented meaning is counted as `unexplained_values`. It is kept, but
+never used, and it neither proves nor spoils a score.
+
+`state/evidence/` has one file per attempt. Summaries, evidence and logs hold
+no task text, prompt text or grader output. `state/proof/`, `state/attempts/`
+and `state/runners/` do hold private content: keep them on the approved
+machine.
+
+To prove every saved score again later:
+
+```sh
+python -m tools.prompt_pipeline --audit
+```
+
+It needs only `state/` and the config. It starts nothing and changes no
+result. **Run it before shutting down or deleting a machine**, and keep
+`state/` if anything is unproven.
 
 One failed run does not cancel the others. New runs stop only for a cause they
-all share: lost access, the wrong model, a score that does not add up, a
-changed input, an expired approval, the `STOP` file, or a time or memory limit.
+all share: lost access, the wrong model, a changed input, a result that could
+not be saved, a score that does not add up, no readable score at all so far,
+an expired approval, the `STOP` file, or a time, memory or disk limit.
 
 A prompt is compared with the baseline only when **every** run in the batch is
-complete and each pair has the same settings. Otherwise the comparison says
-`withheld` and why. A real score of zero counts as a score.
+complete, every score is verified and each pair has the same settings.
+Otherwise the comparison says `withheld` and why. A real score of zero counts
+as a score.
 
-Exit codes: `0` all complete, `1` finished with failures or gaps, `2` not
-ready.
+Exit codes: `0` all runs complete and all scores verified, `1` finished with
+failures or gaps, `2` not ready. `--audit` uses the same codes.
 
 ## What only a live run can prove
 
 - Where the official run writes `result.json` and records the model that
   answered. Set `scorer.result_glob` and `scorer.served_models_pointer` from a
   real result. Wrong values give a failure, not a score.
+- That the grader really saves every item, and where. The public documents name
+  the grader's files but not the fields inside. If it does not save them, the
+  score stays unverified.
 - That `kit artifacts` accepts a run of one task, and that the launcher works
   offline from a fresh checkout copy.
 - That offline Hugging Face mode makes the evaluator use the approved input
@@ -118,8 +186,9 @@ ready.
 ## Tests
 
 ```sh
-python -m unittest tests.test_prompt_pipeline
+python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline
 ```
 
-They drive the real command. Only the official checkout, Docker and the memory
+The first file covers the score rule with numbers worked by hand. The second
+drives the real command. Only the official checkout, Docker and the memory
 probe are stand-ins.

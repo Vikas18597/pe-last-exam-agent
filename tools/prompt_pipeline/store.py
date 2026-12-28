@@ -23,7 +23,7 @@ from . import PipelineError
 SHARING_RETRY_SEC = 10
 
 
-def _when_free(action: Callable[[], Any]) -> Any:
+def when_free(action: Callable[[], Any]) -> Any:
     """Windows refuses to open a file while another process swaps it in, and the
     other way round. That passes in moments, so only a lasting refusal is real."""
     deadline = time.monotonic() + SHARING_RETRY_SEC
@@ -37,13 +37,13 @@ def _when_free(action: Callable[[], Any]) -> Any:
 
 
 def write_json(path: Path, value: Any) -> str:
-    return _when_free(lambda: atomic_write_json(path, value))
+    return when_free(lambda: atomic_write_json(path, value))
 
 
 def read_json(path: Path) -> Any:
     """The parsed file, or None when there is no such file."""
     try:
-        return _when_free(lambda: strict_json_load_file(path))
+        return when_free(lambda: strict_json_load_file(path))
     except FileNotFoundError:
         return None
 
@@ -187,6 +187,11 @@ class Ledger:
         elif event == "uncertain":
             attempt.update(state="uncertain", reason=row["reason"])
         elif event == "finished":
-            attempt.update(state="finished", outcome=row["outcome"], evidence_sha256=row["evidence_sha256"])
+            attempt.update(
+                state="finished", outcome=row["outcome"], evidence_sha256=row["evidence_sha256"],
+                score_check=row.get("score_check"),
+            )
+        elif event == "rechecked":
+            attempt.update(score_check=row["score_check"])
         elif event == "released":
             attempt.setdefault("released", []).extend(row["containers"])

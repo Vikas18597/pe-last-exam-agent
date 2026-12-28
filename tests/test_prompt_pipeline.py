@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -137,6 +138,9 @@ class PipelineTest(unittest.TestCase):
             ("config", "task.grading", "judge", "config.task.grading"),
             ("config", "limits.max_active", 3, "config.limits.max_active"),
             ("config", "scorer.revision", "0" * 40, "scorer:"),
+            ("config", "scorer.score_map.file", "../elsewhere.json", "config.scorer.score_map.file"),
+            ("config", "task.score_weights", [1.0, 0.0, 0.0], "its score cannot be proven"),
+            ("config", "resources.min_free_disk_mib", 10**9, "results could not be kept"),
         ]
         for where, key, value, expected in cases:
             with self.subTest(key=key, value=value):
@@ -148,6 +152,11 @@ class PipelineTest(unittest.TestCase):
                 self.assert_nothing_started(lab)
                 lab.config, lab.authorization = json.loads(config), json.loads(authorization)
                 lab.save()
+        lab.drop_scoring_rule()
+        done = lab.run(prompt)
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("does not document the scoring rule", done.stdout)
+        self.assert_nothing_started(lab)
 
     def test_a_prompt_carrying_task_text_is_refused_without_echoing_it(self) -> None:
         lab = self.lab()
@@ -208,11 +217,11 @@ class PipelineTest(unittest.TestCase):
         self.assertLessEqual(lab.peak(), 2)
 
     def crash(self, lab: Lab, when: str, *prompts: str) -> None:
-        """Ends the runner hard at one exact point of the first submission."""
+        """Ends the runner hard at one exact point of the first submission or result."""
         code = textwrap.dedent("""
             import os, subprocess, sys
             from pathlib import Path
-            from tools.prompt_pipeline import config, controller
+            from tools.prompt_pipeline import config, controller, proof
             dying_worker = (
                 "import os, pathlib, sys; from tools.prompt_pipeline import worker; "
                 "worker.subprocess.Popen = lambda *a, **k: os._exit(9); worker.main(pathlib.Path(sys.argv[1]))"
@@ -227,7 +236,13 @@ class PipelineTest(unittest.TestCase):
                     os._exit(9)
                 real(*args)
                 os._exit(9)
-            controller.start_detached = start
+            grade = controller.grade
+            if when == "saving":
+                proof.write_json = lambda *a: os._exit(9)
+            elif when == "saved":
+                controller.grade = lambda *a: (grade(*a), os._exit(9))
+            else:
+                controller.start_detached = start
             problems = []
             settings = config.load_settings(Path(path), problems)
             prompts = config.load_prompts(sources, settings.linter, problems)
@@ -269,6 +284,18 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(lab.run(prompt).returncode, 0)
         self.assertEqual(lab.keys(), ["a", "baseline"])
         self.assertNotIn("launch_voided", [e["event"] for e in lab.events()])
+
+    def test_crash_while_or_after_saving_a_result_repeats_nothing(self) -> None:
+        for when, left in (("saving", ["1.partial"]), ("saved", ["1"])):
+            with self.subTest(when):
+                lab = self.lab()
+                prompt = lab.prompt("a")
+                self.crash(lab, when, prompt)
+                self.assertEqual([p.name for p in lab.state.glob("proof/*/*")], left)
+                self.assertNotIn("finished", [e["event"] for e in lab.events()])
+                self.assertEqual(lab.run(prompt).returncode, 0)
+                self.assertEqual(lab.keys(), ["a", "baseline"])
+                self.assertEqual(lab.summary()["totals"]["scores_verified"], 2)
 
     def test_unknown_job_keeps_its_slot_and_containers_and_is_never_resubmitted(self) -> None:
         lab = self.lab(a={"hold": True, "leak": True}, b={})
@@ -425,6 +452,84 @@ class PipelineTest(unittest.TestCase):
         lab.let_go()
         self.assertEqual(front.wait(300), 0)
 
+    # A finished run is not yet a proven score
+
+    def test_a_total_with_an_unexplained_number_is_a_finished_run_without_a_proven_score(self) -> None:
+        lab = self.lab(good={"score": 0.75, "totals_only": True, "extra": {"mystery": 0.125}})
+        self.assertEqual(lab.run(lab.prompt("good")).returncode, 1)
+        summary = lab.summary()
+        row = summary["prompts"][0]
+        attempt = row["attempts"][0]
+        self.assertEqual((attempt["outcome"], attempt["score"]), ("complete", None))
+        self.assertEqual(attempt["unverified_reward"], 0.75)
+        check = attempt["score_check"]
+        self.assertEqual((check["status"], check["reason"]), ("unverified", "components_missing"))
+        self.assertEqual(check["unexplained_values"], 1)
+        self.assertIn("score_map", check["next_step"])
+        self.assertEqual(row["comparison"]["reasons"], ["batch_incomplete", "candidate_score_unverified"])
+        self.assertEqual((row["mean_score"], summary["totals"]["better"]), (None, 0))
+        self.assertEqual((summary["totals"]["runs_completed"], summary["totals"]["scores_verified"]), (2, 1))
+
+    def test_a_result_that_could_not_be_saved_is_saved_by_the_next_command(self) -> None:
+        lab = self.lab(good={"score": 0.75, "block_proof": True, "leak": True})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 1)
+        summary = lab.summary()
+        attempt = summary["prompts"][0]["attempts"][0]
+        self.assertEqual((attempt["outcome"], attempt["score"]), ("complete", None))
+        self.assertEqual(attempt["score_check"]["reason"], "evidence_not_saved")
+        self.assertEqual(len(lab.stopped()), 1, "a failed save must not leave containers running")
+
+        (lab.state / "proof" / attempt["attempt"]).unlink()
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        self.assertEqual(lab.summary()["prompts"][0]["mean_score"], 0.75)
+        self.assertEqual(lab.keys(), ["baseline", "good"])
+
+    def test_a_wrong_score_map_stops_early_and_is_corrected_without_a_new_run(self) -> None:
+        lab = self.lab(a={"score": 0.75}, b={"score": 0.25})
+        lab.config["limits"]["max_active"] = 1
+        right = lab.config["scorer"]["score_map"]
+        lab.config["scorer"]["score_map"] = {**right, "met": "/no-such-field"}
+        lab.save()
+        prompts = lab.prompt("a"), lab.prompt("b")
+        self.assertEqual(lab.run(*prompts).returncode, 1)
+        self.assertEqual(lab.summary()["stop_reason"], "components_missing")
+        self.assertEqual(len(lab.calls()), 1, "no further run is spent while no score can be read")
+
+        lab.config["scorer"]["score_map"] = right
+        lab.save()
+        self.assertEqual(lab.run(*prompts).returncode, 0)
+        self.assertEqual(lab.keys(), ["a", "b", "baseline"])
+        self.assertEqual([p["mean_score"] for p in lab.summary()["prompts"]], [0.75, 0.25])
+
+    def test_saved_scores_are_proven_again_after_the_working_copies_are_gone(self) -> None:
+        lab = self.lab(good={"score": 0.75, "extra": {"mystery": 0.125}})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        for name in ("attempts", "runners"):
+            shutil.rmtree(lab.state / name, onerror=lambda f, p, _: (os.chmod(p, 0o700), f(p)))
+        for name in ("ple-src", "entry-src", "input"):
+            os.rename(lab.root / name, lab.root / f"{name}-gone")
+        code, report = lab.audit()
+        self.assertEqual((code, report["scores_verified"], report["finished"]), (0, 2, 2))
+        good = next(row for row in report["attempts"] if row["arm"] != "baseline")
+        self.assertEqual((good["score_check"]["score"], good["score_check"]["unexplained_values"]), (0.75, 1))
+        self.assertEqual((good["model"], good["same_as_recorded"]), ("gemini-4-neon", True))
+        self.assertEqual(good["scorer_revision"], lab.config["scorer"]["revision"])
+        self.assertEqual(good["job_id"], lab.summary()["prompts"][0]["attempts"][0]["job_id"])
+
+        saved = next((lab.state / "proof" / good["attempt"]).glob("1/files/*/verifier/grade.json"))
+        saved.write_text(saved.read_text().replace('"met": 8', '"met": 7'))
+        code, report = lab.audit()
+        self.assertEqual((code, report["scores_verified"]), (1, 1))
+        for name in ("ple-src", "entry-src", "input"):
+            os.rename(lab.root / f"{name}-gone", lab.root / name)
+        self.assertEqual(lab.run(prompt).returncode, 1)
+        row = lab.summary()["prompts"][0]
+        self.assertEqual(row["attempts"][0]["score_check"]["reason"], "proof_changed")
+        self.assertEqual(row["comparison"]["reasons"], ["batch_incomplete", "candidate_score_unverified"])
+        self.assertEqual(lab.keys(), ["baseline", "good"])
+
     # Honest comparisons
 
     def test_a_real_zero_is_a_score(self) -> None:
@@ -437,7 +542,7 @@ class PipelineTest(unittest.TestCase):
         cases = {
             "failed baseline": ({"baseline": {"rc": 1}}, "complete", "baseline_not_complete"),
             "other model": ({"good": {"served": "gemini-lite"}}, "model_mismatch", "candidate_not_complete"),
-            "score does not add up": ({"good": {"objective": 0.9}}, "score_mismatch", "candidate_not_complete"),
+            "score does not add up": ({"good": {"value": 0.9}}, "complete", "candidate_score_unverified"),
             "one result used twice": (
                 {"good": {"result_id": "same"}, "baseline": {"result_id": "same"}}, "complete", "repeated_official_result",
             ),
@@ -466,7 +571,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(lab.run(prompt).returncode, 0)
         attempt = lab.summary()["prompts"][0]["attempts"][0]["attempt"]
         path = lab.state / "evidence" / f"{attempt}.json"
-        path.write_text(path.read_text().replace('"score": 0.5', '"score": 0.9'))
+        path.write_text(path.read_text().replace('"reported_reward": 0.5', '"reported_reward": 0.9'))
         self.assertEqual(lab.run(prompt).returncode, 1)
         row = lab.summary()["prompts"][0]
         self.assertEqual(row["attempts"][0]["outcome"], "evidence_changed")

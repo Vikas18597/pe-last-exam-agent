@@ -26,6 +26,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TASK = "invented-bracket-task"
 HOLDOUT = "invented-holdout-task"
 MODEL = "google-cloud/gemini-4-neon"
+# /tmp can be memory-only on Linux, which the pipeline refuses for its state.
+DISK = "/var/tmp" if os.path.isdir("/var/tmp") else None
 FROZEN_PROMPT = REPO_ROOT / "harness" / "prompts" / "system_baseline.txt"
 
 # Plays google-research/ple's eval/run.py. What it does is set by the packaged
@@ -66,18 +68,38 @@ log("end")
 if do.get("rc"):
     sys.exit(do["rc"])
 score = do["score"]
-metrics = {"valid": 1.0, "mean_p": score, "hard_pass_rate": 1.0, "mean_objective": do.get("objective", score)}
-(out / "verifier/metrics.json").write_text(json.dumps(metrics))
-if not do.get("partial"):
+met = min(8, round(score * 20))
+design = (score - 0.4 * met / 8) / 0.6
+apart = min(design, 1 - design) / 2
+items = [{"met": met, "of": 8, "hard_ok": True, "value": 0.2 + 0.8 * d, "plain": 0.2}
+         for d in (design - apart, design + apart)]
+if "value" in do:
+    items[0]["value"] = do["value"]
+grade = {"designs": items, "note": "invented pretend note"}
+if do.get("totals_only"):
+    grade = {"total": score}
+else:
+    (out / "verifier/metrics.json").write_text(json.dumps(
+        {"valid": 1.0, "mean_p": met / 8, "hard_pass_rate": 1.0, "mean_objective": design}))
     (out / "verifier/reward.txt").write_text(str(score))
+(out / "verifier/grade.json").write_text(json.dumps(grade))
+rewards = {} if do.get("partial") else {"reward": score, **do.get("extra", {})}
 (out / "result.json").write_text(json.dumps({
     "id": do.get("result_id") or str(uuid.uuid4()), "task_name": do.get("task", a.tasks), "trial_name": trial,
     "agent_result": {"metadata": {"models": [do.get("served", "gemini-4-neon")]}},
-    "verifier_result": {"rewards": {"reward": score}},
+    "verifier_result": {"rewards": rewards},
     "exception_info": do.get("exception"),
 }))
+if do.get("block_proof"):
+    attempt = pathlib.Path.cwd().parents[2]
+    (attempt.parents[1] / "proof").mkdir(exist_ok=True)
+    (attempt.parents[1] / "proof" / attempt.name).write_text("in the way")
 (a.entry / "artifacts").mkdir()
 '''
+
+RULES = """Items score `s = 0.4 p + 0.6 G O'`, where
+`O' = clip((O - O_naive) / (1 - O_naive), 0, 1)`.
+"""
 
 FAKE_KIT = '''
 import pathlib, sys
@@ -131,7 +153,7 @@ class Lab:
     """`evidence="practice"` tests comparison logic; the scores are still invented."""
 
     def __init__(self, evidence: str = "practice", **behavior: dict[str, Any]) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="pp-")).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix="pp-", dir=DISK)).resolve()
         self.world = self.root / "world"
         (self.world / "calls").mkdir(parents=True)
         (self.world / "containers").mkdir()
@@ -148,7 +170,10 @@ class Lab:
         entry = _repo(self.root / "entry-src", entry_files)
         scorer = _repo(
             self.root / "ple-src",
-            {"eval/run.py": FAKE_RUN.encode(), "kit/__main__.py": FAKE_KIT.encode(), ".gitignore": b"jobs/\n__pycache__/\n"},
+            {
+                "docs/rules.md": RULES.encode(), "eval/run.py": FAKE_RUN.encode(),
+                "kit/__main__.py": FAKE_KIT.encode(), ".gitignore": b"jobs/\n__pycache__/\n",
+            },
             origin="https://github.com/google-research/ple.git",
         )
         instruction = "Invented fixture: size a pretend bracket for a pretend shelf in a pretend room."
@@ -179,6 +204,10 @@ class Lab:
                 "env": {"FAKE_WORLD": str(self.world)},
                 "result_glob": "official/jobs/*/*/result.json",
                 "served_models_pointer": "/agent_result/metadata/models",
+                "score_map": {
+                    "file": "verifier/grade.json", "items": "/designs", "met": "/met", "total": "/of",
+                    "gate": "/hard_ok", "objective": "/value", "naive_objective": "/plain",
+                },
             },
             "route": {"env_file": "route.env", "model_base_url": None},
             "repeats": 1,
@@ -189,7 +218,7 @@ class Lab:
             "budget": {"meter": "invented-meter", "credits_per_attempt": 1},
             "resources": {
                 "probe": [sys.executable, str(self.world / "probe.py")],
-                "docker": [sys.executable, str(self.world / "docker.py")],
+                "docker": [sys.executable, str(self.world / "docker.py")], "min_free_disk_mib": 1,
             },
         }
         self.authorization = {
@@ -201,6 +230,15 @@ class Lab:
             "max_attempts": 50, "max_credits": 50, "meter": "invented-meter",
             "gates": {g: "confirmed" for g in ("data-permission", "runtime-location", "model-access-budget")},
         }
+        self.save()
+
+    def drop_scoring_rule(self) -> None:
+        """Pins an official revision that no longer documents how scores are made."""
+        source = self.root / "ple-src"
+        (source / "docs" / "rules.md").write_text("Scores are made in some other way.\n", encoding="utf-8")
+        _git("commit", "--quiet", "-am", "other rule", cwd=source)
+        revision = _git("rev-parse", "HEAD", cwd=source)
+        self.config["scorer"]["revision"] = self.authorization["scorer_revision"] = revision
         self.save()
 
     def _write(self, name: str, value: Any) -> None:
@@ -235,6 +273,10 @@ class Lab:
             self.command(*prompts), cwd=REPO_ROOT, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=timeout, check=False,
         )
+
+    def audit(self) -> tuple[int, dict[str, Any]]:
+        done = self.run("--audit")
+        return done.returncode, json.loads(done.stdout)
 
     def start(self, *prompts: str) -> subprocess.Popen[bytes]:
         return subprocess.Popen(

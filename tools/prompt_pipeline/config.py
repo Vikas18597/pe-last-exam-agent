@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +20,7 @@ from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
+from .proof import RULE_WEIGHTS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "runs" / "prompt_pipeline" / "config.json"
@@ -27,11 +30,15 @@ OFFICIAL_REPO = "google-research/ple"
 PRACTICE = "practice"
 FIXTURE = "offline-fixture"
 GATES = ("data-permission", "runtime-location", "model-access-budget")
-# The official rule and the deterministic-only rubric rule (CHK-6).
-SCORE_WEIGHTS = ([0.40, 0.0, 0.60], [1.0, 0.0, 0.0])
+# The rule `proof` rebuilds. A scorer that documents another one is refused.
+OFFICIAL_RULES = "docs/rules.md"
+OFFICIAL_RULE_LINES = (b"s = 0.4 p + 0.6 G O'", b"O' = clip((O - O_naive) / (1 - O_naive), 0, 1)")
 # The official runner starts its own verifiers, so "at most two verifiers per
 # host" can only be promised by never having more than two runs.
 MAX_ACTIVE_CEILING = 2
+# CHK-6 also lists tasks that report one ready-made total. Comparing a total with
+# itself proves nothing, so those are refused before anything is spent.
+TOTAL_ONLY_WEIGHTS = [1.0, 0.0, 0.0]
 MAX_PROMPT_BYTES = 256 * 1024
 SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
 
@@ -60,6 +67,14 @@ def _texts(value: Any) -> bool:
     return isinstance(value, list) and bool(value) and all(_text(item) for item in value)
 
 
+def _pointer(value: Any) -> bool:
+    return isinstance(value, str) and (value == "" or value.startswith("/"))
+
+
+def _below(value: Any) -> bool:
+    return _text(value) and not value.startswith("/") and not {"..", "\\", ":"} & {*value.split("/"), *value}
+
+
 def _or_null(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
     return lambda value: value is None or check(value)
 
@@ -75,6 +90,18 @@ def _env(value: Any) -> bool:
     return isinstance(value, dict) and all(_text(k) and isinstance(v, str) for k, v in value.items())
 
 
+# Where this task's grader saves each graded item. Read it from the approved
+# local grader; nothing here is guessed.
+SCORE_MAP_SHAPE: dict[str, Any] = {
+    "file": _below,
+    "items": _pointer,
+    "met": _pointer,
+    "total": _pointer,
+    "gate": _pointer,
+    "objective": _pointer,
+    "naive_objective": _or_null(_pointer),
+}
+
 CONFIG_SHAPE: dict[str, Any] = {
     "evidence": lambda v: v in (PRACTICE, FIXTURE),
     "authorization": _text,
@@ -84,7 +111,7 @@ CONFIG_SHAPE: dict[str, Any] = {
     "task": {
         "id": _text,
         "grading": lambda v: v == "checks",
-        "score_weights": lambda v: v in SCORE_WEIGHTS,
+        "score_weights": lambda v: v in (RULE_WEIGHTS, TOTAL_ONLY_WEIGHTS),
         "verifier_peak_mib": _whole(1),
     },
     "input": {
@@ -93,7 +120,8 @@ CONFIG_SHAPE: dict[str, Any] = {
     "leakage_index": {"path": _text, "sha256": _hex(64)},
     "scorer": {
         "checkout": _text, "revision": _hex(40), "launcher": _argv, "env": _env,
-        "result_glob": _text, "served_models_pointer": _text,
+        "result_glob": _text, "served_models_pointer": _pointer,
+        "score_map": SCORE_MAP_SHAPE,
     },
     "route": {"env_file": _or_null(_text), "model_base_url": _or_null(_text)},
     "repeats": _whole(1, 100),
@@ -103,7 +131,7 @@ CONFIG_SHAPE: dict[str, Any] = {
         "claim_grace_sec": _whole(1), "poll_sec": _positive,
     },
     "budget": {"meter": _text, "credits_per_attempt": _positive},
-    "resources": {"probe": _or_null(_argv), "docker": _argv},
+    "resources": {"probe": _or_null(_argv), "docker": _argv, "min_free_disk_mib": _whole(1)},
 }
 
 AUTHORIZATION_SHAPE: dict[str, Any] = {
@@ -204,7 +232,30 @@ class Settings:
             blockers.append("authorization.expires_utc: the approval has expired")
         if (self.state_dir / "STOP").exists():
             blockers.append("state_dir/STOP: the stop file is present")
+        needed = self.raw["resources"]["min_free_disk_mib"]
+        if not _can_keep_files(self.state_dir, needed):
+            blockers.append(f"state_dir: must be writable with {needed} MiB free, or results could not be kept")
         return blockers
+
+
+def _can_keep_files(state: Path, needed_mib: int) -> bool:
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=state):
+            return shutil.disk_usage(state).free >= needed_mib * 1024 * 1024
+    except OSError:
+        return False
+
+
+def in_memory_only(path: Path, mounts: str) -> bool:
+    """True when `/proc/mounts` puts `path` on a disk that a shutdown erases."""
+    best, kind = -1, ""
+    for line in mounts.splitlines():
+        _, where, fs, *_ = line.split(" ")
+        where = where.replace("\\040", " ")
+        if (path == Path(where) or path.is_relative_to(where)) and len(where) >= best:
+            best, kind = len(where), fs
+    return kind in ("tmpfs", "ramfs")
 
 
 def _expired(value: str) -> bool:
@@ -269,6 +320,12 @@ def _check_scorer(raw: dict[str, Any], checkout: Path, problems: list[str]) -> N
     except (OSError, PipelineError):
         problems.append("scorer: the pinned official checkout is not available locally")
         return
+    try:
+        documented = b" ".join(git("show", f"{raw['scorer']['revision']}:{OFFICIAL_RULES}", cwd=checkout).split())
+    except (OSError, PipelineError):
+        documented = b""
+    if not all(line in documented for line in OFFICIAL_RULE_LINES):
+        problems.append("scorer.revision: does not document the scoring rule this pipeline can verify")
     if raw["evidence"] == PRACTICE and not is_official_origin(origin):
         problems.append(f"scorer.checkout: practice evidence needs a {OFFICIAL_REPO} checkout")
 
@@ -350,6 +407,11 @@ def load_settings(config_path: Path, problems: list[str]) -> Settings | None:
         problems.append("scorer.env: looks like a secret; keep secrets in route.env_file")
     if not _ignored_or_outside(resolve(raw["state_dir"])):
         problems.append("state_dir: must be gitignored or outside the repository")
+    mounts = Path("/proc/mounts")
+    if mounts.exists() and in_memory_only(resolve(raw["state_dir"]), mounts.read_text(encoding="utf-8")):
+        problems.append("state_dir: is kept in memory only and would be lost at shutdown")
+    if raw["task"]["score_weights"] == TOTAL_ONLY_WEIGHTS:
+        problems.append("task.score_weights: this task reports one total and no items, so its score cannot be proven")
     if raw["resources"]["probe"] is None and not sys.platform.startswith("linux"):
         problems.append("resources.probe: required when the host is not Linux")
 

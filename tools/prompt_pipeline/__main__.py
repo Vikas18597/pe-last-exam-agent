@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from typing import Sequence
 from tools.garage._common import utc_compact
 
 from . import PipelineError
+from .audit import audit
 from .config import DEFAULT_CONFIG, describe, load_prompts, load_settings, tree_sha256
 from .store import write_json
 from .worker import start_detached
@@ -36,7 +38,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m tools.prompt_pipeline",
         description="Runs a collection of prompts through the official practice evaluation. Never asks questions.",
-        epilog="Exit codes: 0 all complete, 1 finished with failures or gaps, 2 not ready and nothing started.",
+        epilog="Exit codes: 0 all runs complete and all scores verified, 1 finished with failures or gaps, 2 not ready and nothing started.",
     )
     parser.add_argument("prompts", nargs="*", help="prompt files, folders of .txt/.md files, or .json lists")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -45,6 +47,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="run a finished batch again on purpose; without it the same command resumes and starts nothing twice",
     )
     parser.add_argument("--digest", type=Path, metavar="PATH", help="print the digest of a file or folder and exit")
+    parser.add_argument(
+        "--audit", action="store_true",
+        help="prove every saved score again from the kept files alone, start nothing and exit",
+    )
     args = parser.parse_args(argv)
     if args.digest:
         try:
@@ -53,6 +59,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(exc, file=sys.stderr)
             return 2
         return 0
+
+    if args.audit:
+        code, report = audit(args.config)
+        print(describe(report) if isinstance(report, list) else json.dumps(report, indent=2))
+        return code
 
     problems: list[str] = []
     settings = load_settings(args.config, problems)

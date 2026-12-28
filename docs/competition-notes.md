@@ -676,6 +676,11 @@ for ACP-specific admission, snapshot ownership and receipt behavior.
   checks passed, `G` is a hard-constraint gate (breaking any hard
   constraint caps the item at 0.4), and `O′` is the objective compared with
   a naive baseline ([`docs/rules.md`][ple-rules]).
+- A finished run keeps the grader's output next to `result.json`, in
+  `verifier/`: `test-stdout.txt` and `grade.json`, `grade.log` or
+  `GRADER_FAILED.txt` ([evaluator guide](https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/eval/README.md)). The fields inside
+  `grade.json` are not publicly documented, so read them from the task's own
+  grader before relying on them.
 - Example dev task kinds (our summary of the [Data][k-data] tab and the
   [HF dataset][hf] file tree, not task text): routing building services
   (MEP) into an IFC4 model; seismic and wind diaphragm shear; roof deck
