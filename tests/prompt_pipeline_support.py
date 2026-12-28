@@ -82,8 +82,10 @@ event = {"model_api": manifest["model_api"], "address": address, "own_address": 
          "key": key, "trial": trial, "pid": os.getpid(), "pinned": pin, "argv": sys.argv[2:],
          "stdin": sys.stdin.read(), "offline": os.environ.get("HF_HUB_OFFLINE")}
 def log(kind):
-    (world / "calls" / f"{time.time_ns()}-{kind}-{trial}.json").write_text(
-        json.dumps({**event, "kind": kind, "at": time.time()}))
+    record = world / "calls" / f"{time.time_ns()}-{kind}-{trial}.json"
+    part = record.with_suffix(".part")  # tests poll these records, so one appears only when complete
+    part.write_text(json.dumps({**event, "kind": kind, "at": time.time()}))
+    part.replace(record)
 log("start")
 run = pathlib.Path("runs") / "invented-20260101"
 out = run / "attempt1" / "jobs" / "dev" / trial
