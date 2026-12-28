@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-25 (practice host ownership and screen matching clarified).**
+**Last updated: 2026-12-28 (prompt pipeline: a failed solver no longer stops a batch).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -65,6 +65,15 @@ Issues; each work item below becomes one Issue when it starts.
 - **GitHub Copilot adapter:** the [local route](../tools/copilot_adapter/README.md)
   works on invented tasks. Exam use still waits on
   [readiness](readiness.md#model-access-budget).
+- **Prompt pipeline:** [one command](../tools/prompt_pipeline/README.md) runs
+  one or many prompts through the official evaluator for practice and
+  compares each with the frozen prompt. It keeps the official grader files of
+  every run and compares only scores it can rebuild from them. `--model` runs
+  a whole batch on another supported and approved model. Every run is tied to
+  the approved task folder and model address. It is proven
+  offline with invented data. A live run still waits on [readiness](readiness.md).
+  Opus 5.5 can use our adapter at its approved local address; the adapter does
+  not need to be public.
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
   fixed allowance and never runs a tool call from a cut reply. Within a
@@ -345,6 +354,47 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: in the [prompt pipeline](../tools/prompt_pipeline/README.md#results),
+  a run whose solver failed or left nothing usable no longer stops the other
+  prompts when its score cannot be read. Its score stays unverified and the
+  comparison is withheld. An unreadable score from a healthy run still stops new
+  runs while no score is verified. Offline change; no evaluation was run.
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#results)
+  now keeps the real score of a run whose solver failed or left nothing to
+  grade, as the official runner does. It needs the official record that the run
+  was measured and a score rebuilt from its items. Before, one such run blocked
+  every comparison in the batch. A malformed model address is now a listed
+  problem instead of a crash. Offline change; no evaluation was run.
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
+  now accepts our adapter's local address. The private copy then holds a fixed
+  placeholder that leads nowhere, and every run is given only the approved
+  address. The example run limit went from 4 to 9 hours, because the official
+  agent limit alone is 6. Real run, attempt and spending limits did not change.
+  Offline change; no evaluation was run.
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
+  now writes the approved model address into each private copy that needs it,
+  because the official runner requires it there. An address that runner would
+  refuse is refused before anything starts. So is a task whose own `task.toml`
+  does not say it is graded by checks only. Offline change; no evaluation was run.
+- 2026-12-28: [prompt pipeline](../tools/prompt_pipeline/README.md) review
+  fixes. Runs use the approved task folder and must prove it. The approval
+  names each model's address. Bad paths are refused early. Waiting for our own
+  runs no longer stops a batch, a crash no longer forgets lost access, and a
+  timed-out run gets time to clean up. Offline change; no evaluation was run.
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
+  takes `--model ID`. The frozen prompt and every new prompt then run on that
+  model, without a separate entry revision. Unsupported or unapproved models
+  are refused before anything starts. The entry itself is unchanged. Offline
+  change; no evaluation was run.
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#results)
+  now reports "the run worked" and "the score is proven" separately. It keeps
+  the grader files before clean-up, rebuilds each score from its items, says
+  why when it cannot, and can repeat that check later with `--audit`. Tasks
+  that report only a total are refused there. Offline change; no evaluation
+  was run.
+- 2026-12-27: added the [prompt pipeline](../tools/prompt_pipeline/README.md):
+  a restartable practice batch for one or many prompts, tested offline only.
+  No evaluation was run, so the run log and readiness gates are unchanged.
 - 2026-12-25: Added a [practice capacity note](experiment-architecture.md#8-practice-capacity-operating-note-not-part-of-the-frozen-protocol)
   and a pointer in [`AGENTS.md`](../AGENTS.md). The formal protocol and
   readiness gates are unchanged. No evaluation run.

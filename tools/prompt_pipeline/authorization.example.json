@@ -1,0 +1,27 @@
+{
+  "decision": "pending",
+  "approved_by": "<repo-owner>",
+  "reference": "<link-to-the-approval>",
+  "expires_utc": "2000-01-01T00:00:00Z",
+  "evidence": "practice",
+  "entry_revision": "0000000000000000000000000000000000000000",
+  "scorer_revision": "0000000000000000000000000000000000000000",
+  "input_source": "<dataset-name>",
+  "input_revision": "<dataset-revision>",
+  "task_ids": [
+    "<task-id>"
+  ],
+  "models": {
+    "google-cloud/gemini-4-neon": "<address-of-the-model-proxy>"
+  },
+  "max_repeats": 1,
+  "max_active": 2,
+  "max_attempts": 1,
+  "max_credits": 1,
+  "meter": "<name-of-the-spend-meter>",
+  "gates": {
+    "data-permission": "held",
+    "runtime-location": "held",
+    "model-access-budget": "held"
+  }
+}

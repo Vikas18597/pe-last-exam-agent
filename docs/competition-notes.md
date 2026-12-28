@@ -676,6 +676,11 @@ for ACP-specific admission, snapshot ownership and receipt behavior.
   checks passed, `G` is a hard-constraint gate (breaking any hard
   constraint caps the item at 0.4), and `O′` is the objective compared with
   a naive baseline ([`docs/rules.md`][ple-rules]).
+- A finished run keeps the grader's output next to `result.json`, in
+  `verifier/`: `test-stdout.txt` and `grade.json`, `grade.log` or
+  `GRADER_FAILED.txt` ([evaluator guide](https://github.com/google-research/ple/blob/40357c967e22240509792623c54ffd4a61e044d3/eval/README.md)). The fields inside
+  `grade.json` are not publicly documented, so read them from the task's own
+  grader before relying on them.
 - Example dev task kinds (our summary of the [Data][k-data] tab and the
   [HF dataset][hf] file tree, not task text): routing building services
   (MEP) into an IFC4 model; seismic and wind diaphragm shear; roof deck
@@ -756,7 +761,15 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
 - `model_api` can be `openai/<m>`, `anthropic/<m>` or `gemini/<m>` (keys
   from our environment or `--env-file`). Or `openai-compatible/<m>` with an
   `https://` `model_base_url` on a public DNS name. Or
-  `--model-base-url http://host:port/v1` for a server on our own machine.
+  `--model-base-url http://host:port/v1` for a server on our own machine. That
+  flag only replaces the field: `submission.yaml` is checked first and must
+  still hold a valid `model_base_url`
+  ([local models](https://github.com/google-research/ple/blob/40357c9/docs/local-models.md#settings)).
+- One run can take much longer than the agent's 6 hours: building task images
+  may take another hour
+  ([`eval/run.py`](https://github.com/google-research/ple/blob/40357c9/eval/run.py)),
+  and the kit assumes a trial ends within 2 hours after the agent limit
+  ([`kit/stack.py`](https://github.com/google-research/ple/blob/40357c9/kit/stack.py)).
 - The kit specifies OpenAI Chat Completions with tool calls in both streamed
   and non-streamed modes. The [local adapter](../tools/copilot_adapter/README.md)
   only covers the non-streamed requests used by our packaged agent.

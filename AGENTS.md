@@ -149,6 +149,17 @@ uv run python eval/run.py ../pe-last-exam-agent         # dev runs -> artifacts/
 uv run python -m kit artifacts ../pe-last-exam-agent    # artifact validity
 ```
 
+Practice runs for one or many prompts (needs an approved local config; read
+its [README](tools/prompt_pipeline/README.md) first):
+
+```sh
+python -m tools.prompt_pipeline PROMPTS... [--model ID]    # restart with the same --model
+python -m tools.prompt_pipeline --audit    # prove saved scores again; run before deleting a machine
+```
+
+It trusts a score only when it can rebuild it from every graded item, so it
+refuses the total-only `(1.0, 0.0, 0.0)` tasks that `CHK-6` allows.
+
 Kaggle CLI on Windows: `python -m kaggle ...` with `PYTHONIOENCODING=utf-8`.
 Never print or commit the Kaggle token, `HF_TOKEN` or model keys; pass keys
 with `--env-file` from a gitignored file.
