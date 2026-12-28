@@ -761,7 +761,10 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
 - `model_api` can be `openai/<m>`, `anthropic/<m>` or `gemini/<m>` (keys
   from our environment or `--env-file`). Or `openai-compatible/<m>` with an
   `https://` `model_base_url` on a public DNS name. Or
-  `--model-base-url http://host:port/v1` for a server on our own machine.
+  `--model-base-url http://host:port/v1` for a server on our own machine. That
+  flag only replaces the field: `submission.yaml` is checked first and must
+  still hold a valid `model_base_url`
+  ([local models](https://github.com/google-research/ple/blob/40357c9/docs/local-models.md#settings)).
 - The kit specifies OpenAI Chat Completions with tool calls in both streamed
   and non-streamed modes. The [local adapter](../tools/copilot_adapter/README.md)
   only covers the non-streamed requests used by our packaged agent.

@@ -219,6 +219,7 @@ class Controller:
                 self.settings.baseline,
                 self.data[attempt["prompt_sha256"]],
                 self.raw["model"]["id"],
+                self.raw["route"]["model_base_url"],
             )
         except (OSError, PipelineError):
             self._finish(attempt, "package_failed")

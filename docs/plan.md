@@ -72,6 +72,9 @@ Issues; each work item below becomes one Issue when it starts.
   a whole batch on another supported and approved model. Every run is tied to
   the approved task folder and model address. It is proven
   offline with invented data. A live run still waits on [readiness](readiness.md).
+  Opus 5.5 through our adapter also needs an approved public `https://`
+  address, because the official runner refuses a loopback one in
+  `submission.yaml`.
 - **`W21-9` output-limit recovery:** a model reply cut off at the output
   limit no longer ends the task at once. The harness retries within a small
   fixed allowance and never runs a tool call from a cut reply. Within a
@@ -352,6 +355,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-28: the [prompt pipeline](../tools/prompt_pipeline/README.md#choosing-a-model)
+  now writes the approved model address into each private copy that needs it,
+  because the official runner requires it there. An address that runner would
+  refuse is refused before anything starts. So is a task whose own `task.toml`
+  does not say it is graded by checks only. Offline change; no evaluation was run.
 - 2026-12-28: [prompt pipeline](../tools/prompt_pipeline/README.md) review
   fixes. Runs use the approved task folder and must prove it. The approval
   names each model's address. Bad paths are refused early. Waiting for our own

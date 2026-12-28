@@ -28,7 +28,7 @@ HOLDOUT = "invented-holdout-task"
 MODEL = "google-cloud/gemini-4-neon"
 OPUS = "openai-compatible/claude-opus-5.5"
 OPUS_SERVED = "claude-opus-5.5"
-ADAPTER_URL = "http://localhost:8765/v1"
+ADAPTER_URL = "https://adapter.invalid/v1"
 PROXY_URL = "http://proxy.invalid:9000/models"
 # /tmp can be memory-only on Linux, which the pipeline refuses for its state.
 DISK = "/var/tmp" if os.path.isdir("/var/tmp") else None
@@ -37,15 +37,27 @@ FROZEN_PROMPT = REPO_ROOT / "harness" / "prompts" / "system_baseline.txt"
 # Plays google-research/ple's eval/run.py. What it does is set by the packaged
 # prompt: the text after "FIXTURE:" is looked up in behavior.json.
 FAKE_RUN = '''
-import argparse, hashlib, json, os, pathlib, re, subprocess, sys, time, uuid
+import argparse, hashlib, json, os, pathlib, re, subprocess, sys, time, tomllib, uuid, yaml
+from urllib.parse import urlsplit
 p = argparse.ArgumentParser()
 p.add_argument("entry", type=pathlib.Path)
 for flag in ("--tasks", "--trials", "--attempts", "--env-file", "--model-base-url", "--tasks-dir"):
     p.add_argument(flag)
 a = p.parse_args()
+# Like the official runner: the manifest must be valid before any flag can replace its address.
+manifest = yaml.safe_load((a.entry / "submission.yaml").read_text(encoding="utf-8"))
+own_address = manifest.get("model_base_url")
+if manifest["model_api"].startswith("openai-compatible/"):
+    own = urlsplit(own_address or "")
+    if own.scheme != "https" or not re.search("[.][a-z][a-z0-9-]*$", own.hostname or ""):
+        sys.exit("submission.yaml is not valid: model_base_url")
+elif own_address:
+    sys.exit("submission.yaml is not valid: model_base_url")
 tasks_dir = pathlib.Path(a.tasks_dir).resolve()
 if not (tasks_dir / a.tasks / "task.toml").is_file():
     sys.exit("no such task")
+if tomllib.loads((tasks_dir / a.tasks / "task.toml").read_text(encoding="utf-8"))["metadata"]["grading"] != "checks":
+    sys.exit("this task asks a judge")
 world = pathlib.Path(os.environ["FAKE_WORLD"])
 prompt = (a.entry / "harness/prompts/system_baseline.txt").read_bytes()
 pin = hashlib.sha256(prompt).hexdigest() in (a.entry / "harness/agent.py").read_text(encoding="utf-8")
@@ -54,19 +66,17 @@ key = key.group(1).decode() if key else "baseline"
 do = {"score": 0.5, "seconds": 0.3, **json.loads((world / "behavior.json").read_text()).get(key, {})}
 trial = f"{a.tasks}__{uuid.uuid4().hex[:7].upper()}"
 name = trial.lower() + "__env-main-1"
-manifest = (a.entry / "submission.yaml").read_text(encoding="utf-8")
-def declared(name):
-    return re.findall(rf'^ *{name}: *"?([^"\\s]+)', manifest, re.M)[0]
 changed = subprocess.run(["git", "log", "--format=", "--name-only", "--grep=^Practice "], cwd=a.entry,
                          capture_output=True, text=True, check=True).stdout.split()
 # Like the official runner: the key file wins over the environment.
 keys = dict(line.split("=", 1) for line in pathlib.Path(a.env_file).read_text().split())
 address = a.model_base_url
-if declared("model_api").startswith("google-cloud/"):
+if manifest["model_api"].startswith("google-cloud/"):
     if address:
         sys.exit("--model-base-url is not for this provider")
     address = {**os.environ, **keys}["MODEL_PROXY_URL"]
-event = {"model_api": declared("model_api"), "address": address, "effort": declared("REASONING_EFFORT"), "changed": sorted(changed),
+event = {"model_api": manifest["model_api"], "address": address, "own_address": own_address,
+         "effort": manifest["env"]["REASONING_EFFORT"], "changed": sorted(changed),
          "key": key, "trial": trial, "pid": os.getpid(), "pinned": pin, "argv": sys.argv[2:],
          "stdin": sys.stdin.read(), "offline": os.environ.get("HF_HUB_OFFLINE")}
 def log(kind):
@@ -205,7 +215,7 @@ class Lab:
         self.task = self.root / "input" / TASK
         self.task.mkdir(parents=True)
         (self.task / "instruction.md").write_text(instruction, encoding="utf-8")
-        (self.task / "task.toml").write_text("# invented\n", encoding="utf-8")
+        (self.task / "task.toml").write_text('[metadata]\ngrading = "checks"\n', encoding="utf-8")
         index = build_leakage_index(
             task_sources=[
                 {"task_id": TASK, "is_holdout": False, "instruction_text": instruction},
@@ -266,6 +276,18 @@ class Lab:
             OPUS: {"served_as": OPUS_SERVED, "env_file": "adapter.env", "model_base_url": ADAPTER_URL},
         }
         self.authorization["models"] = {MODEL: PROXY_URL, OPUS: ADAPTER_URL}
+        self.save()
+
+    def declare_in_entry(self, model_lines: str) -> None:
+        """Pins an entry revision with these lines in place of its model line."""
+        source = self.root / "entry-src"
+        manifest = source / "submission.yaml"
+        old, line = manifest.read_bytes(), f"model_api: {MODEL}\n".encode()
+        assert old.count(line) == 1
+        manifest.write_bytes(old.replace(line, model_lines.encode()))
+        _git("commit", "--quiet", "-am", "other model", cwd=source)
+        revision = _git("rev-parse", "HEAD", cwd=source)
+        self.config["entry"]["revision"] = self.authorization["entry_revision"] = revision
         self.save()
 
     def drop_scoring_rule(self) -> None:

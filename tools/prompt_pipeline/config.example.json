@@ -15,7 +15,7 @@
     "openai-compatible/claude-opus-5.5": {
       "served_as": "claude-opus-5.5",
       "env_file": "<file-with-adapter-key.env>",
-      "model_base_url": "http://localhost:8765/v1"
+      "model_base_url": "<approved-public-https-address-of-the-adapter>"
     }
   },
   "task": {

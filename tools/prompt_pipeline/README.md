@@ -32,7 +32,9 @@ made. See [what only a live run can prove](#what-only-a-live-run-can-prove).
 2. Fill in the config. `--digest PATH` prints the digest of a file or folder
    for the `sha256` fields. `input.path` is the task's own folder: it must be
    named after the task ID and hold `task.toml`. The official runner is
-   pointed at exactly this folder.
+   pointed at exactly this folder. That `task.toml` must say
+   `grading = "checks"` under `[metadata]`: the official runner goes by it, not
+   by our config. Anything else, or nothing, is refused.
 3. The repo owner fills in the authorization. It must say `approved`, must not
    have expired, must match the config exactly and must confirm the three
    [readiness gates](../../docs/readiness.md). `models` lists each approved
@@ -88,14 +90,25 @@ python -m tools.prompt_pipeline prompts/ --model openai-compatible/claude-opus-5
 ```
 
 The whole batch, frozen prompt included, then runs on that model. No separate
-entry revision is needed: the model line is changed in each run's private copy
-only. `submission.yaml` in the repo stays as it is.
+entry revision is needed: the model line and `model_base_url` are changed in each
+run's private copy only. `submission.yaml` in the repo stays as it is.
+
+The official runner checks `submission.yaml` before it looks at
+`--model-base-url`. For an `openai-compatible/` model it wants a
+`model_base_url` with `https://` and a public DNS name. The private copy gets
+exactly the approved address, never a stand-in. **So an address such as
+`http://localhost:8765/v1`, where our adapter listens, is refused before
+anything starts.** A `google-cloud/` model must not have the field, so it is
+left out. An entry that already names the chosen model is not changed; its own
+`model_base_url` must pass the same rule.
 
 The supported IDs are listed in [`models.py`](models.py). To use one:
 
 1. Give it a block under `models` in the config: the name it answers with
    (`served_as`), its key file and its address. For an `openai-compatible/`
-   model that is the address of its [adapter](../copilot_adapter/README.md).
+   model that is the public `https://` address of its
+   [adapter](../copilot_adapter/README.md). Making one reachable that way is a
+   separate decision for the repo owner; nothing here approves or does it.
    The model in
    `config.model` uses `route` instead and must not be repeated there. Old
    configs without `models` still work.
@@ -120,7 +133,8 @@ model's batch.
 2. Plans every attempt: `repeats` per prompt, plus the frozen prompt as the
    baseline.
 3. For each attempt, makes a private copy of the entry with only the prompt,
-   its hash pin and any chosen model changed. The real `harness/` files are never touched.
+   its hash pin and any chosen model with its address changed. The real
+   `harness/` files are never touched.
 4. Starts at most `limits.max_active` runs (never more than 2) and only when
    memory allows and no other task containers are running. The rest wait.
    `limits.admission_wait_sec` limits only waits that our own runs do not
@@ -219,9 +233,11 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
 
 ## What only a live run can prove
 
-- That a run on a chosen model works end to end. The adapter listens only on
-  its own computer's loopback address, which containers on plain Linux Docker
-  cannot reach.
+- That a run on a chosen model works end to end. Opus 5.5 through our adapter
+  cannot be started on the Gemini entry yet: the adapter listens only on its own
+  computer's loopback address, which is refused (see
+  [choosing a model](#choosing-a-model)). It first needs an approved public
+  `https://` address.
 - The exact name a model answers with. A wrong `served_as` gives
   `model_mismatch`, and that run still counts against the approved attempts.
 - Where the official run writes `result.json` and records the model that

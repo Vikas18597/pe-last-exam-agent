@@ -194,6 +194,31 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual([p.split(":")[0] for p in problems], ["input.path"])
                 self.assert_nothing_started(lab)
 
+    def test_a_task_that_does_not_say_checks_itself_is_refused(self) -> None:
+        lab = self.lab()
+        prompt = lab.prompt("good")
+        cases = {
+            "judge only": b'[metadata]\ngrading = "rubric"\n',
+            "checks and a judge": b'[metadata]\ngrading = "checks-judge"\n',
+            "not a string": b'[metadata]\ngrading = ["checks"]\n',
+            "missing": b"[metadata]\n",
+            "outside metadata": b'grading = "checks"\n',
+            "metadata is not a table": b'metadata = "checks"\n',
+            "said twice": b'[metadata]\ngrading = "checks"\ngrading = "rubric"\n',
+            "not TOML": b"[metadata\n",
+            "not UTF-8": b'[metadata]\ngrading = "checks"\nnote = "\xff"\n',
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                (lab.task / "task.toml").write_bytes(content)
+                lab.config["input"]["sha256"] = tree_sha256(lab.task)
+                lab.save()
+                done = lab.run(prompt)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                problems = json.loads(done.stdout)["problems"]
+                self.assertEqual([p.split(":")[0] for p in problems], ["task.grading"])
+                self.assert_nothing_started(lab)
+
     def test_a_model_may_only_use_its_approved_address(self) -> None:
         lab = self.lab()
         lab.allow_opus()
@@ -285,7 +310,7 @@ class PipelineTest(unittest.TestCase):
         )
         for call in lab.calls():
             self.assertEqual(call["changed"], CHANGED[call["key"]])
-            self.assertEqual(call["argv"][call["argv"].index("--model-base-url") + 1], ADAPTER_URL)
+            self.assertEqual((call["own_address"], call["address"]), (ADAPTER_URL, ADAPTER_URL))
             self.assertTrue(call["argv"][call["argv"].index("--env-file") + 1].endswith("adapter.env"))
         summary = lab.summary()
         self.assertEqual(summary["model"], OPUS)
@@ -329,6 +354,48 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
                 self.assertIn(expected, done.stdout)
                 self.assert_nothing_started(lab)
+
+    def test_an_approved_address_the_official_runner_refuses_starts_nothing(self) -> None:
+        lab = self.lab()
+        lab.allow_opus()
+        prompt = lab.prompt("good")
+        for address in (
+            "http://localhost:8765/v1", "http://adapter.invalid/v1", "https://localhost/v1", "https://10.0.0.1/v1",
+            "https://[::1]/v1", "https://adapter.internal/v1", "https://-adapter.invalid/v1",
+            "https://adapter.invalid:0/v1", "https://adapter.invalid:/v1", "https://adapter.invalid:x/v1",
+            "https://adapter.invalid/v1/chat/completions", 'https://adapter.invalid/"v1',
+        ):
+            with self.subTest(address):
+                lab.config["models"][OPUS]["model_base_url"] = lab.authorization["models"][OPUS] = address
+                lab.save()
+                done = lab.run(prompt, "--model", OPUS)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                problems = json.loads(done.stdout)["problems"]
+                self.assertEqual([p.split(":")[0] for p in problems], ["entry"])
+                self.assertIn("model_base_url", problems[0])
+                self.assert_nothing_started(lab)
+
+    def test_an_entry_that_already_names_an_adapter_model(self) -> None:
+        declared = "https://declared.invalid/v1"
+        lab = self.lab()
+        lab.allow_opus()
+        lab.declare_in_entry(f"model_api: {OPUS}\nmodel_base_url: {declared}\n")
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt, "--model", MODEL).returncode, 0)
+        lab.set_behavior(baseline={"served": OPUS_SERVED}, good={"served": OPUS_SERVED})
+        self.assertEqual(lab.run(prompt, "--model", OPUS).returncode, 0)
+        self.assertEqual(
+            [(c["model_api"], c["own_address"], c["address"]) for c in lab.calls()],
+            [(MODEL, None, PROXY_URL)] * 2 + [(OPUS, declared, ADAPTER_URL)] * 2,
+        )
+
+        lab = self.lab()
+        lab.allow_opus()
+        lab.declare_in_entry(f"model_api: {OPUS}\n")
+        done = lab.run(lab.prompt("good"), "--model", OPUS)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual([p.split(":")[0] for p in json.loads(done.stdout)["problems"]], ["entry"])
+        self.assert_nothing_started(lab)
 
     def test_another_model_answering_stops_the_batch_and_is_not_compared(self) -> None:
         lab = self.lab(first={"served": "gemini-4-neon", "score": 1.0}, baseline={"served": OPUS_SERVED})

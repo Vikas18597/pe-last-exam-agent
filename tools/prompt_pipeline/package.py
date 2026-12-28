@@ -1,8 +1,8 @@
 """Builds an isolated copy of the entry and the official checkout for one run.
 
 Only the prompt file, its one hash pin and, when the batch runs on another model,
-the manifest's model line change, and only inside the copy. The repository's own
-frozen files are never written.
+the manifest's model and model address change, and only inside the copy. The
+repository's own frozen files are never written.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from tools.garage._common import sha256_file
 
 from . import PipelineError
 from .config import MANIFEST_PATH, PIN_PATH, PROMPT_PATH, Prompt, git
-from .models import declared_model, with_model
+from .models import address_accepted, declared_model, with_model
 
 _COMMIT_ENV = {
     f"GIT_{who}_{what}": value
@@ -49,7 +49,9 @@ def _set_prompt(target: Path, baseline: Prompt, prompt: Prompt) -> None:
     pin_file.write_bytes(pins.replace(baseline.sha256.encode(), prompt.sha256.encode()))
 
 
-def build_entry(source: Path, revision: str, target: Path, baseline: Prompt, prompt: Prompt, model: str) -> str:
+def build_entry(
+    source: Path, revision: str, target: Path, baseline: Prompt, prompt: Prompt, model: str, address: str
+) -> str:
     """Returns the commit of the packaged entry. Same inputs give the same commit."""
     clone_at(source, revision, target)
     manifest_file = target / MANIFEST_PATH
@@ -59,11 +61,11 @@ def build_entry(source: Path, revision: str, target: Path, baseline: Prompt, pro
     if prompt.sha256 != baseline.sha256:
         _set_prompt(target, baseline, prompt)
         edited += [PROMPT_PATH, PIN_PATH]
-    if declared_model(manifest) != model:
-        manifest = with_model(manifest, model)
-        if declared_model(manifest) != model:
-            raise PipelineError("package_mismatch", "the packaged entry does not declare the chosen model")
-        manifest_file.write_bytes(manifest.encode("utf-8"))
+    packaged = with_model(manifest, model, address)
+    if declared_model(packaged) != model or not address_accepted(packaged, model):
+        raise PipelineError("package_mismatch", "the packaged entry does not declare the chosen model and address")
+    if packaged != manifest:
+        manifest_file.write_bytes(packaged.encode("utf-8"))
         message += f" on {model}"
         edited.append(MANIFEST_PATH)
     if not edited:
@@ -80,7 +82,7 @@ def build_entry(source: Path, revision: str, target: Path, baseline: Prompt, pro
         raise PipelineError("package_failed", f"git commit exited {done.returncode}")
     changed = git("diff", "--name-only", revision, "HEAD", cwd=target).decode().split()
     if sorted(changed) != sorted(edited):
-        raise PipelineError("package_mismatch", "packaging changed more than the prompt, its pin and the model")
+        raise PipelineError("package_mismatch", "packaging changed more than the prompt, its pin and the manifest")
     return head(target)
 
 

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,7 +21,9 @@ from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
-from .models import ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, declared_model, select
+from .models import (
+    ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, select, with_model,
+)
 from .proof import RULE_WEIGHTS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -364,6 +367,11 @@ def _check_entry(raw: dict[str, Any], repo: Path, chosen: bool, problems: list[s
         problems.append(f"entry: {MANIFEST_PATH} does not declare exactly one model")
     elif declared != wanted and not chosen:
         problems.append("model.id: the pinned entry declares a different model; name it with --model to run it anyway")
+    elif not address_accepted(with_model(manifest, wanted, raw["route"]["model_base_url"] or ""), wanted):
+        problems.append(
+            f"entry: the official runner would refuse the model_base_url in {MANIFEST_PATH}; {ADAPTER} models "
+            f"need https on a public DNS name there, {PROXIED} models need none"
+        )
     if wanted.startswith(ADAPTER) and ELISION_ON.search(manifest):
         problems.append("entry: turns on HARNESS_OVERFLOW_ELISION, which the adapter refuses")
     if not effort or effort.group(1) != raw["model"]["reasoning_effort"]:
@@ -391,6 +399,15 @@ def _check_scorer(raw: dict[str, Any], checkout: Path, problems: list[str]) -> N
         problems.append(f"scorer.checkout: practice evidence needs a {OFFICIAL_REPO} checkout")
 
 
+def _declared_grading(task: Path) -> Any:
+    """How the task says it is graded. The official runner goes by this alone."""
+    try:
+        metadata = tomllib.loads((task / "task.toml").read_text(encoding="utf-8")).get("metadata")
+    except (OSError, ValueError):
+        return None
+    return metadata.get("grading") if isinstance(metadata, dict) else None
+
+
 def _check_input(raw: dict[str, Any], path: Path, linter: LeakageLinter | None, problems: list[str]) -> None:
     try:
         if tree_sha256(path) != raw["input"]["sha256"]:
@@ -402,6 +419,8 @@ def _check_input(raw: dict[str, Any], path: Path, linter: LeakageLinter | None, 
     # The official runner is pointed at this very folder and finds it by task ID.
     if path.name != raw["task"]["id"] or not (path / "task.toml").is_file():
         problems.append("input.path: must be the task's own folder, named after the task ID and holding task.toml")
+    elif _declared_grading(path) != raw["task"]["grading"]:
+        problems.append("task.grading: the task's own task.toml must say `checks` under [metadata]; no judge is allowed")
     if linter and linter.is_holdout_instruction_hash(instruction):
         problems.append("input.instruction: this is a holdout task")
 
