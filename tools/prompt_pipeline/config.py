@@ -20,6 +20,7 @@ from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
 from . import PipelineError
+from .components import is_expected
 from .models import (
     ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, is_placeholder,
     is_plain_url, select, with_model,
@@ -124,8 +125,16 @@ _ITEM_SHAPE: dict[str, Any] = {
     "objective": _pointer,
     "naive_objective": _or_null(_pointer),
 }
-# Either a list of items with ready counts, or items by ID with named checks. Never both.
-SCORE_MAP_SHAPE = ({**_ITEM_SHAPE, "met": _pointer, "total": _pointer}, {**_ITEM_SHAPE, "checks": _pointer})
+# Either a list of items with ready counts, or items by ID with named checks, which can
+# also be held against the checks that must be there. Never a mix.
+SCORE_MAP_SHAPE = (
+    {**_ITEM_SHAPE, "met": _pointer, "total": _pointer},
+    {
+        **_ITEM_SHAPE, "gate": _or_null(_pointer), "checks": _pointer, "registered": _or_null(_pointer),
+        "expected": is_expected,
+    },
+    {**_ITEM_SHAPE, "checks": _pointer},
+)
 
 ROUTE_SHAPE: dict[str, Any] = {"env_file": _or_null(_text), "model_base_url": _or_null(_text)}
 # One entry of the optional `models` table: what `--model` may choose from.
