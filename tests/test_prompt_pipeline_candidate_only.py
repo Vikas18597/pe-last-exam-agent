@@ -57,14 +57,16 @@ class CandidateOnlyTest(unittest.TestCase):
         [found] = [evidence for evidence in saved if evidence["prompt_sha256"] == wanted.sha256]
         return found
 
-    def in_process(self, lab: Lab, prompt: str, stand_in: object, step: str = "start_detached") -> None:
+    def in_process(
+        self, lab: Lab, prompt: str, stand_in: object, step: str = "start_detached", candidate_only: bool = True
+    ) -> None:
         """Runs the batch here, with `stand_in` in place of one step of the launch."""
         problems: list[str] = []
         settings = load_settings(lab.root / "config.json", problems)
         prompts = load_prompts([prompt], settings.linter, problems)
         self.assertEqual(problems, [])
         with mock.patch.object(controller, step, stand_in):
-            controller.Controller(settings, prompts, candidate_only=True).run()
+            controller.Controller(settings, prompts, candidate_only=candidate_only).run()
 
     # One run, and what it may claim
 
@@ -313,6 +315,46 @@ class CandidateOnlyTest(unittest.TestCase):
         self.assertEqual((ours["outcome"], ours["evidence_class"]), ("never_started", "practice"))
         self.assertEqual(ours["run_identity_sha256"], same["run_identity_sha256"])
         self.assertEqual((lab.keys(), self.submissions(lab)), (["b"], 2))
+
+    def test_a_paired_batch_interrupted_before_its_request_is_saved(self) -> None:
+        def crash(lab: Lab, prompt: str) -> None:
+            with self.assertRaises(Crash):
+                self.in_process(lab, prompt, mock.Mock(side_effect=Crash), "build_entry", candidate_only=False)
+
+        with self.subTest("once: the pair is resumed and compared"):
+            lab = self.lab(a={"score": 0.75})
+            self.approve(lab, 2)
+            a = lab.prompt("a")
+            crash(lab, a)
+            self.assertEqual(lab.calls(), [])
+            for _ in range(2):
+                self.ok(lab.run(a))
+                self.assertEqual((lab.keys(), self.submissions(lab)), (["a", "baseline"], 3))
+            self.assertEqual(
+                lab.summary()["prompts"][0]["comparison"], {"status": "compared", "matched_pairs": 1, "mean_delta": 0.25}
+            )
+
+        with self.subTest("twice: another model settles the control"):
+            lab = self.lab(baseline={"served": OPUS_SERVED}, b={"served": OPUS_SERVED})
+            lab.allow_opus()
+            self.approve(lab, 50)
+            a = lab.prompt("a")
+            crash(lab, a)
+            crash(lab, a)
+            self.ok(lab.run(lab.prompt("b"), "--model", OPUS))
+            [control] = [
+                evidence
+                for path in (lab.state / "evidence").glob("*.json")
+                for evidence in [json.loads(path.read_text(encoding="utf-8"))]
+                if evidence["outcome"] == "never_started"
+            ]
+            self.assertEqual((control["arm"], control["launches"]), ("baseline", 2))
+            self.assertEqual((control["run_identity_sha256"], control["evidence_class"]), (None, None))
+            self.assertEqual(lab.run(a).returncode, 1)
+            comparison = lab.summary()["prompts"][0]["comparison"]
+            self.assertEqual(comparison["status"], "withheld")
+            self.assertIn("baseline_not_complete", comparison["reasons"])
+            self.assertEqual(lab.keys(), ["a", "b", "baseline"])
 
 
 if __name__ == "__main__":
