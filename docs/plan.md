@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-29 (prompt pipeline: scores can be proven from named checks).**
+**Last updated: 2026-12-29 (prompt pipeline: one run without the baseline).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -69,8 +69,9 @@ Issues; each work item below becomes one Issue when it starts.
   one or many prompts through the official evaluator for practice and
   compares each with the frozen prompt. It keeps the official grader files of
   every run and compares only scores it can rebuild from them. `--model` runs
-  a whole batch on another supported and approved model. Every run is tied to
-  the approved task folder and model address. It is proven
+  a whole batch on another supported and approved model. `--candidate-only`
+  makes [one run without the baseline](../tools/prompt_pipeline/README.md#one-run-without-the-baseline).
+  Every run is tied to the approved task folder and model address. It is proven
   offline with invented data. A live run still waits on [readiness](readiness.md).
   Opus 5.5 can use our adapter at its approved local address; the adapter does
   not need to be public.
@@ -354,6 +355,11 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-29: the [prompt pipeline](../tools/prompt_pipeline/README.md#one-run-without-the-baseline)
+  takes `--candidate-only` for one run of one new prompt. Before, a baseline was
+  always planned too, so an approval for one run was refused. Such a run is never
+  compared or submitted twice. The default stays paired. Offline change; no
+  evaluation was run.
 - 2026-12-29: the [prompt pipeline](../tools/prompt_pipeline/README.md#set-up-once)
   can now prove a score when the grader keeps its items by ID, with one yes or
   no per named check, instead of a list with ready counts. The new `checks`

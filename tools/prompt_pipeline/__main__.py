@@ -51,6 +51,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repeat-label", default="", metavar="NAME",
         help="run a finished batch again on purpose; without it the same command resumes and starts nothing twice",
     )
+    parser.add_argument(
+        "--candidate-only", action="store_true",
+        help="run exactly one new prompt exactly once, without the baseline; needs config.repeats 1 and an approval "
+        "for one run. It shows no gain or loss and promotes nothing. The same command resumes and never submits a "
+        "second run, even when the first never got going. A prompt run this way cannot join a paired batch later "
+        "without --repeat-label, and one from a paired batch cannot be run this way",
+    )
     parser.add_argument("--digest", type=Path, metavar="PATH", help="print the digest of a file or folder and exit")
     parser.add_argument(
         "--audit", action="store_true",
@@ -59,6 +66,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.model is not None and (args.digest or args.audit):
         parser.error("--model only applies to a batch; --audit already covers every model")
+    if args.candidate_only and (args.digest or args.audit or args.repeat_label):
+        parser.error("--candidate-only cannot be combined with --repeat-label, --digest or --audit")
     if args.digest:
         try:
             print(tree_sha256(args.digest))
@@ -88,6 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "config": str(args.config.resolve()),
             "label": args.repeat_label,
             "model": args.model,
+            "candidate_only": args.candidate_only,
             "prompts": [{"name": p.name, "prompt": p.data.decode("utf-8")} for p in prompts],
         },
     )

@@ -2,7 +2,8 @@
 
 Give it a collection of prompts. It runs each one through the official
 evaluator, next to the frozen prompt, and writes down how each did. It never
-asks questions.
+asks questions. To run one prompt alone, see
+[one run without the baseline](#one-run-without-the-baseline).
 
 ```sh
 python -m tools.prompt_pipeline prompts/
@@ -181,11 +182,32 @@ Each model has its own runs, so results are never mixed. **Use the same
 `--model` when you restart.** Without it, the command means the default
 model's batch.
 
+## One run without the baseline
+
+```sh
+python -m tools.prompt_pipeline prompt.txt --candidate-only
+```
+
+This plans one run of one new prompt, so an approval for one run is
+enough. All other checks stay the same. It shows no gain or loss: the summary
+has no baseline and the comparison is `withheld` with the reason `no_baseline`.
+
+- It refuses more than one prompt, the frozen prompt, `repeats` above 1 and
+  `--repeat-label`.
+- It never submits a second run. If the runner stops after reserving the run but
+  before it starts, the outcome is `never_started` and the run still counts
+  against the approval. No other batch starts it again either. Only runs that
+  were planned in a paired batch get a second try after such a stop.
+- To restart, use the same command, with `--candidate-only` and the same `--model`.
+- With the same settings, a prompt run this way cannot join a paired batch
+  later, unless you add `--repeat-label NAME` to start a new one. A prompt from
+  a paired batch without a label cannot be run this way.
+
 ## What it does
 
 1. Checks the whole batch, including that no prompt contains task text.
 2. Plans every attempt: `repeats` per prompt, plus the frozen prompt as the
-   baseline.
+   baseline unless `--candidate-only` is set.
 3. For each attempt, makes a private copy of the entry with only the prompt,
    its hash pin and any chosen model with its address changed. The real
    `harness/` files are never touched.
@@ -345,9 +367,10 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
 ## Tests
 
 ```sh
-python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline_components tests.test_prompt_pipeline
+python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline_components tests.test_prompt_pipeline tests.test_prompt_pipeline_candidate_only
 ```
 
 The first two files cover the score rule with numbers worked by hand; the second
-of them is about `expected`. The third drives the real command. Only the
-official checkout, Docker and the memory probe are stand-ins.
+of them is about `expected`. The third drives the real command, and the fourth
+does so for `--candidate-only`. Only the official checkout, Docker and the
+memory probe are stand-ins.

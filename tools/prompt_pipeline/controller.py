@@ -27,6 +27,8 @@ from .worker import TERM_GRACE_SEC, start_detached
 
 ACTIVE = frozenset({"reserved", "accepted", "started", "uncertain"})
 MAX_LAUNCHES = 2
+# Marks one run without a baseline. Attempts without a mode, so all older ones, are paired.
+CANDIDATE_ONLY = "candidate-only"
 # Time past the run limit in which the worker stops the run and saves its exit.
 STOP_ALLOWANCE_SEC = TERM_GRACE_SEC + 120
 
@@ -40,8 +42,11 @@ def _short(value: Any) -> str:
 
 
 class Controller:
-    def __init__(self, settings: Settings, prompts: Sequence[Prompt], label: str = "") -> None:
+    def __init__(
+        self, settings: Settings, prompts: Sequence[Prompt], label: str = "", candidate_only: bool = False
+    ) -> None:
         self.settings = settings
+        self.mode = CANDIDATE_ONLY if candidate_only else None
         self.raw = settings.raw
         self.prompts = list(prompts)
         # A new label makes every attempt new: a deliberate repeat of a batch.
@@ -55,6 +60,7 @@ class Controller:
                 "repeats": self.raw["repeats"],
                 "label": self.label,
                 "run": self.identity,
+                **({"mode": self.mode} if self.mode else {}),
             }
         )
         self.data = {p.sha256: p for p in [*self.prompts, settings.baseline]}
@@ -86,6 +92,8 @@ class Controller:
 
     def _plan(self) -> dict[str, Any]:
         """Lists every attempt. An attempt planned earlier keeps its first pairing."""
+        if self.mode == CANDIDATE_ONLY:
+            return self._plan_candidate_only()
         repeats = self.raw["repeats"]
         seen: dict[str, int] = {}
         rows = []
@@ -119,6 +127,46 @@ class Controller:
             shift = repeat % len(cell)
             order += cell[shift:] + cell[:shift]
         return {"batch": self.batch, "prompts": rows, "order": list({a["id"]: a for a in order}.values())}
+
+    def _plan_candidate_only(self) -> dict[str, Any]:
+        """One attempt and no baseline. Its ID is the one a paired batch would give
+        it, so neither mode can quietly run again what the other already ran."""
+        [prompt] = self.prompts
+        attempt = {**self._attempt("candidate", prompt, label=self.label, ordinal=1), "mode": self.mode}
+        row = {"name": prompt.name, "prompt_sha256": prompt.sha256, "attempts": [attempt]}
+        return {"batch": self.batch, "mode": self.mode, "prompts": [row], "order": [attempt]}
+
+    def _candidate_only_problems(self) -> list[str]:
+        """What asks for more than one run of one new prompt."""
+        problems = []
+        if len(self.prompts) != 1:
+            problems.append(f"--candidate-only: takes exactly one prompt, {len(self.prompts)} given")
+        if any(prompt.sha256 == self.settings.baseline.sha256 for prompt in self.prompts):
+            problems.append("--candidate-only: the frozen prompt is the baseline, not a candidate")
+        if self.raw["repeats"] != 1:
+            problems.append(f"--candidate-only: makes one attempt, but config.repeats is {self.raw['repeats']}")
+        if self.label:
+            problems.append("--candidate-only: cannot be combined with --repeat-label")
+        return problems
+
+    def _mode_conflicts(self) -> list[str]:
+        """Prompts whose attempt already exists in another mode, which it keeps for good."""
+        listed = Counter(prompt.sha256 for prompt in self.prompts)
+        advice = (
+            "was already planned in a paired batch with these settings; use the command of that batch"
+            if self.mode == CANDIDATE_ONLY else
+            "already has its one --candidate-only attempt with these settings; add that flag to see it, "
+            "or --repeat-label NAME to start a new paired batch"
+        )
+        problems = []
+        for prompt in self.prompts:
+            for ordinal in range(1, listed[prompt.sha256] * self.raw["repeats"] + 1):
+                attempt = self._attempt("candidate", prompt, label=self.label, ordinal=ordinal)
+                known = self.ledger.attempts.get(attempt["id"])
+                if known and known.get("mode") != self.mode:
+                    problems.append(f"prompts: {prompt.name} {advice}")
+                    break
+        return problems
 
     def _known(self, attempt_id: str) -> dict[str, Any]:
         row = self.ledger.attempts[attempt_id]
@@ -313,6 +361,10 @@ class Controller:
             self._void(attempt)
 
     def _void(self, attempt: dict[str, Any]) -> None:
+        # Asked of the attempt, because any batch may be the one that settles it.
+        if attempt.get("mode") == CANDIDATE_ONLY:
+            self._finish(attempt, "never_started")
+            return
         self.ledger.append("launch_voided", attempt=attempt["id"], launch=attempt["launches"])
         if attempt["launches"] >= MAX_LAUNCHES:
             self._finish(attempt, "never_started")
@@ -324,14 +376,19 @@ class Controller:
 
     def _finish(self, attempt: dict[str, Any], outcome: str, **details: Any) -> None:
         request = read_json(self._launch_dir(attempt) / "request.json") or {}
-        identity = request.get("run_identity", self.identity)
+        identity = request.get("run_identity")
+        # An attempt ID covers the run identity, so ours holds for our own plan
+        # only. A run of another batch that saved no request stays unattributed.
+        if identity is None and any(row["id"] == attempt["id"] for row in self.plan["order"]):
+            identity = self.identity
         evidence = {
             **{k: attempt.get(k) for k in (
                 "id", "arm", "prompt_sha256", "batch", "ordinal", "repeat", "pair",
                 "launches", "job_id", "accepted_at", "started_at",
             )},
-            "evidence_class": identity["evidence"],
-            "run_identity_sha256": canonical_sha256(identity),
+            **({"mode": attempt["mode"]} if "mode" in attempt else {}),
+            "evidence_class": identity["evidence"] if identity else None,
+            "run_identity_sha256": canonical_sha256(identity) if identity else None,
             "package_commit": request.get("package_commit"),
             "outcome": outcome,
             **details,
@@ -458,11 +515,18 @@ class Controller:
 
     def run(self) -> tuple[int, dict[str, Any] | list[str]]:
         """Returns the exit code with the summary, or with the reasons nothing ran."""
+        if self.mode == CANDIDATE_ONLY:
+            problems = self._candidate_only_problems()
+            if problems:
+                return 2, problems
         lock = OsLock(self.state / "controller.lock")
         if not lock.acquire(self.limits["lock_wait_sec"]):
             return 2, ["state_dir: another batch runner is still using this state directory"]
         try:
             self.ledger = Ledger(self.state / "ledger.jsonl")
+            conflicts = self._mode_conflicts()
+            if conflicts:
+                return 2, conflicts
             self.plan = self._plan()
             new = [a for a in self.plan["order"] if a["id"] not in self.ledger.attempts]
             if self.batch not in self.ledger.batches:
@@ -480,9 +544,10 @@ class Controller:
             if self.batch not in self.ledger.batches:
                 self.ledger.append("batch_planned", batch=self.batch, attempts=new)
                 write_json(self.state / "batches" / self.batch / "plan.json", self.plan)
+            what = "1 attempt without baseline" if self.mode else f"{len(self.plan['order'])} attempts with baseline"
             _say(
-                f"batch {self.batch}: {len(self.prompts)} prompt(s), {len(self.plan['order'])} attempts "
-                f"with baseline, all on {self.raw['model']['id']}, at most {self.limits['max_active']} at a time"
+                f"batch {self.batch}: {len(self.prompts)} prompt(s), {what}, "
+                f"all on {self.raw['model']['id']}, at most {self.limits['max_active']} at a time"
             )
             self._loop()
             self._release([a for a in self._mine() if a["state"] == "finished"])
@@ -528,6 +593,8 @@ class Controller:
         return {attempt for group in users.values() if len(group) > 1 for attempt in group}
 
     def _compare(self, attempts: list[dict[str, Any]], repeated: set[str], whole: bool) -> dict[str, Any]:
+        if self.mode == CANDIDATE_ONLY:
+            return {"status": "withheld", "reasons": ["no_baseline"]}
         reasons = set() if whole else {"batch_incomplete"}
         if self.raw["evidence"] != PRACTICE:
             reasons.add("simulated_evidence")
@@ -601,7 +668,7 @@ class Controller:
                 }
             )
         mine = self._mine()
-        baseline = self._group([a for a in mine if a["arm"] == "baseline"])
+        baseline = None if self.mode else self._group([a for a in mine if a["arm"] == "baseline"])
         reports = [self._report(attempt) for attempt in mine]
         outcomes = Counter(report["outcome"] for report in reports)
         checks = Counter(r["score_check"].get("reason", VERIFIED) for r in reports)
@@ -611,7 +678,11 @@ class Controller:
             "status": "complete" if whole else "incomplete",
             "evidence_class": self.raw["evidence"],
             "label": self.label,
-            "use": "practice only: not an official dev or leaderboard score, and no prompt here is a winner "
+            **({"mode": self.mode} if self.mode else {}),
+            "use": "practice only: not an official dev or leaderboard score, and one run without a baseline "
+            "shows no gain or loss and promotes nothing"
+            if self.mode else
+            "practice only: not an official dev or leaderboard score, and no prompt here is a winner "
             "to promote; picking the best of several needs fresh confirmation runs",
             "stop_reason": self.stop_reason,
             "task": self.raw["task"]["id"],
