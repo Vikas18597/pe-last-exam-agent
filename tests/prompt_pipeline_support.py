@@ -111,6 +111,11 @@ items = [{"met": met, "of": 8, "hard_ok": True, "value": 0.2 + 0.8 * d, "plain":
          for d in (design - apart, design + apart)]
 if "value" in do:
     items[0]["value"] = do["value"]
+if do.get("named_checks"):
+    for item in items:
+        item["checks"] = {f"check-{n}": n < item["met"] for n in range(item.pop("of"))}
+        del item["met"]
+    items = {f"design-{n}": item for n, item in enumerate(items)}
 grade = {"designs": items, "note": "invented pretend note"}
 if do.get("totals_only"):
     grade = {"total": score}

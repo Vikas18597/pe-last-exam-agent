@@ -25,6 +25,15 @@ SOUND = {"met": 3, "of": 4, "hard_ok": True, "value": 0.6, "plain": 0.2}
 GATED = {"met": 2, "of": 4, "hard_ok": False, "value": 0.9, "plain": 0.2}
 # The mean of the two is 0.4.
 
+# The same two items kept by ID with one yes or no per check. The second has only
+# two checks, so pooling all checks (4/6) would not give the right mean p (0.625).
+NAMED = {
+    "file": "verifier/grade.json", "items": "/designs", "checks": "/checks",
+    "gate": "/hard_ok", "objective": "/value", "naive_objective": "/plain",
+}
+FIRST = {"checks": {"a": True, "b": True, "c": False, "d": True}, "hard_ok": True, "value": 0.6, "plain": 0.2}
+SECOND = {"checks": {"a": False, "e": True}, "hard_ok": False, "value": 0.9, "plain": 0.2}
+
 
 class ProofTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -126,6 +135,42 @@ class ProofTest(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertEqual(self.reason(**case), expected)
+
+    def test_named_checks_prove_the_same_score_as_counts(self) -> None:
+        named = self.check(NAMED, items={"first": FIRST, "second": SECOND})
+        self.assertEqual((named["status"], named.get("score")), ("verified", 0.4))
+        self.assertEqual(named, self.check(items=[SOUND, {**GATED, "met": 1, "of": 2}]))
+
+    def test_named_checks_that_prove_nothing_say_why(self) -> None:
+        def first(**change: Any) -> dict[str, Any]:
+            return {"items": {"first": {**FIRST, **change}, "second": SECOND}}
+
+        def text(first_checks: str, then: str = "") -> dict[str, Any]:
+            rest = '"hard_ok": true, "value": 0.6, "plain": 0.2}'
+            return {"reward": 0.6, "items": None,
+                    "grade_json": f'{{"designs": {{"first": {{"checks": {first_checks}, {rest}{then}}}}}'}
+
+        right = '{"a": true, "b": true, "c": false, "d": true}'
+        self.assertIsNone(self.reason(NAMED, **text(right)))
+        agreeing = {"metrics_json": '{"mean_p": 0.625, "mean_objective": 0.25}', "reward_txt": "0.4"}
+        for name, case, expected in (
+            ("a word instead of yes or no", first(checks={**FIRST["checks"], "a": "true"}), "components_malformed"),
+            ("a number instead of yes or no", first(checks={**FIRST["checks"], "a": 1}), "components_malformed"),
+            ("a check without an answer", first(checks={**FIRST["checks"], "c": None}), "components_malformed"),
+            ("answers without names", first(checks=[True, True, False, True]), "components_malformed"),
+            ("an item without checks", first(checks={}), "components_missing"),
+            ("an item that lost its checks", first(checks=None), "components_missing"),
+            ("no items", {"items": {}}, "components_missing"),
+            ("items without IDs", {"items": [FIRST, SECOND]}, "components_malformed"),
+            ("the same check twice", text(right.replace('"b"', '"a"')), "components_malformed"),
+            ("the same item twice", text(right, ', "first": {}'), "components_malformed"),
+            ("a check left out, under totals that agree",
+             {**first(checks={"a": True, "b": True, "d": True}), **agreeing}, "score_mismatch"),
+            ("a saved total that contradicts the checks",
+             {**first(), "metrics_json": '{"mean_p": 0.9}'}, "records_disagree"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.reason(NAMED, **case), expected)
 
     def test_a_corrected_map_proves_a_kept_result(self) -> None:
         evidence = self.saved(items={"list": [SOUND, GATED]})

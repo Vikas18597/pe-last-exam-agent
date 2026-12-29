@@ -44,12 +44,20 @@ made. See [what only a live run can prove](#what-only-a-live-run-can-prove).
 `scorer.score_map` says where this task's grader saves each graded item. Read
 it from the grader in the approved local task folder; never guess it. `file`
 is relative to the trial folder and must be `result.json` or start with
-`verifier/`, because only those files are kept. The rest are JSON pointers: `items` is the
-list, and the others are looked up inside each item.
+`verifier/`, because only those files are kept. The rest are JSON pointers: `items` holds the
+graded items, and the others are looked up inside each item. There are two layouts:
+
+- **Ready counts:** `items` is a list, and each item has `met` and `total`.
+- **Named checks:** `items` is an object keyed by item ID, and each item has an
+  object of named checks, each exactly `true` or `false`. Set `checks` and leave
+  out `met` and `total`; the pipeline counts the checks itself.
+
+The layout is never guessed from the file, and a map with both is refused.
 
 | Field | Meaning in the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md) |
 |---|---|
 | `met`, `total` | constraints met (after any forfeits) and constraints in total |
+| `checks` | every constraint by name: `true` when met (after any forfeits), else `false` |
 | `gate` | true when every hard constraint is met |
 | `objective` | the raw objective `O` |
 | `naive_objective` | the baseline `O_naive`; `null` when the task has none |
@@ -217,7 +225,7 @@ is shown as `unverified_reward`, with a `reason` and a `next_step`:
 |---|---|
 | `run_not_complete` | There is no finished run to check. |
 | `components_missing` | The items, or a field in one of them, are not where `score_map` says. |
-| `components_malformed` | A saved value cannot be used, or `items` does not point at a list. Correct `score_map` and run the command again; no run is repeated. |
+| `components_malformed` | A saved value cannot be used, or `items` does not have the layout that `score_map` describes. Correct `score_map` and run the command again; no run is repeated. |
 | `score_mismatch` | The items do not add up to the reward. |
 | `records_disagree` | The official files contradict each other. |
 | `evidence_not_saved` | The files could not be copied. |

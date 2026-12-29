@@ -45,7 +45,8 @@ NEXT_STEP = {
     "unsupported_rule": "this task has no documented per-item rule, so its score stays unverified",
     "components_missing": "check that scorer.score_map names the file and fields where this grader saves each item, "
     + AGAIN + ". If the grader did not save them, the score stays unverified",
-    "components_malformed": "compare scorer.score_map with the kept grader files (items must point at a list), " + AGAIN,
+    "components_malformed": "compare scorer.score_map with the kept grader files (items must "
+    "point at a list, or with `checks` at an object keyed by item ID), " + AGAIN,
     "score_mismatch": "do not use this score; find out which rule or values the grader used, correct "
     "scorer.score_map if it was wrong, " + AGAIN,
     "records_disagree": "do not use this score; the official files contradict each other",
@@ -179,9 +180,22 @@ def _read(path: Path) -> Any:
         raise _Unproven("components_malformed") from None
 
 
+def _count(checks: Any) -> tuple[int, int]:
+    """Constraints met and constraints, counted from one yes or no per named check."""
+    if checks is None or checks == {}:
+        raise _Unproven("components_missing")
+    if not isinstance(checks, dict) or any(type(met) is not bool for met in checks.values()):
+        raise _Unproven("components_malformed")
+    return sum(checks.values()), len(checks)
+
+
 def _item(item: Any, where: dict[str, Any]) -> tuple[int, int, bool, float]:
     """Constraints met, constraints, hard gate and O' of one graded item."""
-    met, total, gate = (pointer(item, where[key]) for key in ("met", "total", "gate"))
+    if "checks" in where:
+        met, total = _count(pointer(item, where["checks"]))
+    else:
+        met, total = pointer(item, where["met"]), pointer(item, where["total"])
+    gate = pointer(item, where["gate"])
     if met is None or total is None or gate is None:
         raise _Unproven("components_missing")
     if type(met) is not int or type(total) is not int or not 0 <= met <= total or total == 0 or gate not in (0, 1):
@@ -206,11 +220,13 @@ def rebuild(trial: Path, weights: list[float], where: dict[str, Any]) -> dict[st
     if reward is None:
         raise _Unproven("components_malformed")
     rows = pointer(_read(trial / where["file"]), where["items"])
-    if rows is None or rows == []:
+    # The map says which layout this grader uses. It is never guessed from the file.
+    by_id = "checks" in where
+    if rows is None or rows == [] or (by_id and rows == {}):
         raise _Unproven("components_missing")
-    if not isinstance(rows, list):
+    if not isinstance(rows, dict if by_id else list):
         raise _Unproven("components_malformed")
-    items = [_item(row, where) for row in rows]
+    items = [_item(row, where) for row in (rows.values() if by_id else rows)]
     mean_p = math.fsum(met / total for met, total, _, _ in items) / len(items)
     design = math.fsum(o for *_, o in items) / len(items)
 
