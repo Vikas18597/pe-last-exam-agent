@@ -63,8 +63,13 @@ mean may stay the same. To rule that out, add these to the named checks:
   local grader before you look at a result, never from a result. They are
   private, so keep them in the gitignored config only.
 - `registered`: a second object of `true` or `false` per check. A check that is
-  met but not registered forfeits its credit. Use `null` when `checks` already
-  counts forfeits or the task has none.
+  met but not registered forfeits its credit. It must be a separate record, and
+  `checks` must then hold the answers from before any forfeit: a `false` that
+  already counts a forfeit looks the same as a check that was never met. If the
+  grader saves only such answers, the score cannot be proven this way.
+  Use `null` only when the official rules or the approved local grader show that
+  the task has no forfeits, and say so with `"forfeits_fail_gate": "no_forfeits"`.
+  Either one without the other is refused before anything starts.
 
 The pipeline then works out the gate from the hard checks. The grader's own
 `gate` must agree; it may be `null` if the grader saves none.
@@ -75,7 +80,7 @@ result stays unverified (`forfeit_rule_unknown`).
 | Field | Meaning in the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md) |
 |---|---|
 | `met`, `total` | constraints met (after any forfeits) and constraints in total |
-| `checks` | every constraint by name: `true` when met (after any forfeits, unless `registered` lists them), else `false` |
+| `checks` | every constraint by name: `true` when met (after any forfeits, but before them with `expected`), else `false` |
 | `gate` | true when every hard constraint is met |
 | `objective` | the raw objective `O` |
 | `naive_objective` | the baseline `O_naive`; `null` when the task has none |

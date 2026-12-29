@@ -126,12 +126,17 @@ _ITEM_SHAPE: dict[str, Any] = {
     "naive_objective": _or_null(_pointer),
 }
 # Either a list of items with ready counts, or items by ID with named checks, which can
-# also be held against the checks that must be there. Never a mix.
+# also be held against the checks that must be there. Never a mix. Only a task without
+# forfeits may leave out the record of them.
 SCORE_MAP_SHAPE = (
     {**_ITEM_SHAPE, "met": _pointer, "total": _pointer},
     {
-        **_ITEM_SHAPE, "gate": _or_null(_pointer), "checks": _pointer, "registered": _or_null(_pointer),
-        "expected": is_expected,
+        **_ITEM_SHAPE, "gate": _or_null(_pointer), "checks": _pointer, "registered": _pointer,
+        "expected": lambda v: is_expected(v, forfeits=True),
+    },
+    {
+        **_ITEM_SHAPE, "gate": _or_null(_pointer), "checks": _pointer, "registered": lambda v: v is None,
+        "expected": lambda v: is_expected(v, forfeits=False),
     },
     {**_ITEM_SHAPE, "checks": _pointer},
 )

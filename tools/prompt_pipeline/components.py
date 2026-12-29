@@ -6,25 +6,32 @@ and whether that check is hard. It must come from the approved local grader,
 never from a result it is used to check.
 
 expected = {
-    "forfeits_fail_gate": true | false | null,   # null: not known
+    "forfeits_fail_gate": true | false | null | "no_forfeits",   # null: not known
     "items": {item: {check: is_hard}},
 }
+
+"no_forfeits" says that this task never takes credit away. Only then may the
+separate record of forfeits be absent: a failed check alone cannot show whether
+it was never met or was met and then forfeited.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+NO_FORFEITS = "no_forfeits"
+
 
 class Unproven(Exception):
     """The score is not proven. The message is a key of `proof.NEXT_STEP`."""
 
 
-def is_expected(value: Any) -> bool:
+def is_expected(value: Any, forfeits: bool) -> bool:
     if not isinstance(value, dict) or set(value) != {"forfeits_fail_gate", "items"}:
         return False
     rule, items = value["forfeits_fail_gate"], value["items"]
-    return (rule is None or type(rule) is bool) and isinstance(items, dict) and bool(items) and all(
+    known = rule is None or type(rule) is bool if forfeits else rule == NO_FORFEITS
+    return known and isinstance(items, dict) and bool(items) and all(
         isinstance(checks, dict) and checks and all(type(hard) is bool for hard in checks.values())
         for checks in items.values()
     )

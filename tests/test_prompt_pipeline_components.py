@@ -145,9 +145,33 @@ class ComponentsTest(unittest.TestCase):
                 where = changed(MAP, "expected/forfeits_fail_gate", rule)
                 self.assertEqual(self.reason(items, reward, where), expected)
 
-    def test_checks_that_already_count_forfeits_need_no_second_list(self) -> None:
-        items = changed(changed(ITEMS, "elm/ok/e4", False), "elm/listed", ...)
-        self.assertIsNone(self.reason(items, where={**MAP, "registered": None}))
+    def test_a_hard_check_that_was_never_met_needs_no_forfeit_rule(self) -> None:
+        # The same p = 2/4 for oak as a forfeit, but the gate is closed under every rule.
+        for registered in (True, False):
+            items = changed(changed(ITEMS, "oak/ok/o1", False), "oak/listed/o1", registered)
+            for rule in (None, True, False):
+                with self.subTest(registered=registered, rule=rule):
+                    where = changed(MAP, "expected/forfeits_fail_gate", rule)
+                    self.assertIsNone(self.reason(items, 0.22, where))
+                    self.assertEqual(self.reason(items, 0.37, where), "score_mismatch")
+
+    def test_forfeits_need_their_own_record_unless_the_task_has_none(self) -> None:
+        for rule in (None, True, False):
+            with self.subTest(rule=rule):
+                where = changed({**MAP, "registered": None}, "expected/forfeits_fail_gate", rule)
+                self.assertEqual(check_shape(where, SCORE_MAP_SHAPE, "map"),
+                                 ["map.registered: not an accepted value"])
+                where = {**where, "registered": where["checks"]}
+                self.assertEqual(self.reason(where=where), "components_malformed")
+        where = changed(MAP, "expected/forfeits_fail_gate", "no_forfeits")
+        self.assertEqual(check_shape(where, SCORE_MAP_SHAPE, "map"), ["map.expected: not an accepted value"])
+        where["registered"] = None
+        self.assertEqual(check_shape(where, SCORE_MAP_SHAPE, "map"), [])
+        items = {name: {key: value for key, value in item.items() if key != "listed"} for name, item in ITEMS.items()}
+        # Nothing is forfeited, so elm has p = 4/5 and scores 0.32: the mean is 0.46.
+        self.assertIsNone(self.reason(items, 0.46, where))
+        # Without o1 oak has p = 2/4 and a closed gate: (0.2 + 0.32) / 2.
+        self.assertIsNone(self.reason(changed(items, "oak/ok/o1", False), 0.26, where))
 
     def test_anything_that_contradicts_the_checks_is_refused(self) -> None:
         where = {**MAP, "gate": "/open"}
@@ -185,7 +209,7 @@ class ComponentsTest(unittest.TestCase):
         where = {
             "file": "verifier/grade.json", "items": "/designs", "checks": "/checks", "registered": None,
             "gate": None, "objective": "/value", "naive_objective": "/plain",
-            "expected": {"forfeits_fail_gate": None, "items": {"design-0": checks, "design-1": checks}},
+            "expected": {"forfeits_fail_gate": "no_forfeits", "items": {"design-0": checks, "design-1": checks}},
         }
         lab.config["scorer"]["score_map"] = changed(where, "expected/items/design-2", checks)
         lab.save()

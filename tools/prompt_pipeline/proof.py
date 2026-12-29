@@ -23,7 +23,7 @@ from tools.garage._common import (
 )
 from tools.garage.failure_miner import CHK6_TOLERANCE, verify_chk6_score
 
-from .components import Unproven as _Unproven, complete, tally
+from .components import NO_FORFEITS, Unproven as _Unproven, complete, tally
 from .store import when_free, write_json
 
 COMPLETE = "complete"
@@ -192,10 +192,11 @@ def _item(item: Any, where: dict[str, Any], expected: dict[str, bool] | None = N
     """Constraints met, constraints, hard gate and O' of one graded item."""
     own_gate = None
     if expected is not None:
-        kept = dict.fromkeys(expected, True) if where["registered"] is None else pointer(item, where["registered"])
-        met, total, own_gate = tally(
-            expected, pointer(item, where["checks"]), kept, where["expected"]["forfeits_fail_gate"]
-        )
+        rule = where["expected"]["forfeits_fail_gate"]
+        if where["registered"] == where["checks"]:
+            raise _Unproven("components_malformed")
+        kept = dict.fromkeys(expected, True) if rule == NO_FORFEITS else pointer(item, where["registered"])
+        met, total, own_gate = tally(expected, pointer(item, where["checks"]), kept, rule)
     elif "checks" in where:
         met, total = _count(pointer(item, where["checks"]))
     else:
