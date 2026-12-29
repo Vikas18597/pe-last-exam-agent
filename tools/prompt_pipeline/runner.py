@@ -23,7 +23,7 @@ def main(run_dir: Path) -> int:
     if problems or settings is None:
         print(describe(problems))
         return 2
-    controller = Controller(settings, prompts, request["label"])
+    controller = Controller(settings, prompts, request["label"], request["candidate_only"])
     try:
         code, result = controller.run()
     except (PipelineError, GarageError, OSError) as exc:
