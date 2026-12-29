@@ -272,11 +272,21 @@ class CandidateOnlyTest(unittest.TestCase):
         lab = self.lab()
         with self.assertRaises(Crash):
             self.in_process(lab, lab.prompt("a"), mock.Mock(side_effect=Crash))
+        [interrupted] = lab.events()[0]["attempts"]
+        [request] = lab.state.glob("attempts/*/*/request.json")
+        os.utime(request, (0, 0))  # its worker had its time
+
+        def history() -> list[tuple[str, str | None]]:
+            return [(e["event"], e.get("outcome")) for e in lab.events() if e.get("attempt") == interrupted["id"]]
+
         self.approve(lab, 50)
         self.ok(lab.run(lab.prompt("b")))
         self.assertEqual(lab.keys(), ["b", "baseline"])
+        settled = [("reserved", None), ("finished", "never_started")]
+        self.assertEqual(history(), settled)
         self.assertEqual(lab.run(lab.prompt("a"), FLAG).returncode, 1)
         self.assertEqual((self.outcome(lab), lab.keys()), ("never_started", ["b", "baseline"]))
+        self.assertEqual(history(), settled)
 
     def test_a_batch_on_another_model_never_lends_its_identity_to_an_interrupted_run(self) -> None:
         for step, proven in (("build_entry", False), ("start_detached", True)):
