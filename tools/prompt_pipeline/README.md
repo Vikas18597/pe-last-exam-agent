@@ -54,10 +54,33 @@ graded items, and the others are looked up inside each item. There are two layou
 
 The layout is never guessed from the file, and a map with both is refused.
 
+Neither layout alone can show that the grader left out an item or a check: the
+mean may stay the same. To rule that out, add these to the named checks:
+
+- `expected`: every item, every check in it and whether that check is hard, for
+  example `{"forfeits_fail_gate": null, "items": {"item-1": {"check-1": true}}}`.
+  A missing name or an extra one is refused. Copy the names from the approved
+  local grader before you look at a result, never from a result. They are
+  private, so keep them in the gitignored config only.
+- `registered`: a second object of `true` or `false` per check. A check that is
+  met but not registered forfeits its credit. It must be a separate record, and
+  `checks` must then hold the answers from before any forfeit: a `false` that
+  already counts a forfeit looks the same as a check that was never met. If the
+  grader saves only such answers, the score cannot be proven this way.
+  Use `null` only when the official rules or the approved local grader show that
+  the task has no forfeits, and say so with `"forfeits_fail_gate": "no_forfeits"`.
+  Either one without the other is refused before anything starts.
+
+The pipeline then works out the gate from the hard checks. The grader's own
+`gate` must agree; it may be `null` if the grader saves none.
+`forfeits_fail_gate` says whether forfeiting a hard check that was met also
+fails the gate. Take it from the official rules. While it is `null`, such a
+result stays unverified (`forfeit_rule_unknown`).
+
 | Field | Meaning in the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md) |
 |---|---|
 | `met`, `total` | constraints met (after any forfeits) and constraints in total |
-| `checks` | every constraint by name: `true` when met (after any forfeits), else `false` |
+| `checks` | every constraint by name: `true` when met (after any forfeits, but before them with `expected`), else `false` |
 | `gate` | true when every hard constraint is met |
 | `objective` | the raw objective `O` |
 | `naive_objective` | the baseline `O_naive`; `null` when the task has none |
@@ -224,10 +247,11 @@ is shown as `unverified_reward`, with a `reason` and a `next_step`:
 | Reason | Meaning |
 |---|---|
 | `run_not_complete` | There is no finished run to check. |
-| `components_missing` | The items, or a field in one of them, are not where `score_map` says. |
+| `components_missing` | The items, or a field in one of them, are not where `score_map` says, or a name in `expected` was not saved. |
 | `components_malformed` | A saved value cannot be used, or `items` does not have the layout that `score_map` describes. Correct `score_map` and run the command again; no run is repeated. |
-| `score_mismatch` | The items do not add up to the reward. |
-| `records_disagree` | The official files contradict each other. |
+| `forfeit_rule_unknown` | A hard check was met but forfeited, and `expected` does not say what that does to the gate. |
+| `score_mismatch` | The items do not add up to the reward. A reward that the grader rounded by more than 0.000001 also ends here. |
+| `records_disagree` | The official files contradict each other, or with `expected` a saved `gate` contradicts the hard checks. |
 | `evidence_not_saved` | The files could not be copied. |
 | `proof_missing`, `proof_changed`, `proof_of_another_run`, `evidence_changed` | The kept files are gone, edited or from another run. |
 | `unsupported_rule` | The task has no documented rule per item. |
@@ -321,9 +345,9 @@ failures or gaps, `2` not ready. `--audit` uses the same codes.
 ## Tests
 
 ```sh
-python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline
+python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline_components tests.test_prompt_pipeline
 ```
 
-The first file covers the score rule with numbers worked by hand. The second
-drives the real command. Only the official checkout, Docker and the memory
-probe are stand-ins.
+The first two files cover the score rule with numbers worked by hand; the second
+of them is about `expected`. The third drives the real command. Only the
+official checkout, Docker and the memory probe are stand-ins.

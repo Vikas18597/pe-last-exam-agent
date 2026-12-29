@@ -23,6 +23,7 @@ from tools.garage._common import (
 )
 from tools.garage.failure_miner import CHK6_TOLERANCE, verify_chk6_score
 
+from .components import NO_FORFEITS, Unproven as _Unproven, complete, tally
 from .store import when_free, write_json
 
 COMPLETE = "complete"
@@ -47,6 +48,8 @@ NEXT_STEP = {
     + AGAIN + ". If the grader did not save them, the score stays unverified",
     "components_malformed": "compare scorer.score_map with the kept grader files (items must "
     "point at a list, or with `checks` at an object keyed by item ID), " + AGAIN,
+    "forfeit_rule_unknown": "read in the official rules whether a hard check that was met but forfeited fails the "
+    "gate, set scorer.score_map.expected.forfeits_fail_gate, " + AGAIN,
     "score_mismatch": "do not use this score; find out which rule or values the grader used, correct "
     "scorer.score_map if it was wrong, " + AGAIN,
     "records_disagree": "do not use this score; the official files contradict each other",
@@ -56,11 +59,7 @@ HALTING = frozenset({"evidence_not_saved", "score_mismatch", "records_disagree"}
 # While no score at all can be read, the score map is probably wrong, and more runs
 # would be spent before anyone noticed. A run whose solver failed or left nothing
 # usable says nothing about the map, so the controller does not count it here.
-UNREADABLE = frozenset({"components_missing", "components_malformed"})
-
-
-class _Unproven(Exception):
-    pass
+UNREADABLE = frozenset({"components_missing", "components_malformed", "forfeit_rule_unknown"})
 
 
 def number(value: Any) -> float | None:
@@ -189,17 +188,26 @@ def _count(checks: Any) -> tuple[int, int]:
     return sum(checks.values()), len(checks)
 
 
-def _item(item: Any, where: dict[str, Any]) -> tuple[int, int, bool, float]:
+def _item(item: Any, where: dict[str, Any], expected: dict[str, bool] | None = None) -> tuple[int, int, bool, float]:
     """Constraints met, constraints, hard gate and O' of one graded item."""
-    if "checks" in where:
+    own_gate = None
+    if expected is not None:
+        rule = where["expected"]["forfeits_fail_gate"]
+        if where["registered"] == where["checks"]:
+            raise _Unproven("components_malformed")
+        kept = dict.fromkeys(expected, True) if rule == NO_FORFEITS else pointer(item, where["registered"])
+        met, total, own_gate = tally(expected, pointer(item, where["checks"]), kept, rule)
+    elif "checks" in where:
         met, total = _count(pointer(item, where["checks"]))
     else:
         met, total = pointer(item, where["met"]), pointer(item, where["total"])
-    gate = pointer(item, where["gate"])
+    gate = own_gate if where["gate"] is None else pointer(item, where["gate"])
     if met is None or total is None or gate is None:
         raise _Unproven("components_missing")
     if type(met) is not int or type(total) is not int or not 0 <= met <= total or total == 0 or gate not in (0, 1):
         raise _Unproven("components_malformed")
+    if own_gate is not None and gate != own_gate:
+        raise _Unproven("records_disagree")
     if not gate:
         return met, total, False, 0.0  # the rule gives no design credit, whatever O is
     found = [pointer(item, where["objective"])]
@@ -226,7 +234,12 @@ def rebuild(trial: Path, weights: list[float], where: dict[str, Any]) -> dict[st
         raise _Unproven("components_missing")
     if not isinstance(rows, dict if by_id else list):
         raise _Unproven("components_malformed")
-    items = [_item(row, where) for row in (rows.values() if by_id else rows)]
+    if "expected" in where:
+        plans = where["expected"]["items"]
+        complete(plans, rows)
+        items = [_item(rows[name], where, checks) for name, checks in plans.items()]
+    else:
+        items = [_item(row, where) for row in (rows.values() if by_id else rows)]
     mean_p = math.fsum(met / total for met, total, _, _ in items) / len(items)
     design = math.fsum(o for *_, o in items) / len(items)
 
@@ -234,7 +247,7 @@ def rebuild(trial: Path, weights: list[float], where: dict[str, Any]) -> dict[st
     totals = _read(trial / "verifier" / "metrics.json")
     totals = totals if isinstance(totals, dict) else {}
     valid = number(totals.get("valid", 1))
-    if valid is None:
+    if valid is None or ("expected" in where and valid not in (0, 1)):
         raise _Unproven("components_malformed")
     same, difference = verify_chk6_score(
         official_reward=reward, valid=valid, mean_p=mean_p, mean_objective=design, weights=weights
