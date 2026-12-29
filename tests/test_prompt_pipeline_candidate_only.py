@@ -50,13 +50,20 @@ class CandidateOnlyTest(unittest.TestCase):
     def submissions(self, lab: Lab) -> int:
         return sum(event["event"] == "reserved" for event in lab.events())
 
-    def in_process(self, lab: Lab, prompt: str, start: object) -> None:
-        """Runs the batch here, with `start` in place of starting a worker."""
+    def evidence(self, lab: Lab, prompt: str) -> dict:
+        """The saved evidence of the only attempt of this prompt."""
+        [wanted] = load_prompts([prompt], None, [])
+        saved = [json.loads(path.read_text(encoding="utf-8")) for path in (lab.state / "evidence").glob("*.json")]
+        [found] = [evidence for evidence in saved if evidence["prompt_sha256"] == wanted.sha256]
+        return found
+
+    def in_process(self, lab: Lab, prompt: str, stand_in: object, step: str = "start_detached") -> None:
+        """Runs the batch here, with `stand_in` in place of one step of the launch."""
         problems: list[str] = []
         settings = load_settings(lab.root / "config.json", problems)
         prompts = load_prompts([prompt], settings.linter, problems)
         self.assertEqual(problems, [])
-        with mock.patch.object(controller, "start_detached", start):
+        with mock.patch.object(controller, step, stand_in):
             controller.Controller(settings, prompts, candidate_only=True).run()
 
     # One run, and what it may claim
@@ -268,6 +275,44 @@ class CandidateOnlyTest(unittest.TestCase):
         self.assertEqual(lab.keys(), ["b", "baseline"])
         self.assertEqual(lab.run(lab.prompt("a"), FLAG).returncode, 1)
         self.assertEqual((self.outcome(lab), lab.keys()), ("never_started", ["b", "baseline"]))
+
+    def test_a_batch_on_another_model_never_lends_its_identity_to_an_interrupted_run(self) -> None:
+        for step, proven in (("build_entry", False), ("start_detached", True)):
+            with self.subTest(interrupted_in=step, request_saved=proven):
+                lab = self.lab(b={"served": OPUS_SERVED})
+                lab.config["limits"]["claim_grace_sec"] = 1
+                lab.allow_opus()
+                self.approve(lab, 3)
+                a, b, c = (lab.prompt(name) for name in "abc")
+                with self.assertRaises(Crash):
+                    self.in_process(lab, a, mock.Mock(side_effect=Crash), step)
+                self.ok(lab.run(b, FLAG, "--model", OPUS))
+                self.ok(lab.run(c, FLAG))
+                # c ran to the end with the settings a was planned with.
+                ours, theirs, same = (self.evidence(lab, prompt) for prompt in (a, b, c))
+                self.assertNotEqual(theirs["run_identity_sha256"], same["run_identity_sha256"])
+                self.assertEqual(ours["outcome"], "never_started")
+                self.assertEqual(
+                    (ours["run_identity_sha256"], ours["evidence_class"]),
+                    (same["run_identity_sha256"], "practice") if proven else (None, None),
+                )
+                self.assertEqual(lab.run(a, FLAG).returncode, 1)
+                self.assertEqual((self.outcome(lab), self.evidence(lab, a)), ("never_started", ours))
+                self.assertEqual((lab.keys(), self.submissions(lab)), (["b", "c"], 3))
+                self.assertEqual(lab.audit()[1]["finished"], 3)
+
+    def test_its_own_command_still_knows_the_settings_of_an_interrupted_run(self) -> None:
+        lab = self.lab()
+        self.approve(lab, 2)
+        a, b = lab.prompt("a"), lab.prompt("b")
+        with self.assertRaises(Crash):
+            self.in_process(lab, a, mock.Mock(side_effect=Crash), "build_entry")
+        self.assertEqual(lab.run(a, FLAG).returncode, 1)
+        self.ok(lab.run(b, FLAG))
+        ours, same = self.evidence(lab, a), self.evidence(lab, b)
+        self.assertEqual((ours["outcome"], ours["evidence_class"]), ("never_started", "practice"))
+        self.assertEqual(ours["run_identity_sha256"], same["run_identity_sha256"])
+        self.assertEqual((lab.keys(), self.submissions(lab)), (["b"], 2))
 
 
 if __name__ == "__main__":

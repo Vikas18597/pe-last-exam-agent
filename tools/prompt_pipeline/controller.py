@@ -376,15 +376,19 @@ class Controller:
 
     def _finish(self, attempt: dict[str, Any], outcome: str, **details: Any) -> None:
         request = read_json(self._launch_dir(attempt) / "request.json") or {}
-        identity = request.get("run_identity", self.identity)
+        identity = request.get("run_identity")
+        # An attempt ID covers the run identity, so ours holds for our own plan
+        # only. A run of another batch that saved no request stays unattributed.
+        if identity is None and any(row["id"] == attempt["id"] for row in self.plan["order"]):
+            identity = self.identity
         evidence = {
             **{k: attempt.get(k) for k in (
                 "id", "arm", "prompt_sha256", "batch", "ordinal", "repeat", "pair",
                 "launches", "job_id", "accepted_at", "started_at",
             )},
             **({"mode": attempt["mode"]} if "mode" in attempt else {}),
-            "evidence_class": identity["evidence"],
-            "run_identity_sha256": canonical_sha256(identity),
+            "evidence_class": identity["evidence"] if identity else None,
+            "run_identity_sha256": canonical_sha256(identity) if identity else None,
             "package_commit": request.get("package_commit"),
             "outcome": outcome,
             **details,
