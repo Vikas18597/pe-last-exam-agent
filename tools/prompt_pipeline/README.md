@@ -68,8 +68,10 @@ together with `"no_forfeits"`.
 
 The names are private, so keep them in the gitignored config only. If any part is
 missing, unclear, made for another input or scorer, or a grader file differs,
-nothing starts. The pipeline can check that the list belongs to these exact
-files. It cannot check that you read them correctly.
+nothing starts. The same goes for a name, or any other setting, with a character
+that cannot be saved as UTF-8, such as a lone `\ud800`. The pipeline can check
+that the list belongs to these exact files. It cannot check that you read them
+correctly.
 
 **Which graders can be proven.** The layout decides, not the task's name:
 

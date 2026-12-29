@@ -196,6 +196,15 @@ AUTHORIZATION_SHAPE: dict[str, Any] = {
 }
 
 
+def _is_utf8(value: Any) -> bool:
+    """False for half a surrogate pair: JSON can spell it, but it cannot be saved or fingerprinted."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def check_shape(value: Any, shape: dict[str, Any] | tuple[dict[str, Any], ...], where: str) -> list[str]:
     if isinstance(shape, tuple):  # alternatives: report on the closest one
         return min((check_shape(value, one, where) for one in shape), key=len)
@@ -209,7 +218,7 @@ def check_shape(value: Any, shape: dict[str, Any] | tuple[dict[str, Any], ...], 
             problems.append(f"{name}: missing")
         elif isinstance(check, (dict, tuple)):
             problems += check_shape(value[key], check, name)
-        elif not check(value[key]):
+        elif not check(value[key]) or not _is_utf8(value[key]):
             problems.append(f"{name}: not an accepted value")
     return problems
 

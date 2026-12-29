@@ -168,6 +168,9 @@ class PipelineTest(unittest.TestCase):
             ("config", "scorer.score_map.expected.source.files", {"tests/grader.py": "0" * 64}, "source.files"),
             ("config", "scorer.score_map.expected.source.files", {"tests/other.py": "0" * 64}, "source.files"),
             ("config", "scorer.score_map.expected.forfeits_fail_gate", None, "config.scorer.score_map.expected"),
+            ("config", "scorer.score_map.expected.items", {"\ud800": {"c": True}}, "config.scorer.score_map.expected"),
+            ("config", "scorer.score_map.objective", "/\ud800", "config.scorer.score_map.objective"),
+            ("config", "input.source", "\ud800", "config.input.source"),
             ("config", "task.score_weights", [1.0, 0.0, 0.0], "its score cannot be proven"),
             ("config", "resources.min_free_disk_mib", 10**9, "results could not be kept"),
         ]

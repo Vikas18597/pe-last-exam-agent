@@ -199,6 +199,9 @@ class ComponentsTest(unittest.TestCase):
             ("expected/source", ...), ("expected/source/files", {}), ("expected/source/input_sha256", "1"),
             ("expected/source/scorer_revision", None), ("expected/source/files/..~grader.py", "3" * 64),
             ("expected/source/files/tests~grader.py", "x"),
+            # Half a character: JSON can spell it, but it has no UTF-8 form to save or fingerprint.
+            ("expected/items/\ud800", {"o1": True}), ("expected/items/oak/\ud800", True),
+            ("expected/source/files/\ud800.py", "3" * 64),
         ):
             with self.subTest(path=path, new=new):
                 self.assertEqual(check_shape(changed(MAP, path, new), SCORE_MAP_SHAPE, "map"),
