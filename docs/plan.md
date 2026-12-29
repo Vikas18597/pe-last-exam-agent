@@ -362,14 +362,14 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
   verified although the grader had left out a check, and the list could be
   changed after the run. Ready counts, lists without IDs and totals are now
   refused. Runs from before this change are never proven or repeated, and their
-  records stay as they are. The screen shows only totals and fixed codes. Old
-  configs need the new `expected` part. Review removed two report fields that
-  told the reader nothing. The README now says to keep all of `state/` private,
-  because evidence files hold the grader's own number, and gives the exit code
-  when a run is still open. Testing found that a name with a character that
-  cannot be saved as UTF-8 stopped the command with an unexpected error. It is
-  now refused like any other unusable setting, before anything starts. Offline
-  change; no evaluation was run.
+  records stay as they are. The screen shows only totals and fixed codes, and
+  names prompts by position. Old configs need the new `expected` part. Review
+  removed two report fields that told the reader nothing. The README now says to
+  keep all of `state/` private, because evidence files hold the grader's own
+  number, and gives the exit code when a run is still open. Testing found that a
+  name with a character that cannot be saved as UTF-8 stopped the command with an
+  unexpected error. It is now refused like any other unusable setting, before
+  anything starts. Offline change; no evaluation was run.
 - 2026-12-29: the [prompt pipeline](../tools/prompt_pipeline/README.md#one-run-without-the-baseline)
   takes `--candidate-only` for one run of one new prompt. Before, a baseline was
   always planned too, so an approval for one run was refused. Such a run is never

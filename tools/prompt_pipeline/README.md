@@ -172,8 +172,8 @@ The supported IDs are listed in [`models.py`](models.py). To use one:
    (`served_as`), its key file and its address. For an `openai-compatible/`
    model that is the address of its [adapter](../copilot_adapter/README.md).
    A local one is accepted and does not need to be made public. The model in
-   `config.model` uses `route` instead and must not be repeated there. Old
-   configs without `models` still work.
+   `config.model` uses `route` instead and must not be repeated there. The
+   `models` block is optional.
 2. The repo owner lists the exact ID and address under `models` in the
    authorization.
 
@@ -249,7 +249,7 @@ stop it. Run the same command again at any time:
 | Situation | What the same command does |
 |---|---|
 | Batch still running | Waits up to `lock_wait_sec`, then exits with 2 if it is still busy. Starts nothing twice. |
-| Batch finished | Prints the same summary. Starts nothing. |
+| Batch finished | Prints the same totals. Starts nothing. |
 | Runner crashed | Picks up runs that are still going, then starts the rest. |
 | Runner crashed while saving a result | Saves and checks that result. Does not repeat the run. |
 | A score could not be proven | Checks the kept files again, for example after you restored one from a backup. Does not repeat the run. |
@@ -308,10 +308,13 @@ with no documented meaning is counted as `unexplained_values`. It is kept, but
 never used, and it neither proves nor spoils a score.
 
 The screen shows totals only: how many runs worked, how many scores are verified,
-the average of a prompt once all its scores are verified, and fixed reason codes.
-It never shows names of checks, single answers, unverified numbers or the text of
-an error. After a crash it shows a fixed code, and the details go to
-`private-errors.log` in the run's folder under `state/runners/`.
+the average of a prompt once all its scores are verified, its comparison, and
+fixed reason codes. `--audit` also shows each verified score. Prompts are named by
+their position in the batch, starting at 1, because their names could be private;
+files in a folder count in name order. The screen never shows names of checks,
+single answers, unverified numbers or the text of an error. After a crash it
+shows a fixed code, and the details go to `private-errors.log` in the run's
+folder under `state/runners/`.
 
 <a id="private-files"></a>**Keep all of `state/` private, on the approved machine.** Only what the screen
 shows is meant to be shared.
