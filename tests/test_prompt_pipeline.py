@@ -930,6 +930,31 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(lab.keys(), ["a", "b", "baseline"])
         self.assertEqual([p["mean_score"] for p in lab.summary()["prompts"]], [0.75, 0.25])
 
+    def test_named_checks_are_proven_after_a_restart_without_a_new_run(self) -> None:
+        lab = self.lab(baseline={"named_checks": True}, zero={"score": 0.0, "named_checks": True})
+        prompt = lab.prompt("zero")
+        self.assertEqual(lab.run(prompt).returncode, 1)
+        first = lab.summary()["baseline"]["attempts"][0]["score_check"]
+        self.assertEqual(first["reason"], "components_malformed")
+
+        counts = lab.config["scorer"]["score_map"]
+        named = {key: value for key, value in counts.items() if key not in ("met", "total")}
+        lab.config["scorer"]["score_map"] = {**named, "checks": "/checks"}
+        lab.save()
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        summary = lab.summary()
+        self.assertEqual((summary["baseline"]["mean_score"], summary["prompts"][0]["mean_score"]), (0.5, 0.0))
+        self.assertEqual(lab.keys(), ["baseline", "zero"])
+        code, report = lab.audit()
+        self.assertEqual((code, report["scores_verified"]), (0, 2))
+        self.assertTrue(all(row["same_as_recorded"] for row in report["attempts"]))
+
+        lab.config["scorer"]["score_map"] = {**counts, "checks": "/checks"}
+        lab.save()
+        done = lab.run("--audit")
+        self.assertEqual(done.returncode, 2, "counts and named checks together are ambiguous")
+        self.assertIn("config.scorer.score_map.checks", done.stdout + done.stderr)
+
     def test_saved_scores_are_proven_again_after_the_working_copies_are_gone(self) -> None:
         lab = self.lab(good={"score": 0.75, "extra": {"mystery": 0.125}})
         prompt = lab.prompt("good")

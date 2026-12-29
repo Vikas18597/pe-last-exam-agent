@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-28 (prompt pipeline: a failed solver no longer stops a batch).**
+**Last updated: 2026-12-29 (prompt pipeline: scores can be proven from named checks).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -354,6 +354,12 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-29: the [prompt pipeline](../tools/prompt_pipeline/README.md#set-up-once)
+  can now prove a score when the grader keeps its items by ID, with one yes or
+  no per named check, instead of a list with ready counts. The new `checks`
+  setting in `score_map` says so; the pipeline counts the checks itself. Before,
+  such a score stayed unverified. Existing maps work as before, and kept results
+  are checked again without a new run. Offline change; no evaluation was run.
 - 2026-12-28: in the [prompt pipeline](../tools/prompt_pipeline/README.md#results),
   a run whose solver failed or left nothing usable no longer stops the other
   prompts when its score cannot be read. Its score stays unverified and the

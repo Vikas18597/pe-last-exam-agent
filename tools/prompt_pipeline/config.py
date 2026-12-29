@@ -117,15 +117,15 @@ def _env(value: Any) -> bool:
 
 # Where this task's grader saves each graded item. Read it from the approved
 # local grader; nothing here is guessed.
-SCORE_MAP_SHAPE: dict[str, Any] = {
+_ITEM_SHAPE: dict[str, Any] = {
     "file": _kept_file,
     "items": _pointer,
-    "met": _pointer,
-    "total": _pointer,
     "gate": _pointer,
     "objective": _pointer,
     "naive_objective": _or_null(_pointer),
 }
+# Either a list of items with ready counts, or items by ID with named checks. Never both.
+SCORE_MAP_SHAPE = ({**_ITEM_SHAPE, "met": _pointer, "total": _pointer}, {**_ITEM_SHAPE, "checks": _pointer})
 
 ROUTE_SHAPE: dict[str, Any] = {"env_file": _or_null(_text), "model_base_url": _or_null(_text)}
 # One entry of the optional `models` table: what `--model` may choose from.
@@ -184,7 +184,9 @@ AUTHORIZATION_SHAPE: dict[str, Any] = {
 }
 
 
-def check_shape(value: Any, shape: dict[str, Any], where: str) -> list[str]:
+def check_shape(value: Any, shape: dict[str, Any] | tuple[dict[str, Any], ...], where: str) -> list[str]:
+    if isinstance(shape, tuple):  # alternatives: report on the closest one
+        return min((check_shape(value, one, where) for one in shape), key=len)
     if not isinstance(value, dict):
         return [f"{where}: must be a JSON object"]
     problems = [f"{where}.{key}: unknown setting" for key in sorted(set(value) - set(shape))]
@@ -192,7 +194,7 @@ def check_shape(value: Any, shape: dict[str, Any], where: str) -> list[str]:
         name = f"{where}.{key}"
         if key not in value:
             problems.append(f"{name}: missing")
-        elif isinstance(check, dict):
+        elif isinstance(check, (dict, tuple)):
             problems += check_shape(value[key], check, name)
         elif not check(value[key]):
             problems.append(f"{name}: not an accepted value")
