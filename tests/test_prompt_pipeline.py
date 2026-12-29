@@ -18,6 +18,7 @@ from unittest import mock
 from tests.prompt_pipeline_support import (
     ADAPTER_URL, FROZEN_PROMPT, HOLDOUT, MODEL, OPUS, OPUS_SERVED, PROXY_URL, REPO_ROOT, Lab, wait_for,
 )
+from tools.garage._common import append_jsonl_chained
 from tools.prompt_pipeline import controller, worker
 from tools.prompt_pipeline.config import tree_sha256
 from tools.prompt_pipeline.grade import grade
@@ -114,7 +115,7 @@ class PipelineTest(unittest.TestCase):
     def test_every_problem_is_reported_in_one_go(self) -> None:
         lab = self.lab()
         lab.config["model"]["id"] = "google-cloud/other"
-        lab.config["input"]["sha256"] = "0" * 64
+        lab.config["input"]["sha256"] = lab.expected["source"]["input_sha256"] = "0" * 64
         lab.config["scorer"]["env"]["HF_TOKEN"] = "x"
         lab.config["route"]["env_file"] = "missing.env"
         lab.authorization["expires_utc"] = "2020-01-01T00:00:00Z"
@@ -162,6 +163,11 @@ class PipelineTest(unittest.TestCase):
                 "C:/runs/*/result.json", "official/**/result.json", "official/a**/result.json",
                 "official//result.json", "result.json", "official/runs/*/*.json",
             )),
+            ("config", "scorer.score_map.expected.source.input_sha256", "0" * 64, "made for another input"),
+            ("config", "scorer.score_map.expected.source.scorer_revision", "0" * 40, "made for another scorer"),
+            ("config", "scorer.score_map.expected.source.files", {"tests/grader.py": "0" * 64}, "source.files"),
+            ("config", "scorer.score_map.expected.source.files", {"tests/other.py": "0" * 64}, "source.files"),
+            ("config", "scorer.score_map.expected.forfeits_fail_gate", None, "config.scorer.score_map.expected"),
             ("config", "task.score_weights", [1.0, 0.0, 0.0], "its score cannot be proven"),
             ("config", "resources.min_free_disk_mib", 10**9, "results could not be kept"),
         ]
@@ -189,6 +195,7 @@ class PipelineTest(unittest.TestCase):
         for name, folder in (("another task's name", other), ("no task.toml", lab.task)):
             with self.subTest(name):
                 lab.config["input"].update(path=str(folder), sha256=tree_sha256(folder))
+                lab.expected["source"]["input_sha256"] = tree_sha256(folder)
                 lab.save()
                 done = lab.run(prompt)
                 self.assertEqual(done.returncode, 2)
@@ -213,7 +220,7 @@ class PipelineTest(unittest.TestCase):
         for name, content in cases.items():
             with self.subTest(name):
                 (lab.task / "task.toml").write_bytes(content)
-                lab.config["input"]["sha256"] = tree_sha256(lab.task)
+                lab.pin_input()
                 lab.save()
                 done = lab.run(prompt)
                 self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
@@ -889,11 +896,12 @@ class PipelineTest(unittest.TestCase):
         row = summary["prompts"][0]
         attempt = row["attempts"][0]
         self.assertEqual((attempt["outcome"], attempt["score"]), ("complete", None))
-        self.assertEqual(attempt["unverified_reward"], 0.75)
+        self.assertIs(attempt["official_reward_recorded"], True)
         check = attempt["score_check"]
         self.assertEqual((check["status"], check["reason"]), ("unverified", "components_missing"))
         self.assertEqual(check["unexplained_values"], 1)
         self.assertIn("score_map", check["next_step"])
+        self.assertNotIn("0.75", json.dumps(summary))
         self.assertEqual(row["comparison"]["reasons"], ["batch_incomplete", "candidate_score_unverified"])
         self.assertEqual((row["mean_score"], summary["totals"]["better"]), (None, 0))
         self.assertEqual((summary["totals"]["runs_completed"], summary["totals"]["scores_verified"]), (2, 1))
@@ -913,47 +921,141 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(lab.summary()["prompts"][0]["mean_score"], 0.75)
         self.assertEqual(lab.keys(), ["baseline", "good"])
 
-    def test_a_wrong_score_map_stops_early_and_is_corrected_without_a_new_run(self) -> None:
+    # The list of expected checks is fixed before launch
+
+    def test_a_list_corrected_after_a_run_neither_certifies_nor_repeats_it(self) -> None:
         lab = self.lab(a={"score": 0.75}, b={"score": 0.25})
         lab.config["limits"]["max_active"] = 1
-        right = lab.config["scorer"]["score_map"]
-        lab.config["scorer"]["score_map"] = {**right, "met": "/no-such-field"}
+        items = lab.expected["items"]
+        items["design-2"] = items["design-1"]
         lab.save()
         prompts = lab.prompt("a"), lab.prompt("b")
         self.assertEqual(lab.run(*prompts).returncode, 1)
         self.assertEqual(lab.summary()["stop_reason"], "components_missing")
         self.assertEqual(len(lab.calls()), 1, "no further run is spent while no score can be read")
+        before = self.records(lab)
 
-        lab.config["scorer"]["score_map"] = right
+        del items["design-2"]
         lab.save()
-        self.assertEqual(lab.run(*prompts).returncode, 0)
-        self.assertEqual(lab.keys(), ["a", "b", "baseline"])
-        self.assertEqual([p["mean_score"] for p in lab.summary()["prompts"]], [0.75, 0.25])
-
-    def test_named_checks_are_proven_after_a_restart_without_a_new_run(self) -> None:
-        lab = self.lab(baseline={"named_checks": True}, zero={"score": 0.0, "named_checks": True})
-        prompt = lab.prompt("zero")
-        self.assertEqual(lab.run(prompt).returncode, 1)
-        first = lab.summary()["baseline"]["attempts"][0]["score_check"]
-        self.assertEqual(first["reason"], "components_malformed")
-
-        counts = lab.config["scorer"]["score_map"]
-        named = {key: value for key, value in counts.items() if key not in ("met", "total")}
-        lab.config["scorer"]["score_map"] = {**named, "checks": "/checks"}
-        lab.save()
-        self.assertEqual(lab.run(prompt).returncode, 0)
-        summary = lab.summary()
-        self.assertEqual((summary["baseline"]["mean_score"], summary["prompts"][0]["mean_score"]), (0.5, 0.0))
-        self.assertEqual(lab.keys(), ["baseline", "zero"])
+        done = lab.run(*prompts)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("put the original back", done.stdout)
+        self.assertEqual((self.records(lab), len(lab.calls())), (before, 1))
         code, report = lab.audit()
-        self.assertEqual((code, report["scores_verified"]), (0, 2))
-        self.assertTrue(all(row["same_as_recorded"] for row in report["attempts"]))
+        self.assertEqual((code, report["scores_verified"]), (1, 0))
+        self.assertEqual(self.records(lab), before)
 
-        lab.config["scorer"]["score_map"] = {**counts, "checks": "/checks"}
+    def records(self, lab: Lab) -> dict[str, bytes]:
+        kept = [lab.state / "ledger.jsonl", *(lab.state / "contracts").glob("*"), *(lab.state / "evidence").glob("*")]
+        return {str(path): path.read_bytes() for path in kept}
+
+    def test_a_missing_item_is_noticed_although_the_average_stays_the_same(self) -> None:
+        # Both designs score exactly 0.25, so leaving one out changes no total.
+        lab = self.lab(baseline={"score": 0.25}, short={"score": 0.25, "omits": "design-1"})
+        self.assertEqual(lab.run(lab.prompt("short")).returncode, 1)
+        summary = lab.summary()
+        self.assertEqual(summary["baseline"]["mean_score"], 0.25)
+        row = summary["prompts"][0]
+        self.assertEqual((row["mean_score"], row["attempts"][0]["score_check"]["reason"]), (None, "components_missing"))
+
+    def test_the_list_is_bound_before_the_run_and_must_stay_untouched(self) -> None:
+        lab = self.lab(baseline={"hold": True})
+        lab.config["limits"]["max_active"] = 1
         lab.save()
-        done = lab.run("--audit")
-        self.assertEqual(done.returncode, 2, "counts and named checks together are ambiguous")
-        self.assertIn("config.scorer.score_map.checks", done.stdout + done.stderr)
+        prompt = lab.prompt("good")
+        lab.hold()
+        front = lab.start(prompt)
+        wait_for(lambda: len(lab.calls()) == 1)
+        [listed] = (lab.state / "contracts").glob("*.json")
+        reserved = [event for event in lab.events() if event["event"] == "reserved"]
+        self.assertEqual([event["contract_sha256"] for event in reserved], [listed.stem])
+        listed.write_text(listed.read_text().replace('"check-7"', '"check-9"'))
+        lab.let_go()
+        self.assertEqual(front.wait(300), 1)
+        summary = lab.summary()
+        self.assertEqual((summary["stop_reason"], lab.keys()), ("list_changed", ["baseline"]))
+        self.assertIsNone(summary["baseline"]["mean_score"])
+
+    def test_no_run_starts_when_the_list_cannot_be_kept(self) -> None:
+        lab = self.lab()
+        lab.state.mkdir()
+        (lab.state / "contracts").write_text("in the way")
+        self.assertEqual(lab.run(lab.prompt("good")).returncode, 1)
+        self.assertEqual((lab.summary()["stop_reason"], lab.calls()), ("list_not_saved", []))
+        self.assertNotIn("reserved", [event["event"] for event in lab.events()])
+
+    def test_a_run_from_before_lists_were_bound_is_never_repeated_or_certified(self) -> None:
+        lab = self.lab(good={"score": 0.75})
+        prompt = lab.prompt("good")
+        self.assertEqual(lab.run(prompt).returncode, 0)
+        # The ledger as an earlier version would have written it.
+        ledger = lab.state / "ledger.jsonl"
+        events = lab.events()
+        ledger.unlink()
+        for event in events:
+            for key in ("prev_hash", "hash", "row_hash", "entry_hash", "contract_sha256"):
+                event.pop(key, None)
+            append_jsonl_chained(ledger, event)
+        before = self.records(lab)
+        done = lab.run(prompt)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("before lists were fixed at launch", done.stdout)
+        code, report = lab.audit()
+        self.assertEqual((code, report["scores_verified"], report["finished"]), (1, 0, 2))
+        for row in report["attempts"]:
+            check = row["score_check"]
+            self.assertEqual((check["reason"], check["reconstructed_earlier"]), ("no_list_before_launch", True))
+            self.assertNotIn("score", check)
+            self.assertIsNone(row["same_as_recorded"])
+        self.assertEqual((self.records(lab), len(lab.calls())), (before, 2))
+
+    def test_a_started_run_is_settled_under_its_own_list_when_the_config_changed(self) -> None:
+        lab = self.lab(baseline={"hold": True}, good={"hold": True})
+        lab.config["limits"]["max_active"] = 1
+        lab.save()
+        prompt = lab.prompt("good")
+        lab.hold()
+        front = lab.start(prompt)
+        wait_for(lambda: len(lab.calls()) == 1)
+        for pid in lab.runner_pids():
+            kill(pid)
+        front.wait(60)
+        lab.expected["items"]["design-0"]["check-1"] = True
+        lab.save()
+        lab.let_go()
+        self.assertEqual(lab.run(prompt).returncode, 1)
+        summary = lab.summary()
+        self.assertIn("put the original back", summary["stop_reason"])
+        self.assertEqual((summary["baseline"]["mean_score"], lab.keys()), (0.5, ["baseline"]))
+
+    # What leaves the private state folder
+
+    def test_the_screen_shows_proven_totals_only(self) -> None:
+        lab = self.lab(good={"score": 0.75}, odd={"score": 0.8125, "omits": "design-1", "stderr": "secret-stream"})
+        done = lab.run(lab.prompt("good", "secret-name"), lab.prompt("odd"))
+        shown = done.stdout + done.stderr + json.dumps(lab.audit()[1])
+        self.assertIn('"mean_score": 0.75', done.stdout)
+        self.assertIn("components_missing", done.stdout)
+        for private in ("secret", "design-", "check-", "0.8125", "invented pretend note"):
+            self.assertNotIn(private, shown)
+
+    def test_a_crash_shows_a_fixed_code_only(self) -> None:
+        lab = self.lab()
+        prompt = lab.prompt("good")
+        lab.state.mkdir()
+        (lab.state / "ledger.jsonl").write_text('{"event": "secret-event"}\n')
+        done = lab.run(prompt)
+        self.assertEqual((done.returncode, lab.calls()), (1, []))
+        self.assertIn("Stopped: ledger_corrupt.", done.stdout)
+        audited = lab.run("--audit")
+        self.assertEqual(audited.returncode, 2)
+        (lab.state / "ledger.jsonl").unlink()
+        (lab.state / "ledger.jsonl").mkdir()
+        odd = lab.run(prompt)
+        self.assertEqual((odd.returncode, lab.calls()), (1, []))
+        for shown in (done, audited, odd):
+            self.assertNotIn("secret", shown.stdout + shown.stderr)
+            self.assertNotIn("Traceback", shown.stdout + shown.stderr)
 
     def test_saved_scores_are_proven_again_after_the_working_copies_are_gone(self) -> None:
         lab = self.lab(good={"score": 0.75, "extra": {"mystery": 0.125}})
@@ -972,7 +1074,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(good["job_id"], lab.summary()["prompts"][0]["attempts"][0]["job_id"])
 
         saved = next((lab.state / "proof" / good["attempt"]).glob("1/files/*/verifier/grade.json"))
-        saved.write_text(saved.read_text().replace('"met": 8', '"met": 7'))
+        saved.write_text(saved.read_text().replace('"check-7": true', '"check-7": false'))
         code, report = lab.audit()
         self.assertEqual((code, report["scores_verified"]), (1, 1))
         for name in ("ple-src", "entry-src", "input"):
@@ -1046,7 +1148,7 @@ class PipelineTest(unittest.TestCase):
     def test_an_unreadable_failed_solver_never_stops_the_other_prompts(self) -> None:
         cases = {
             "nothing-left": ({"score": 0.0, "no_deliverable": True, "totals_only": True}, "components_missing"),
-            "out-of-time": ({"score": 0.0, "exception": "AgentTimeoutError", "value": "none"}, "components_malformed"),
+            "out-of-time": ({"score": 0.25, "exception": "AgentTimeoutError", "value": "none"}, "components_malformed"),
         }
         for name, (behavior, reason) in cases.items():
             with self.subTest(name, first="baseline"):
@@ -1109,7 +1211,7 @@ class PipelineTest(unittest.TestCase):
             "denied-and-empty": (
                 {"score": 0.0, "no_deliverable": True, "stderr": "401 Unauthorized"}, "access_denied", "access_denied"),
             "wrong-items": (
-                {"score": 0.0, "exception": "AgentTimeoutError", "value": 0.9}, "complete", "score_mismatch"),
+                {"score": 0.25, "exception": "AgentTimeoutError", "value": 0.9}, "complete", "score_mismatch"),
             "other-model": (
                 {"score": 0.0, "exception": "AgentTimeoutError", "served": "gemini-lite"},
                 "model_mismatch", "model_mismatch"),

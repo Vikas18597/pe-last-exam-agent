@@ -22,18 +22,24 @@ from .store import OsLock, create_exclusive, write_json
 # The official runner gives its own clean-up up to 120 s after an interrupt and
 # then removes what is left. Killing it sooner would leave containers behind.
 TERM_GRACE_SEC = 180
+ERRORS = "private-errors.log"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def start_detached(module: str, argument: Path, log: Path | None = None) -> subprocess.Popen[bytes]:
-    """Starts one of our own modules so that it outlives this process."""
+    """Starts one of our own modules so that it outlives this process.
+
+    `log` gets what the module prints on purpose. Its errors go to a file next to
+    it, because their text could quote a private file.
+    """
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-    with open(log or os.devnull, "ab") as out:
+    errors = log.with_name(ERRORS) if log else os.devnull
+    with open(log or os.devnull, "ab") as out, open(errors, "ab") as err:
         return subprocess.Popen(
             [sys.executable, "-m", module, str(argument)],
-            cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+            cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
             start_new_session=True, creationflags=flags,
         )
 

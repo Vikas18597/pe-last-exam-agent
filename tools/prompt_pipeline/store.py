@@ -177,6 +177,7 @@ class Ledger:
                 authorization=row["authorization"],
                 authorization_sha256=row["authorization_sha256"],
                 reserved_credits=row["credits"],
+                contract_sha256=row.get("contract_sha256"),
             )
         elif event == "accepted":
             attempt.update(state="accepted", accepted_at=row["at"], worker_pid=row["worker_pid"])

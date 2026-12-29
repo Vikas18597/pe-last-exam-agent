@@ -11,7 +11,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tests.prompt_pipeline_support import Lab
 from tools.prompt_pipeline import proof
 from tools.prompt_pipeline.components import Unproven
 from tools.prompt_pipeline.config import SCORE_MAP_SHAPE, check_shape
@@ -20,7 +19,8 @@ MAP = {
     "file": "verifier/grade.json", "items": "/designs", "checks": "/ok", "registered": "/listed",
     "gate": None, "objective": "/value", "naive_objective": "/plain",
     "expected": {
-        "forfeits_fail_gate": None,
+        "forfeits_fail_gate": True, "answers": "true-or-false", "saved_decimals": None,
+        "source": {"input_sha256": "1" * 64, "scorer_revision": "2" * 40, "files": {"tests/grader.py": "3" * 64}},
         "items": {
             "oak": {"o1": True, "o2": True, "o3": False, "o4": False},
             "elm": {"e1": True, "e2": False, "e3": False, "e4": False, "e5": False},
@@ -42,7 +42,7 @@ def changed(value: Any, path: str, new: Any) -> Any:
     """A copy with one value replaced, or removed when `new` is `...`."""
     value = copy.deepcopy(value)
     *steps, last = path.split("/")
-    inner = value
+    inner, last = value, last.replace("~", "/")  # `~` stands for a slash inside a name
     for step in steps:
         inner = inner[step]
     if new is ...:
@@ -137,7 +137,6 @@ class ComponentsTest(unittest.TestCase):
         items = changed(ITEMS, "oak/listed/o1", False)
         # oak then has p = 2/4: 0.2 with a closed gate, 0.5 with an open one.
         for rule, reward, expected in (
-            (None, 0.22, "forfeit_rule_unknown"), (None, 0.37, "forfeit_rule_unknown"),
             (True, 0.22, None), (True, 0.37, "score_mismatch"),
             (False, 0.37, None), (False, 0.22, "score_mismatch"),
         ):
@@ -149,14 +148,14 @@ class ComponentsTest(unittest.TestCase):
         # The same p = 2/4 for oak as a forfeit, but the gate is closed under every rule.
         for registered in (True, False):
             items = changed(changed(ITEMS, "oak/ok/o1", False), "oak/listed/o1", registered)
-            for rule in (None, True, False):
+            for rule in (True, False):
                 with self.subTest(registered=registered, rule=rule):
                     where = changed(MAP, "expected/forfeits_fail_gate", rule)
                     self.assertIsNone(self.reason(items, 0.22, where))
                     self.assertEqual(self.reason(items, 0.37, where), "score_mismatch")
 
     def test_forfeits_need_their_own_record_unless_the_task_has_none(self) -> None:
-        for rule in (None, True, False):
+        for rule in (True, False):
             with self.subTest(rule=rule):
                 where = changed({**MAP, "registered": None}, "expected/forfeits_fail_gate", rule)
                 self.assertEqual(check_shape(where, SCORE_MAP_SHAPE, "map"),
@@ -193,39 +192,26 @@ class ComponentsTest(unittest.TestCase):
         self.assertEqual(check_shape(MAP, SCORE_MAP_SHAPE, "map"), [])
         for path, new in (
             ("expected", None), ("expected/items", {}), ("expected/items/oak", {}), ("expected/items/oak/o1", 1),
-            ("expected/items/oak", ["o1"]), ("expected/forfeits_fail_gate", "no"),
-            ("expected/forfeits_fail_gate", ...), ("expected/note", "x"),
+            ("expected/items/oak", ["o1"]), ("expected/items/oak/", True), ("expected/forfeits_fail_gate", "no"),
+            ("expected/forfeits_fail_gate", None), ("expected/forfeits_fail_gate", ...), ("expected/note", "x"),
+            ("expected/answers", "part-marks"), ("expected/answers", ...),
+            ("expected/saved_decimals", 4), ("expected/saved_decimals", True), ("expected/saved_decimals", ...),
+            ("expected/source", ...), ("expected/source/files", {}), ("expected/source/input_sha256", "1"),
+            ("expected/source/scorer_revision", None), ("expected/source/files/..~grader.py", "3" * 64),
+            ("expected/source/files/tests~grader.py", "x"),
         ):
             with self.subTest(path=path, new=new):
                 self.assertEqual(check_shape(changed(MAP, path, new), SCORE_MAP_SHAPE, "map"),
                                  ["map.expected: not an accepted value"])
+        self.assertEqual(check_shape(changed(MAP, "expected/saved_decimals", 6), SCORE_MAP_SHAPE, "map"), [])
         self.assertEqual(check_shape(changed(MAP, "expected", ...), SCORE_MAP_SHAPE, "map"), ["map.expected: missing"])
+        counts = {key: value for key, value in MAP.items() if key not in ("checks", "registered", "expected")}
+        self.assertTrue(check_shape({**counts, "met": "/met", "total": "/of"}, SCORE_MAP_SHAPE, "map"))
 
-    def test_the_real_command_holds_a_kept_result_against_the_list(self) -> None:
-        lab = Lab(baseline={"named_checks": True}, zero={"score": 0.0, "named_checks": True})
-        self.addCleanup(lab.close)
-        checks = {f"check-{n}": n == 0 for n in range(8)}
-        # The pretend grader fails every check of `zero` but still says its gate is open.
-        where = {
-            "file": "verifier/grade.json", "items": "/designs", "checks": "/checks", "registered": None,
-            "gate": None, "objective": "/value", "naive_objective": "/plain",
-            "expected": {"forfeits_fail_gate": "no_forfeits", "items": {"design-0": checks, "design-1": checks}},
-        }
-        lab.config["scorer"]["score_map"] = changed(where, "expected/items/design-2", checks)
-        lab.save()
-        prompt = lab.prompt("zero")
-        self.assertEqual(lab.run(prompt).returncode, 1)
-        self.assertEqual(lab.summary()["baseline"]["attempts"][0]["score_check"]["reason"], "components_missing")
-
-        lab.config["scorer"]["score_map"] = where
-        lab.save()
-        self.assertEqual(lab.run(prompt).returncode, 0)
-        summary = lab.summary()
-        self.assertEqual((summary["baseline"]["mean_score"], summary["prompts"][0]["mean_score"]), (0.5, 0.0))
-        self.assertEqual(lab.keys(), ["baseline", "zero"], "no run is repeated")
-        code, report = lab.audit()
-        self.assertEqual((code, report["scores_verified"]), (0, 2))
-        self.assertNotIn("check-", json.dumps([report, summary]))
+    def test_a_refusal_never_repeats_a_private_name(self) -> None:
+        where = {**changed(MAP, "expected/items/oak/o1", "secret-value"), "secret-name": 1}
+        problems = check_shape(where, SCORE_MAP_SHAPE, "map")
+        self.assertEqual(problems, ["map: has an unknown setting", "map.expected: not an accepted value"])
 
 
 if __name__ == "__main__":

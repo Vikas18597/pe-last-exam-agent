@@ -1,7 +1,8 @@
 """Proves every saved score again, from the kept files alone.
 
-It needs only the state folder and the score map: not the working copies, the
-official checkout, an approval or a network. It changes no result.
+It needs only the state folder: not the working copies, the official checkout, an
+approval or a network. Each run is held against the list the ledger bound to it at
+launch, never against the config. It changes no result.
 """
 
 from __future__ import annotations
@@ -12,17 +13,23 @@ from typing import Any
 from tools.garage._common import GarageError, sha256_file
 
 from . import PipelineError, proof
-from .config import SCORE_MAP_SHAPE, _load_json, check_shape
+from .config import _load_json
 from .store import Ledger, OsLock, read_json
 
 
-def _attempt(state: Path, row: dict[str, Any], where: dict[str, Any]) -> dict[str, Any]:
+def _attempt(state: Path, row: dict[str, Any]) -> dict[str, Any]:
     path = state / "evidence" / f"{row['id']}.json"
     try:
         evidence = read_json(path) if sha256_file(path) == row["evidence_sha256"] else None
     except (OSError, GarageError):
         evidence = None
-    found = proof.check(state, evidence, where) if evidence else proof.unverified("evidence_changed")
+    bound = row.get("contract_sha256")
+    if not evidence:
+        found = proof.unverified("evidence_changed")
+    elif not bound and row["outcome"] == proof.COMPLETE:
+        found = proof.never_bound(row["score_check"])
+    else:
+        found = proof.check(state, evidence, bound)
     task = read_json(proof.folder(state, row["id"], row["launches"]) / "manifest.json") if "score" in found else None
     identity = task["run_identity"] if task else {}
     return {
@@ -35,7 +42,7 @@ def _attempt(state: Path, row: dict[str, Any], where: dict[str, Any]) -> dict[st
         "outcome": row["outcome"],
         # The components stay in the private ledger, not on a screen or in a log.
         "score_check": {key: value for key, value in found.items() if key != "components"},
-        "same_as_recorded": found == row["score_check"],
+        "same_as_recorded": found == row["score_check"] if bound else None,
     }
 
 
@@ -45,10 +52,9 @@ def audit(config_path: Path) -> tuple[int, dict[str, Any] | list[str]]:
     if problems:
         return 2, problems
     try:
-        state, where = (config_path.resolve().parent / raw["state_dir"]).resolve(), raw["scorer"]["score_map"]
+        state = (config_path.resolve().parent / raw["state_dir"]).resolve()
     except (KeyError, TypeError):
-        return 2, ["config: state_dir and scorer.score_map are needed"]
-    problems = check_shape(where, SCORE_MAP_SHAPE, "config.scorer.score_map")
+        return 2, ["config: state_dir is needed"]
     if not (state / "ledger.jsonl").is_file():
         problems.append("state_dir: holds no ledger")
     if problems:
@@ -58,10 +64,12 @@ def audit(config_path: Path) -> tuple[int, dict[str, Any] | list[str]]:
         return 2, ["state_dir: a batch is still running; audit it when it has finished"]
     try:
         ledger = Ledger(state / "ledger.jsonl")
-        rows = [_attempt(state, row, where) for row in ledger.attempts.values() if row["state"] == "finished"]
+        rows = [_attempt(state, row) for row in ledger.attempts.values() if row["state"] == "finished"]
         open_runs = sum(row["state"] != "finished" for row in ledger.attempts.values())
     except PipelineError as exc:
-        return 2, [str(exc)]
+        return 2, [f"state_dir: {exc.code}"]
+    except (GarageError, OSError):
+        return 2, ["state_dir: not readable"]
     finally:
         lock.release()
     verified = sum(row["score_check"]["status"] == proof.VERIFIED for row in rows)

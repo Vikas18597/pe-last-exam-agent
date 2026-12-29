@@ -1,6 +1,6 @@
 # Plan of action - PLE agent harness
 
-**Last updated: 2026-12-29 (prompt pipeline: one run without the baseline).**
+**Last updated: 2026-12-30 (prompt pipeline: list of expected checks fixed before each run).**
 Deadline: **2027-01-05, 23:59 UTC** (33 days from the 3 Dec plan). The
 [internal submission freeze](#4-calendar) leaves about 60 hours for recovery.
 Facts and sources live in
@@ -68,7 +68,8 @@ Issues; each work item below becomes one Issue when it starts.
 - **Prompt pipeline:** [one command](../tools/prompt_pipeline/README.md) runs
   one or many prompts through the official evaluator for practice and
   compares each with the frozen prompt. It keeps the official grader files of
-  every run and compares only scores it can rebuild from them. `--model` runs
+  every run and compares only scores it can rebuild from them and hold against
+  a full list of checks fixed before the run. `--model` runs
   a whole batch on another supported and approved model. `--candidate-only`
   makes [one run without the baseline](../tools/prompt_pipeline/README.md#one-run-without-the-baseline).
   Every run is tied to the approved task folder and model address. It is proven
@@ -355,6 +356,14 @@ practice tests. Only one supported improvement is kept (20-26 Dec).
 
 ## Change log
 
+- 2026-12-30: the [prompt pipeline](../tools/prompt_pipeline/README.md#set-up-once)
+  now needs the full list of expected checks before a run starts, and ties it to
+  the task, input, scorer and scoring rule. Before, a score could count as
+  verified although the grader had left out a check, and the list could be
+  changed after the run. Ready counts, lists without IDs and totals are now
+  refused. Runs from before this change are never proven or repeated, and their
+  records stay as they are. The screen shows only totals and fixed codes. Old
+  configs need the new `expected` part. Offline change; no evaluation was run.
 - 2026-12-29: the [prompt pipeline](../tools/prompt_pipeline/README.md#one-run-without-the-baseline)
   takes `--candidate-only` for one run of one new prompt. Before, a baseline was
   always planned too, so an approval for one run was refused. Such a run is never

@@ -42,56 +42,61 @@ made. See [what only a live run can prove](#what-only-a-live-run-can-prove).
    model ID with the one address it may use. The example is deliberately not
    approved.
 
-`scorer.score_map` says where this task's grader saves each graded item. Read
-it from the grader in the approved local task folder; never guess it. `file`
-is relative to the trial folder and must be `result.json` or start with
-`verifier/`, because only those files are kept. The rest are JSON pointers: `items` holds the
-graded items, and the others are looked up inside each item. There are two layouts:
+`scorer.score_map` says where this task's grader saves each graded item, and
+which checks it must save. Read both from the grader in the approved local task
+folder, before any result exists. Never guess them and never copy them from a
+result. `file` is relative to the trial folder and must be `result.json` or start
+with `verifier/`, because only those files are kept. The rest are JSON pointers:
+`items` holds the graded items, and the others are looked up inside each item.
 
-- **Ready counts:** `items` is a list, and each item has `met` and `total`.
-- **Named checks:** `items` is an object keyed by item ID, and each item has an
-  object of named checks, each exactly `true` or `false`. Set `checks` and leave
-  out `met` and `total`; the pipeline counts the checks itself.
+Saved checks alone cannot show that the grader left one out: the average may stay
+the same, and so may the number of checks. So `expected` is required. It is the
+full list, made in advance:
 
-The layout is never guessed from the file, and a map with both is refused.
+| Part of `expected` | What to write |
+|---|---|
+| `items` | every item, every check in it, and `true` when that check is hard |
+| `forfeits_fail_gate` | `true` or `false`: does forfeiting a hard check that was met also fail the gate? `"no_forfeits"` when the task never takes credit away |
+| `answers` | `"true-or-false"`: you confirmed that the grader gives no part marks |
+| `saved_decimals` | `null` when the grader saves the score without rounding, else the number of decimals (at least 6) |
+| `source` | what the list was read from: the same `input_sha256` and `scorer_revision` as in the rest of the config, and `files`, the SHA-256 of each grader file by its path in the task folder |
 
-Neither layout alone can show that the grader left out an item or a check: the
-mean may stay the same. To rule that out, add these to the named checks:
+`registered` points to a second object of `true` or `false` per check. A check
+that is met but not registered forfeits its credit. It must be a separate record,
+and `checks` must hold the answers from before any forfeit. It is `null` only
+together with `"no_forfeits"`.
 
-- `expected`: every item, every check in it and whether that check is hard, for
-  example `{"forfeits_fail_gate": null, "items": {"item-1": {"check-1": true}}}`.
-  A missing name or an extra one is refused. Copy the names from the approved
-  local grader before you look at a result, never from a result. They are
-  private, so keep them in the gitignored config only.
-- `registered`: a second object of `true` or `false` per check. A check that is
-  met but not registered forfeits its credit. It must be a separate record, and
-  `checks` must then hold the answers from before any forfeit: a `false` that
-  already counts a forfeit looks the same as a check that was never met. If the
-  grader saves only such answers, the score cannot be proven this way.
-  Use `null` only when the official rules or the approved local grader show that
-  the task has no forfeits, and say so with `"forfeits_fail_gate": "no_forfeits"`.
-  Either one without the other is refused before anything starts.
+The names are private, so keep them in the gitignored config only. If any part is
+missing, unclear, made for another input or scorer, or a grader file differs,
+nothing starts. The pipeline can check that the list belongs to these exact
+files. It cannot check that you read them correctly.
 
-The pipeline then works out the gate from the hard checks. The grader's own
-`gate` must agree; it may be `null` if the grader saves none.
-`forfeits_fail_gate` says whether forfeiting a hard check that was met also
-fails the gate. Take it from the official rules. While it is `null`, such a
-result stays unverified (`forfeit_rule_unknown`).
+**Which graders can be proven.** The layout decides, not the task's name:
+
+| How the grader saves its answers | Result |
+|---|---|
+| Items by ID, each with one yes or no per named check, and no forfeits | can be proven |
+| The same, plus a separate record of which checks were registered | can be proven |
+| Ready counts per item, such as "7 of 9 met" | refused: a count cannot show which check is missing |
+| A list of items without IDs | refused: nobody can tell which item is missing |
+| One total, or only averages | refused: a total cannot prove itself |
+| Yes or no answers that already include forfeits | refused: "never met" and "forfeited" look the same |
+| Part marks for a check | refused |
+| A score rounded to fewer than 6 decimals | refused: it cannot be held to 0.000001 |
+| Extra or missing items or checks in the result | the run counts, its score stays unverified |
+| Graded by a judge model | refused |
 
 | Field | Meaning in the [official rule](https://github.com/google-research/ple/blob/40357c9/docs/rules.md) |
 |---|---|
-| `met`, `total` | constraints met (after any forfeits) and constraints in total |
-| `checks` | every constraint by name: `true` when met (after any forfeits, but before them with `expected`), else `false` |
-| `gate` | true when every hard constraint is met |
+| `checks` | every constraint by name: `true` when met, before any forfeit |
+| `registered` | every constraint by name: `false` when its credit is forfeited |
+| `gate` | true when every hard constraint is met. The pipeline works this out itself and the grader's answer must agree; `null` if the grader saves none |
 | `objective` | the raw objective `O` |
 | `naive_objective` | the baseline `O_naive`; `null` when the task has none |
 
 `scorer.result_glob` says where a run writes its result, starting from the
 run's work folder. It must end in `/result.json`, stay below that folder (no
 `..`) and spell out every level (no `**`).
-
-A task that reports only one ready-made total is refused, because comparing a
-total with itself proves nothing.
 
 `state_dir` must be on a disk that survives a shutdown, with at least
 `resources.min_free_disk_mib` free. The pipeline can detect a memory-only
@@ -215,7 +220,10 @@ has no baseline and the comparison is `withheld` with the reason `no_baseline`.
    memory allows and no other task containers are running. The rest wait.
    `limits.admission_wait_sec` limits only waits that our own runs do not
    explain. Right before each start it checks the input and the model address
-   again.
+   again, and saves the list of expected checks with the task, input, scorer and
+   scoring rule in `state/contracts/`. The ledger, our append-only record of
+   runs, notes the list's fingerprint when it reserves the run. If that fails,
+   the run does not start.
 5. When a run ends, copies the official result and grader files to
    `state/proof/` before anything else, whether the run worked or not. The
    copy records the attempt, job, prompt, model, input and scorer.
@@ -225,7 +233,8 @@ has no baseline and the comparison is `withheld` with the reason `no_baseline`.
    the outcome is `input_unconfirmed`. A solver that failed or left no files
    can still have a measured run; see [Results](#results).
 7. Separately decides whether **the score is proven**, by rebuilding it from
-   every item in that copy.
+   every item in that copy and holding it against the list saved in step 4.
+   The config is not used for this, so a later change to it proves nothing.
 8. Stops leftover containers that belong to its own finished runs, even when
    saving failed.
 9. Writes evidence per attempt and one summary per batch.
@@ -241,11 +250,16 @@ stop it. Run the same command again at any time:
 | Batch finished | Prints the same summary. Starts nothing. |
 | Runner crashed | Picks up runs that are still going, then starts the rest. |
 | Runner crashed while saving a result | Saves and checks that result. Does not repeat the run. |
-| A score could not be proven | Checks the kept files again, for example after a `score_map` fix. Does not repeat the run. |
+| A score could not be proven | Checks the kept files again, for example after you restored one from a backup. Does not repeat the run. |
+| The list or the scoring rule in the config changed after a run started | Refuses with 2 and changes nothing. A run that is still open is first finished under its own list. |
+| A run started before lists were saved at launch | Refuses with 2 and leaves its records as they are. That run can never be proven, and this command does not repeat it. |
 | A run's fate is unknown | Marks it `uncertain`. It is never started again and keeps its slot and containers. |
 
 - To repeat a finished batch on purpose, add `--repeat-label NAME`.
 - Listing the same prompt twice means two intended attempts.
+- A corrected list counts only for new runs. To use one after a run, add
+  `--repeat-label NAME`, without `--candidate-only`. The new runs, baseline
+  included, need room in the approval.
 - To stop new runs, create a file called `STOP` in the state folder. Runs
   already started still finish. Delete the file to go on.
 - To close an `uncertain` run, first check that it and its containers have
@@ -261,19 +275,22 @@ totals. Each attempt has two separate answers:
 - `outcome`: did the run work? `complete` means the official runner measured
   it. The solver itself may still have failed.
 - `score_check`: is the score proven? `verified` means the pipeline rebuilt it
-  from every graded item to within 0.000001.
+  from every graded item to within 0.000001, and the grader saved exactly the
+  checks on the list that was fixed before the run.
 
-`score` is filled in only when it is verified. Otherwise the official number
-is shown as `unverified_reward`, with a `reason` and a `next_step`:
+`score` is filled in only when it is verified. Otherwise there is a `reason` and
+a `next_step`, and `official_reward_recorded` says only whether the official
+runner recorded a number. The number itself stays in the private kept files.
 
 | Reason | Meaning |
 |---|---|
 | `run_not_complete` | There is no finished run to check. |
-| `components_missing` | The items, or a field in one of them, are not where `score_map` says, or a name in `expected` was not saved. |
-| `components_malformed` | A saved value cannot be used, or `items` does not have the layout that `score_map` describes. Correct `score_map` and run the command again; no run is repeated. |
-| `forfeit_rule_unknown` | A hard check was met but forfeited, and `expected` does not say what that does to the gate. |
+| `no_list_before_launch` | No list was fixed before this run. That is final. |
+| `list_missing`, `list_changed`, `list_of_another_run` | The saved list is gone, edited or belongs to another run. |
+| `components_missing` | A name on the list, or a field in an item, was not saved where `score_map` says. |
+| `components_malformed` | A saved value cannot be used, or the grader saved a name that is not on the list. |
 | `score_mismatch` | The items do not add up to the reward. A reward that the grader rounded by more than 0.000001 also ends here. |
-| `records_disagree` | The official files contradict each other, or with `expected` a saved `gate` contradicts the hard checks. |
+| `records_disagree` | The official files contradict each other, or a saved `gate` contradicts the hard checks. |
 | `evidence_not_saved` | The files could not be copied. |
 | `proof_missing`, `proof_changed`, `proof_of_another_run`, `evidence_changed` | The kept files are gone, edited or from another run. |
 | `unsupported_rule` | The task has no documented rule per item. |
@@ -282,10 +299,16 @@ Totals that agree with each other are not proof. A number next to the score
 with no documented meaning is counted as `unexplained_values`. It is kept, but
 never used, and it neither proves nor spoils a score.
 
-`state/evidence/` has one file per attempt. Summaries, evidence and logs hold
-no task text, prompt text or grader output. `state/proof/`, `state/attempts/`
-and `state/runners/` do hold private content: keep them on the approved
-machine.
+The screen shows totals only: how many runs worked, how many scores are verified,
+the average of a prompt once all its scores are verified, and fixed reason codes.
+It never shows names of checks, single answers, unverified numbers or the text of
+an error. After a crash it shows a fixed code, and the details go to
+`private-errors.log` in the run's folder under `state/runners/`.
+
+`state/evidence/` has one file per attempt. Summaries and evidence hold no task
+text, prompt text or grader output. `state/contracts/`, `state/proof/`,
+`state/attempts/` and `state/runners/` do hold private content: keep them on the
+approved machine.
 
 To prove every saved score again later:
 
@@ -293,19 +316,19 @@ To prove every saved score again later:
 python -m tools.prompt_pipeline --audit
 ```
 
-It needs only `state/` and the config. It starts nothing and changes no
-result. **Run it before shutting down or deleting a machine**, and keep
-`state/` if anything is unproven.
+It needs only `state/`; from the config it reads just `state_dir`. It starts
+nothing and changes no result. **Run it before shutting down or deleting a
+machine**, and keep `state/` if anything is unproven.
 
 One failed run does not cancel the others. New runs stop only for a cause they
 all share: lost access, the wrong model, a changed or unconfirmed input, a key
-file that now names another address (`route_changed`), a result that could not
-be saved, a score that does not add up, official files that contradict each
-other, an unreadable score while none is verified yet, an expired approval, the
-`STOP` file, `uncertain` runs that hold every slot, or a time, memory or disk
-limit. An unreadable score does not stop the batch when that run shows
-`solver_failed: true` or `artifacts_accepted: false`, because it says nothing
-about `score_map`.
+file that now names another address (`route_changed`), a result or list that
+could not be saved, a saved list that is gone or edited, a score that does not
+add up, official files that contradict each other, an unreadable score while
+none is verified yet, an expired approval, the `STOP` file, `uncertain` runs
+that hold every slot, or a time, memory or disk limit. An unreadable score does
+not stop the batch when that run shows `solver_failed: true` or
+`artifacts_accepted: false`, because it says nothing about `score_map`.
 
 A prompt is compared with the baseline only when **every** run in the batch is
 complete, every score is verified and each pair has the same settings.
@@ -371,6 +394,6 @@ python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline_c
 ```
 
 The first two files cover the score rule with numbers worked by hand; the second
-of them is about `expected`. The third drives the real command, and the fourth
-does so for `--candidate-only`. Only the official checkout, Docker and the
-memory probe are stand-ins.
+of them is about the list of expected checks. The third drives the real command,
+and the fourth does so for `--candidate-only`. Only the official checkout,
+Docker and the memory probe are stand-ins.

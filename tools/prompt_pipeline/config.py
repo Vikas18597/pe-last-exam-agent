@@ -19,7 +19,7 @@ from typing import Any, Callable, Sequence
 from tools.garage._common import GarageError, sha256_bytes, sha256_file, strict_json_load_file
 from tools.garage.card_linter import PROFILE_A_AUTHORING, LeakageLinter
 
-from . import PipelineError
+from . import PipelineError, contract
 from .components import is_expected
 from .models import (
     ADAPTER, ELISION_ON, PROXIED, PROXY_VARIABLE, address_accepted, declared_model, is_placeholder,
@@ -125,11 +125,10 @@ _ITEM_SHAPE: dict[str, Any] = {
     "objective": _pointer,
     "naive_objective": _or_null(_pointer),
 }
-# Either a list of items with ready counts, or items by ID with named checks, which can
-# also be held against the checks that must be there. Never a mix. Only a task without
-# forfeits may leave out the record of them.
+# Items by ID with named checks, held against the checks that must be there. Ready
+# counts and lists of items without IDs are refused: neither can show that a name is
+# missing. Only a task without forfeits may leave out the record of them.
 SCORE_MAP_SHAPE = (
-    {**_ITEM_SHAPE, "met": _pointer, "total": _pointer},
     {
         **_ITEM_SHAPE, "gate": _or_null(_pointer), "checks": _pointer, "registered": _pointer,
         "expected": lambda v: is_expected(v, forfeits=True),
@@ -138,7 +137,6 @@ SCORE_MAP_SHAPE = (
         **_ITEM_SHAPE, "gate": _or_null(_pointer), "checks": _pointer, "registered": lambda v: v is None,
         "expected": lambda v: is_expected(v, forfeits=False),
     },
-    {**_ITEM_SHAPE, "checks": _pointer},
 )
 
 ROUTE_SHAPE: dict[str, Any] = {"env_file": _or_null(_text), "model_base_url": _or_null(_text)}
@@ -203,7 +201,8 @@ def check_shape(value: Any, shape: dict[str, Any] | tuple[dict[str, Any], ...], 
         return min((check_shape(value, one, where) for one in shape), key=len)
     if not isinstance(value, dict):
         return [f"{where}: must be a JSON object"]
-    problems = [f"{where}.{key}: unknown setting" for key in sorted(set(value) - set(shape))]
+    # An unknown name is not repeated: in the wrong place, it could be a private one.
+    problems = [f"{where}: has an unknown setting"] if set(value) - set(shape) else []
     for key, check in shape.items():
         name = f"{where}.{key}"
         if key not in value:
@@ -340,9 +339,9 @@ def _load_json(path: Path, where: str, problems: list[str]) -> Any:
     try:
         return strict_json_load_file(path)
     except FileNotFoundError:
-        problems.append(f"{where}: file not found: {path}")
+        problems.append(f"{where}: file not found")
     except (OSError, GarageError, UnicodeDecodeError):
-        problems.append(f"{where}: not readable as strict JSON: {path}")
+        problems.append(f"{where}: not readable as strict JSON")
     return None
 
 
@@ -463,8 +462,8 @@ def load_settings(config_path: Path, problems: list[str], model: str | None = No
     others = raw.pop("models", {}) if isinstance(raw, dict) else {}
     shape_problems = check_shape(raw, CONFIG_SHAPE, "config")
     if isinstance(others, dict):
-        for name, other in others.items():
-            shape_problems += check_shape(other, OTHER_MODEL_SHAPE, f"config.models.{name}")
+        for number, other in enumerate(others.values(), start=1):
+            shape_problems += check_shape(other, OTHER_MODEL_SHAPE, f"config.models entry {number}")
         if not shape_problems and raw["model"]["id"] in others:
             shape_problems.append("config.models: repeats the model that config.model already sets up")
     else:
@@ -510,6 +509,7 @@ def load_settings(config_path: Path, problems: list[str], model: str | None = No
         elif not linter.is_non_holdout_dev_task_id(task):
             problems.append("task.id: not a known non-holdout dev task")
     _check_input(raw, resolve(raw["input"]["path"]), linter, problems)
+    problems += contract.problems(raw, resolve(raw["input"]["path"]))
 
     env_file = raw["route"]["env_file"]
     if env_file and not resolve(env_file).is_file():
@@ -549,7 +549,7 @@ def _prompt_items(source: str, problems: list[str]) -> list[tuple[str, bytes]]:
         files = sorted(p for p in path.iterdir() if p.suffix in (".txt", ".md") and p.is_file())
         return [(p.stem, p.read_bytes()) for p in files]
     if not path.is_file():
-        problems.append(f"prompts: not found: {source}")
+        problems.append("prompts: a given path was not found")
         return []
     if path.suffix != ".json":
         return [(path.stem, path.read_bytes())]
@@ -561,7 +561,7 @@ def _prompt_items(source: str, problems: list[str]) -> list[tuple[str, bytes]]:
         if isinstance(row, str):
             row = {"name": "prompt", "prompt": row}
         if not (isinstance(row, dict) and set(row) == {"name", "prompt"} and all(isinstance(v, str) for v in row.values())):
-            problems.append(f"prompts: {source} must be a list of strings or {{name, prompt}} objects")
+            problems.append("prompts: a .json file must be a list of strings or {name, prompt} objects")
             return []
         # surrogatepass keeps a lone surrogate visible to the UTF-8 check below.
         items.append((row["name"], row["prompt"].encode("utf-8", "surrogatepass")))
@@ -579,16 +579,16 @@ def load_prompts(sources: Sequence[str], linter: LeakageLinter | None, problems:
         try:
             text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError:
-            problems.append(f"prompts: {name} is not UTF-8 text")
+            problems.append(f"prompts: number {index} is not UTF-8 text")
             continue
         if not text.strip():
-            problems.append(f"prompts: {name} is empty")
+            problems.append(f"prompts: number {index} is empty")
         elif "\0" in text:
-            problems.append(f"prompts: {name} contains a NUL character")
+            problems.append(f"prompts: number {index} contains a NUL character")
         elif len(text.encode("utf-8")) > MAX_PROMPT_BYTES:
-            problems.append(f"prompts: {name} is larger than {MAX_PROMPT_BYTES} bytes")
+            problems.append(f"prompts: number {index} is larger than {MAX_PROMPT_BYTES} bytes")
         elif linter and not linter.lint_text(text, profile=PROFILE_A_AUTHORING).passed:
-            problems.append(f"prompts: {name} failed the leakage check")
+            problems.append(f"prompts: number {index} failed the leakage check")
         prompts.append(Prompt(name, text.encode("utf-8")))
     return prompts
 

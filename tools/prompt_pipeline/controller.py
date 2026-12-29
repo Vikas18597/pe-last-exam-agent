@@ -16,7 +16,7 @@ from tools.garage._common import (
     utc_now_iso,
 )
 
-from . import PipelineError, proof, resources
+from . import PipelineError, contract, proof, resources
 from .config import PRACTICE, Prompt, Settings
 from .grade import HALTING, grade, trial_dirs
 from .models import PROXIED, PROXY_VARIABLE
@@ -54,6 +54,8 @@ class Controller:
         self.limits = self.raw["limits"]
         self.state = settings.state_dir
         self.identity = self._run_identity()
+        self.contract = contract.build(self.raw)
+        self.contract_sha256 = contract.digest(self.contract)
         self.batch = _short(
             {
                 "prompts": [[p.name, p.sha256] for p in self.prompts],
@@ -159,13 +161,28 @@ class Controller:
             "or --repeat-label NAME to start a new paired batch"
         )
         problems = []
-        for prompt in self.prompts:
+        for number, prompt in enumerate(self.prompts, start=1):
             for ordinal in range(1, listed[prompt.sha256] * self.raw["repeats"] + 1):
                 attempt = self._attempt("candidate", prompt, label=self.label, ordinal=ordinal)
                 known = self.ledger.attempts.get(attempt["id"])
                 if known and known.get("mode") != self.mode:
-                    problems.append(f"prompts: {prompt.name} {advice}")
+                    problems.append(f"prompts: number {number} {advice}")
                     break
+        return problems
+
+    def _contract_conflicts(self) -> list[str]:
+        """Why an attempt that was launched before cannot go on under this list."""
+        bound = {a.get("contract_sha256") for a in self._mine() if a["launches"]}
+        problems = []
+        if None in bound:
+            problems.append(
+                "scorer.score_map.expected: a run of this batch was launched before lists were fixed at launch; "
+                "it is never run again or certified afterwards, and its records stay as they are"
+            )
+        if bound - {None, self.contract_sha256}:
+            problems.append(
+                "scorer.score_map: not the one a run of this batch was launched with; put the original back"
+            )
         return problems
 
     def _known(self, attempt_id: str) -> dict[str, Any]:
@@ -233,6 +250,7 @@ class Controller:
             "package_commit": commit,
             "scorer_revision": scorer["revision"],
             "run_identity": self.identity,
+            "contract_sha256": self.contract_sha256,
             "grading": {
                 "task": raw["task"]["id"],
                 "served_as": raw["model"]["served_as"],
@@ -251,6 +269,7 @@ class Controller:
             authorization=self.settings.authorization["reference"],
             authorization_sha256=self.settings.authorization_sha256,
             credits=self.raw["budget"]["credits_per_attempt"],
+            contract_sha256=self.contract_sha256,
         )
         launch = self._launch_dir(attempt)
         (launch / "raw").mkdir(parents=True)
@@ -320,6 +339,7 @@ class Controller:
             **{key: attempt.get(key) for key in ("id", "launches", "arm", "prompt_sha256", "job_id")},
             "package_commit": request["package_commit"],
             "run_identity": request["run_identity"],
+            "contract_sha256": request.get("contract_sha256"),
         }
         verdict = grade(self.state, launch, binding, request, finish)
         self._finish(attempt, verdict.pop("outcome"), **verdict, ended_at=finish["ended_at"], exit_code=finish["rc"])
@@ -327,12 +347,12 @@ class Controller:
     def _recheck(self) -> None:
         """Proves finished runs again from their kept files. Never starts one."""
         for attempt in self._mine():
-            if attempt["state"] != "finished" or attempt["outcome"] != COMPLETE:
+            if attempt["state"] != "finished" or attempt["outcome"] != COMPLETE or not attempt["contract_sha256"]:
                 continue
             evidence = self._evidence(attempt)
             if evidence is None:
                 continue
-            new = proof.check(self.state, evidence, self.raw["scorer"]["score_map"])
+            new = proof.check(self.state, evidence, attempt["contract_sha256"])
             launch = self._launch_dir(attempt)
             if new.get("reason") == "evidence_not_saved" and (launch / "work").is_dir():
                 self._settle(attempt, read_json(launch / "exit.json"))
@@ -343,7 +363,7 @@ class Controller:
     @staticmethod
     def _verdict(check: dict[str, Any]) -> str:
         if check["status"] == VERIFIED:
-            return f"score {check['score']} verified"
+            return "score verified"
         return f"score not verified: {check['reason']}; {check['next_step']}"
 
     def _request_timeout(self, launch: Path) -> int:
@@ -384,7 +404,7 @@ class Controller:
         evidence = {
             **{k: attempt.get(k) for k in (
                 "id", "arm", "prompt_sha256", "batch", "ordinal", "repeat", "pair",
-                "launches", "job_id", "accepted_at", "started_at",
+                "launches", "job_id", "accepted_at", "started_at", "contract_sha256",
             )},
             **({"mode": attempt["mode"]} if "mode" in attempt else {}),
             "evidence_class": identity["evidence"] if identity else None,
@@ -395,7 +415,7 @@ class Controller:
         }
         try:
             digest = write_json(self.state / "evidence" / f"{attempt['id']}.json", evidence)
-            check = proof.check(self.state, evidence, self.raw["scorer"]["score_map"])
+            check = proof.check(self.state, evidence, attempt.get("contract_sha256"))
             self.ledger.append(
                 "finished", attempt=attempt["id"], outcome=outcome, evidence_sha256=digest, score_check=check
             )
@@ -430,8 +450,9 @@ class Controller:
     def _label(self, attempt: dict[str, Any]) -> str:
         if attempt["arm"] == "baseline":
             return f"baseline#{attempt['repeat']}"
-        names = [row["name"] for row in self.plan["prompts"] if row["prompt_sha256"] == attempt["prompt_sha256"]]
-        return f"{names[0] if names else attempt['prompt_sha256'][:12]}#{attempt['ordinal']}"
+        listed = [row["prompt_sha256"] for row in self.plan["prompts"]]
+        prompt = attempt["prompt_sha256"]
+        return f"prompt {f'{listed.index(prompt) + 1:02d}' if prompt in listed else prompt[:12]}#{attempt['ordinal']}"
 
     # The batch
 
@@ -479,7 +500,7 @@ class Controller:
         )
         if blocked is None:
             self.waiting_since = None
-            self.stop_reason = self.settings.launch_blocker()
+            self.stop_reason = self.settings.launch_blocker() or contract.keep(self.state, self.contract)
             if not self.stop_reason:
                 self._launch(pending[0])
             return
@@ -532,10 +553,16 @@ class Controller:
             if self.batch not in self.ledger.batches:
                 # Check before recording, so a refused batch leaves no trace.
                 self._fold_plan(new)
-            self._recheck()
             pending = any(a["state"] == "planned" for a in self._mine())
             unsettled = any(a["state"] in ACTIVE for a in self._mine())
-            if pending:
+            conflicts = self._contract_conflicts()
+            if conflicts:
+                if not unsettled or self.batch not in self.ledger.batches:
+                    return 2, conflicts
+                # A started run is still settled, under the list it was launched with.
+                self.stop_reason = "; ".join(conflicts)
+            self._recheck()
+            if pending and not self.stop_reason:
                 blockers = self._submission_blockers()
                 if blockers and not unsettled:
                     return 2, blockers
@@ -579,6 +606,8 @@ class Controller:
             return proof.unverified("run_not_complete")
         if self._evidence(attempt) is None:
             return proof.unverified("evidence_changed")
+        if attempt["outcome"] == COMPLETE and not attempt.get("contract_sha256"):
+            return proof.never_bound(attempt["score_check"])
         return attempt["score_check"] or proof.unverified("evidence_not_saved")
 
     def _repeated(self) -> set[str]:
@@ -631,14 +660,17 @@ class Controller:
             "outcome": outcome,
             "score": check.get("score"),
             "score_check": {
-                key: check[key] for key in ("status", "reason", "next_step", "unexplained_values") if key in check
+                key: check[key]
+                for key in ("status", "reason", "next_step", "unexplained_values", "reconstructed_earlier")
+                if key in check
             },
             "released_containers": attempt.get("released", []),
         }
         if evidence and outcome == COMPLETE:
             report.update({key: evidence[key] for key in ("solver_failed", "artifacts_accepted") if key in evidence})
         if evidence and outcome == COMPLETE and check["status"] != VERIFIED:
-            report["unverified_reward"] = evidence.get("reported_reward")
+            # What the grader said is not what was proven. The number stays in state/evidence.
+            report["official_reward_recorded"] = evidence.get("reported_reward") is not None
         return report
 
     def _proven(self, attempt: dict[str, Any]) -> bool:
@@ -703,3 +735,29 @@ class Controller:
                 "worse": sum(d < -1e-9 for d in deltas),
             },
         }
+
+
+def aggregate(summary: dict[str, Any]) -> dict[str, Any]:
+    """The part of a summary that may leave the private state folder.
+
+    Prompts are named by position, and a score appears only as a verified mean.
+    """
+    def group(row: dict[str, Any]) -> dict[str, Any]:
+        return {"status": row["status"], "mean_score": row["mean_score"]}
+
+    reasons = [reason for reason in summary["totals"]["score_checks"] if reason != VERIFIED]
+    return {
+        **{key: summary[key] for key in (
+            "batch", "status", "evidence_class", "mode", "use", "stop_reason", "model",
+        ) if key in summary},
+        "prompts": [
+            {
+                "position": position, "prompt_sha256": row["prompt_sha256"], **group(row),
+                "comparison": row["comparison"],
+            }
+            for position, row in enumerate(summary["prompts"], start=1)
+        ],
+        "baseline": summary["baseline"] and group(summary["baseline"]),
+        "totals": summary["totals"],
+        "next_steps": {reason: proof.NEXT_STEP[reason] for reason in reasons},
+    }

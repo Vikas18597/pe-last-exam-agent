@@ -17,24 +17,36 @@ from . import PipelineError
 from .audit import audit
 from .config import DEFAULT_CONFIG, describe, load_prompts, load_settings, tree_sha256
 from .store import write_json
-from .worker import start_detached
+from .worker import ERRORS, start_detached
 
 
 def _follow(log: Path, runner: subprocess.Popen[bytes]) -> int:
     """Copies the runner's log here until it ends. Stopping this stops nothing."""
+    silent = True
     with open(log, "rb") as fh:
         while True:
             code = runner.poll()
             data = fh.read()
             if data:
+                silent = False
                 sys.stdout.buffer.write(data)
                 sys.stdout.buffer.flush()
             if code is not None:
+                if silent:
+                    print(f"Stopped: the runner did not start. Private details: {log.with_name(ERRORS)}")
                 return code
             time.sleep(0.2)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception as exc:  # its text could quote a private file
+        print(f"Stopped: {type(exc).__name__}. The same command picks up started runs again.", file=sys.stderr)
+        return 1
+
+
+def _main(argv: Sequence[str] | None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m tools.prompt_pipeline",
         description="Runs a collection of prompts through the official practice evaluation. Never asks questions.",
@@ -71,8 +83,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.digest:
         try:
             print(tree_sha256(args.digest))
-        except (OSError, PipelineError) as exc:
-            print(exc, file=sys.stderr)
+        except (OSError, PipelineError):
+            print("digest: the path is missing, empty or not readable", file=sys.stderr)
             return 2
         return 0
 

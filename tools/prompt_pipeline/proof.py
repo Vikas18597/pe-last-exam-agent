@@ -3,7 +3,8 @@
 A run that worked is not yet a proven score. `seal` copies what the grader
 wrote before anything is cleaned up. `check` then rebuilds the score from every
 graded item in that copy with the official rule, `0.4 p + 0.6 G O'` per item,
-and says exactly what is missing when it cannot. A total never proves itself.
+and says exactly what is missing when it cannot. A total never proves itself, and
+neither does a list of checks that was not fixed before the run; see `contract`.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from tools.garage._common import (
 )
 from tools.garage.failure_miner import CHK6_TOLERANCE, verify_chk6_score
 
+from . import contract
 from .components import NO_FORFEITS, Unproven as _Unproven, complete, tally
 from .store import when_free, write_json
 
@@ -35,6 +37,7 @@ DOCUMENTED = frozenset({
     "reward", "valid", "feasible_all_scenarios", "mean_p", "hard_pass_rate", "mean_objective",
     "register_recall", "register_hard_recall", "Numerical_Score", "Deterministic_Rubric_Score",
 })
+FINAL = "this run's score stays unverified; a list or map corrected now can only count for a new, approved run"
 AGAIN = "then run the same command again; it rechecks the kept files and starts no new run"
 NEXT_STEP = {
     "run_not_complete": "see the outcome of this attempt; there is no finished run to check",
@@ -44,22 +47,24 @@ NEXT_STEP = {
     "proof_changed": "restore state/proof/<attempt>/ from a backup, " + AGAIN,
     "proof_of_another_run": "restore the right state/proof/<attempt>/ folder, " + AGAIN,
     "unsupported_rule": "this task has no documented per-item rule, so its score stays unverified",
-    "components_missing": "check that scorer.score_map names the file and fields where this grader saves each item, "
-    + AGAIN + ". If the grader did not save them, the score stays unverified",
-    "components_malformed": "compare scorer.score_map with the kept grader files (items must "
-    "point at a list, or with `checks` at an object keyed by item ID), " + AGAIN,
-    "forfeit_rule_unknown": "read in the official rules whether a hard check that was met but forfeited fails the "
-    "gate, set scorer.score_map.expected.forfeits_fail_gate, " + AGAIN,
-    "score_mismatch": "do not use this score; find out which rule or values the grader used, correct "
-    "scorer.score_map if it was wrong, " + AGAIN,
+    "no_list_before_launch": "no list of expected checks was fixed before this run, so nothing can certify it now; "
+    "its earlier records are kept as they are",
+    "list_missing": "restore state/contracts/ from a backup, " + AGAIN,
+    "list_changed": "restore state/contracts/ from a backup, " + AGAIN,
+    "list_of_another_run": "restore the right state/evidence/, state/proof/ and state/contracts/, " + AGAIN,
+    "components_missing": "an expected item, check or field was not saved where scorer.score_map says; " + FINAL,
+    "components_malformed": "a saved item, check or value is not one the list and scorer.score_map allow; " + FINAL,
+    "score_mismatch": "do not use this score; the items do not add up to it; " + FINAL,
     "records_disagree": "do not use this score; the official files contradict each other",
 }
 # Every later run would hit these too, so nothing more is submitted.
-HALTING = frozenset({"evidence_not_saved", "score_mismatch", "records_disagree"})
+HALTING = frozenset({
+    "evidence_not_saved", "score_mismatch", "records_disagree", "list_missing", "list_changed", "list_of_another_run",
+})
 # While no score at all can be read, the score map is probably wrong, and more runs
 # would be spent before anyone noticed. A run whose solver failed or left nothing
 # usable says nothing about the map, so the controller does not count it here.
-UNREADABLE = frozenset({"components_missing", "components_malformed", "forfeit_rule_unknown"})
+UNREADABLE = frozenset({"components_missing", "components_malformed"})
 
 
 def number(value: Any) -> float | None:
@@ -161,7 +166,9 @@ def _kept_trial(state: Path, evidence: dict[str, Any]) -> tuple[Path, dict[str, 
             raise _Unproven("proof_changed")
     except OSError:
         raise _Unproven("proof_missing") from None
-    same = all(manifest[key] == evidence[key] for key in ("id", "launches", "prompt_sha256", "job_id", "package_commit"))
+    same = all(manifest.get(key) == evidence.get(key) for key in (
+        "id", "launches", "prompt_sha256", "job_id", "package_commit", "contract_sha256",
+    ))
     if not same or canonical_sha256(manifest["run_identity"]) != evidence["run_identity_sha256"]:
         raise _Unproven("proof_of_another_run")
     results = [name for name in manifest["files"] if name.count("/") == 1 and name.endswith("/result.json")]
@@ -179,34 +186,19 @@ def _read(path: Path) -> Any:
         raise _Unproven("components_malformed") from None
 
 
-def _count(checks: Any) -> tuple[int, int]:
-    """Constraints met and constraints, counted from one yes or no per named check."""
-    if checks is None or checks == {}:
-        raise _Unproven("components_missing")
-    if not isinstance(checks, dict) or any(type(met) is not bool for met in checks.values()):
-        raise _Unproven("components_malformed")
-    return sum(checks.values()), len(checks)
-
-
-def _item(item: Any, where: dict[str, Any], expected: dict[str, bool] | None = None) -> tuple[int, int, bool, float]:
+def _item(item: Any, where: dict[str, Any], expected: dict[str, bool]) -> tuple[int, int, bool, float]:
     """Constraints met, constraints, hard gate and O' of one graded item."""
-    own_gate = None
-    if expected is not None:
-        rule = where["expected"]["forfeits_fail_gate"]
-        if where["registered"] == where["checks"]:
-            raise _Unproven("components_malformed")
-        kept = dict.fromkeys(expected, True) if rule == NO_FORFEITS else pointer(item, where["registered"])
-        met, total, own_gate = tally(expected, pointer(item, where["checks"]), kept, rule)
-    elif "checks" in where:
-        met, total = _count(pointer(item, where["checks"]))
-    else:
-        met, total = pointer(item, where["met"]), pointer(item, where["total"])
-    gate = own_gate if where["gate"] is None else pointer(item, where["gate"])
-    if met is None or total is None or gate is None:
-        raise _Unproven("components_missing")
-    if type(met) is not int or type(total) is not int or not 0 <= met <= total or total == 0 or gate not in (0, 1):
+    rule = where["expected"]["forfeits_fail_gate"]
+    if where["registered"] == where["checks"]:
         raise _Unproven("components_malformed")
-    if own_gate is not None and gate != own_gate:
+    kept = dict.fromkeys(expected, True) if rule == NO_FORFEITS else pointer(item, where["registered"])
+    met, total, own_gate = tally(expected, pointer(item, where["checks"]), kept, rule)
+    gate = own_gate if where["gate"] is None else pointer(item, where["gate"])
+    if gate is None:
+        raise _Unproven("components_missing")
+    if gate not in (0, 1):
+        raise _Unproven("components_malformed")
+    if gate != own_gate:
         raise _Unproven("records_disagree")
     if not gate:
         return met, total, False, 0.0  # the rule gives no design credit, whatever O is
@@ -228,18 +220,9 @@ def rebuild(trial: Path, weights: list[float], where: dict[str, Any]) -> dict[st
     if reward is None:
         raise _Unproven("components_malformed")
     rows = pointer(_read(trial / where["file"]), where["items"])
-    # The map says which layout this grader uses. It is never guessed from the file.
-    by_id = "checks" in where
-    if rows is None or rows == [] or (by_id and rows == {}):
-        raise _Unproven("components_missing")
-    if not isinstance(rows, dict if by_id else list):
-        raise _Unproven("components_malformed")
-    if "expected" in where:
-        plans = where["expected"]["items"]
-        complete(plans, rows)
-        items = [_item(rows[name], where, checks) for name, checks in plans.items()]
-    else:
-        items = [_item(row, where) for row in (rows.values() if by_id else rows)]
+    plans = where["expected"]["items"]
+    complete(plans, rows)
+    items = [_item(rows[name], where, checks) for name, checks in plans.items()]
     mean_p = math.fsum(met / total for met, total, _, _ in items) / len(items)
     design = math.fsum(o for *_, o in items) / len(items)
 
@@ -247,7 +230,7 @@ def rebuild(trial: Path, weights: list[float], where: dict[str, Any]) -> dict[st
     totals = _read(trial / "verifier" / "metrics.json")
     totals = totals if isinstance(totals, dict) else {}
     valid = number(totals.get("valid", 1))
-    if valid is None or ("expected" in where and valid not in (0, 1)):
+    if valid not in (0, 1):
         raise _Unproven("components_malformed")
     same, difference = verify_chk6_score(
         official_reward=reward, valid=valid, mean_p=mean_p, mean_objective=design, weights=weights
@@ -293,19 +276,40 @@ def unverified(reason: str, **more: Any) -> dict[str, Any]:
     return {"status": "unverified", "reason": reason, "next_step": NEXT_STEP[reason], **more}
 
 
-def check(state: Path, evidence: dict[str, Any], where: dict[str, Any]) -> dict[str, Any]:
-    """Says whether the kept files of one attempt prove its score, and why not."""
+def never_bound(recorded: dict[str, Any] | None) -> dict[str, Any]:
+    """The answer for a finished run from before lists were fixed at launch.
+
+    What was recorded then stays in the ledger. It was real arithmetic, but
+    without a list nobody can say that no check was missing.
+    """
+    earlier = {"reconstructed_earlier": True} if (recorded or {}).get("status") == VERIFIED else {}
+    return unverified("no_list_before_launch", **earlier)
+
+
+def check(state: Path, evidence: dict[str, Any], bound: str | None) -> dict[str, Any]:
+    """Says whether the kept files of one attempt prove its score, and why not.
+
+    `bound` is the digest the ledger recorded when it reserved this run. It is
+    the only way to name a list, so nothing chosen afterwards can be used.
+    """
     if evidence["outcome"] != COMPLETE:
         return unverified("run_not_complete")
+    if bound is None:
+        return unverified("no_list_before_launch")
+    if evidence.get("contract_sha256") != bound:
+        return unverified("list_of_another_run")
     if not evidence.get("proof_sha256"):
         return unverified("evidence_not_saved")
     more: dict[str, Any] = {}
     try:
+        fixed = contract.load(state, bound)
         trial, manifest = _kept_trial(state, evidence)
+        if not contract.matches(fixed, manifest["run_identity"]):
+            raise _Unproven("list_of_another_run")
         extra = unexplained(trial)
         if extra:
             more = {"unexplained_values": extra}
-        proven = rebuild(trial, manifest["run_identity"]["task"]["score_weights"], where)
+        proven = rebuild(trial, fixed["score_weights"], fixed["score_map"])
     except _Unproven as exc:
         return unverified(str(exc), **more)
     return {"status": VERIFIED, **proven, **more}

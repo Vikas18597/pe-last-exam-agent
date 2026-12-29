@@ -111,11 +111,12 @@ items = [{"met": met, "of": 8, "hard_ok": True, "value": 0.2 + 0.8 * d, "plain":
          for d in (design - apart, design + apart)]
 if "value" in do:
     items[0]["value"] = do["value"]
-if do.get("named_checks"):
-    for item in items:
-        item["checks"] = {f"check-{n}": n < item["met"] for n in range(item.pop("of"))}
-        del item["met"]
-    items = {f"design-{n}": item for n, item in enumerate(items)}
+for item in items:
+    item["checks"] = {f"check-{n}": n < item["met"] for n in range(item.pop("of"))}
+    del item["met"]
+items = {f"design-{n}": item for n, item in enumerate(items)}
+if do.get("omits"):
+    del items[do["omits"]]
 grade = {"designs": items, "note": "invented pretend note"}
 if do.get("totals_only"):
     grade = {"total": score}
@@ -243,6 +244,9 @@ class Lab:
         self.task.mkdir(parents=True)
         (self.task / "instruction.md").write_text(instruction, encoding="utf-8")
         (self.task / "task.toml").write_text('[metadata]\ngrading = "checks"\n', encoding="utf-8")
+        (self.task / "tests").mkdir()
+        (self.task / "tests" / "grader.py").write_text("# invented grader\n", encoding="utf-8")
+        checks = {f"check-{n}": n == 0 for n in range(8)}
         index = build_leakage_index(
             task_sources=[
                 {"task_id": TASK, "is_holdout": False, "instruction_text": instruction},
@@ -270,8 +274,16 @@ class Lab:
                 "result_glob": "official/runs/*/attempt*/jobs/dev/*/result.json",
                 "served_models_pointer": "/agent_result/metadata/models",
                 "score_map": {
-                    "file": "verifier/grade.json", "items": "/designs", "met": "/met", "total": "/of",
-                    "gate": "/hard_ok", "objective": "/value", "naive_objective": "/plain",
+                    "file": "verifier/grade.json", "items": "/designs", "checks": "/checks", "registered": None,
+                    "gate": None, "objective": "/value", "naive_objective": "/plain",
+                    "expected": {
+                        "forfeits_fail_gate": "no_forfeits", "answers": "true-or-false", "saved_decimals": None,
+                        "items": {"design-0": checks, "design-1": checks},
+                        "source": {
+                            "input_sha256": tree_sha256(self.task), "scorer_revision": scorer,
+                            "files": {"tests/grader.py": sha256_file(self.task / "tests" / "grader.py")},
+                        },
+                    },
                 },
             },
             "route": {"env_file": "route.env", "model_base_url": PROXY_URL},
@@ -324,7 +336,16 @@ class Lab:
         _git("commit", "--quiet", "-am", "other rule", cwd=source)
         revision = _git("rev-parse", "HEAD", cwd=source)
         self.config["scorer"]["revision"] = self.authorization["scorer_revision"] = revision
+        self.expected["source"]["scorer_revision"] = revision
         self.save()
+
+    @property
+    def expected(self) -> dict[str, Any]:
+        return self.config["scorer"]["score_map"]["expected"]
+
+    def pin_input(self) -> None:
+        """Approves the task folder as it is now, with a list made for exactly that."""
+        self.config["input"]["sha256"] = self.expected["source"]["input_sha256"] = tree_sha256(self.task)
 
     def _write(self, name: str, value: Any) -> None:
         (self.root / name).write_text(json.dumps(value), encoding="utf-8")

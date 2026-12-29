@@ -53,12 +53,29 @@
     "served_models_pointer": "/<json>/<pointer>/<to-served-models>",
     "score_map": {
       "file": "verifier/<file-with-one-entry-per-graded-item>",
-      "items": "/<pointer-to-the-list-of-items>",
-      "met": "/<constraints-met-after-any-forfeits>",
-      "total": "/<constraints-in-total>",
+      "items": "/<pointer-to-the-items-by-id>",
+      "checks": "/<named-checks-before-any-forfeit>",
+      "registered": "/<named-checks-that-were-registered>",
       "gate": "/<true-when-every-hard-constraint-is-met>",
       "objective": "/<objective-O>",
-      "naive_objective": null
+      "naive_objective": null,
+      "expected": {
+        "forfeits_fail_gate": "<true-or-false-or-no_forfeits>",
+        "answers": "true-or-false",
+        "saved_decimals": null,
+        "items": {
+          "<item-id>": {
+            "<check-name>": true
+          }
+        },
+        "source": {
+          "input_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "scorer_revision": "0000000000000000000000000000000000000000",
+          "files": {
+            "tests/<grader-file>": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        }
+      }
     }
   },
   "route": {
