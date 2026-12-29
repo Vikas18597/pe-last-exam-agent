@@ -24,12 +24,7 @@ def _attempt(state: Path, row: dict[str, Any]) -> dict[str, Any]:
     except (OSError, GarageError):
         evidence = None
     bound = row.get("contract_sha256")
-    if not evidence:
-        found = proof.unverified("evidence_changed")
-    elif not bound and row["outcome"] == proof.COMPLETE:
-        found = proof.never_bound(row["score_check"])
-    else:
-        found = proof.check(state, evidence, bound)
+    found = proof.check(state, evidence, bound) if evidence else proof.unverified("evidence_changed")
     task = read_json(proof.folder(state, row["id"], row["launches"]) / "manifest.json") if "score" in found else None
     identity = task["run_identity"] if task else {}
     return {

@@ -276,16 +276,6 @@ def unverified(reason: str, **more: Any) -> dict[str, Any]:
     return {"status": "unverified", "reason": reason, "next_step": NEXT_STEP[reason], **more}
 
 
-def never_bound(recorded: dict[str, Any] | None) -> dict[str, Any]:
-    """The answer for a finished run from before lists were fixed at launch.
-
-    What was recorded then stays in the ledger. It was real arithmetic, but
-    without a list nobody can say that no check was missing.
-    """
-    earlier = {"reconstructed_earlier": True} if (recorded or {}).get("status") == VERIFIED else {}
-    return unverified("no_list_before_launch", **earlier)
-
-
 def check(state: Path, evidence: dict[str, Any], bound: str | None) -> dict[str, Any]:
     """Says whether the kept files of one attempt prove its score, and why not.
 

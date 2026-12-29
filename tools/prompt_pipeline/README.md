@@ -251,9 +251,15 @@ stop it. Run the same command again at any time:
 | Runner crashed | Picks up runs that are still going, then starts the rest. |
 | Runner crashed while saving a result | Saves and checks that result. Does not repeat the run. |
 | A score could not be proven | Checks the kept files again, for example after you restored one from a backup. Does not repeat the run. |
-| The list or the scoring rule in the config changed after a run started | Refuses with 2 and changes nothing. A run that is still open is first finished under its own list. |
-| A run started before lists were saved at launch | Refuses with 2 and leaves its records as they are. That run can never be proven, and this command does not repeat it. |
+| The list or the scoring rule in the config changed after a run started | Refuses with 2 and changes nothing, unless a run is [still open](#still-open). |
+| A run started before lists were saved at launch | Refuses with 2, unless a run is [still open](#still-open). Its earlier records stay as they are. That run can never be proven, and this command does not repeat it. |
 | A run's fate is unknown | Marks it `uncertain`. It is never started again and keeps its slot and containers. |
+
+<a id="still-open"></a>In the two cases that refuse with 2, a run of the batch may still be open. Then the
+command starts nothing new, finishes that run under its own list if it had one,
+and writes the summary. An `uncertain` run counts as open too, but it stays
+`uncertain` until you close it. The exit code is then the usual one: `1` while
+anything is unfinished, `uncertain` or unproven.
 
 - To repeat a finished batch on purpose, add `--repeat-label NAME`.
 - Listing the same prompt twice means two intended attempts.
@@ -279,8 +285,8 @@ totals. Each attempt has two separate answers:
   checks on the list that was fixed before the run.
 
 `score` is filled in only when it is verified. Otherwise there is a `reason` and
-a `next_step`, and `official_reward_recorded` says only whether the official
-runner recorded a number. The number itself stays in the private kept files.
+a `next_step`. The grader's own number is left out and stays in the private
+[kept files](#private-files).
 
 | Reason | Meaning |
 |---|---|
@@ -305,10 +311,15 @@ It never shows names of checks, single answers, unverified numbers or the text o
 an error. After a crash it shows a fixed code, and the details go to
 `private-errors.log` in the run's folder under `state/runners/`.
 
-`state/evidence/` has one file per attempt. Summaries and evidence hold no task
-text, prompt text or grader output. `state/contracts/`, `state/proof/`,
-`state/attempts/` and `state/runners/` do hold private content: keep them on the
-approved machine.
+<a id="private-files"></a>**Keep all of `state/` private, on the approved machine.** Only what the screen
+shows is meant to be shared.
+
+- `state/evidence/` has one file per attempt. It holds no task or prompt text, but
+  it does hold the number the grader reported, proven or not.
+- `state/contracts/`, `state/proof/`, `state/attempts/` and `state/runners/` hold
+  private content, such as names of checks, grader files and prompts.
+- The ledger and old summaries can hold numbers from before lists were fixed at
+  launch. Those are not proven.
 
 To prove every saved score again later:
 

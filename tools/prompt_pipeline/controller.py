@@ -607,7 +607,7 @@ class Controller:
         if self._evidence(attempt) is None:
             return proof.unverified("evidence_changed")
         if attempt["outcome"] == COMPLETE and not attempt.get("contract_sha256"):
-            return proof.never_bound(attempt["score_check"])
+            return proof.unverified("no_list_before_launch")
         return attempt["score_check"] or proof.unverified("evidence_not_saved")
 
     def _repeated(self) -> set[str]:
@@ -660,17 +660,12 @@ class Controller:
             "outcome": outcome,
             "score": check.get("score"),
             "score_check": {
-                key: check[key]
-                for key in ("status", "reason", "next_step", "unexplained_values", "reconstructed_earlier")
-                if key in check
+                key: check[key] for key in ("status", "reason", "next_step", "unexplained_values") if key in check
             },
             "released_containers": attempt.get("released", []),
         }
         if evidence and outcome == COMPLETE:
             report.update({key: evidence[key] for key in ("solver_failed", "artifacts_accepted") if key in evidence})
-        if evidence and outcome == COMPLETE and check["status"] != VERIFIED:
-            # What the grader said is not what was proven. The number stays in state/evidence.
-            report["official_reward_recorded"] = evidence.get("reported_reward") is not None
         return report
 
     def _proven(self, attempt: dict[str, Any]) -> bool:

@@ -896,7 +896,6 @@ class PipelineTest(unittest.TestCase):
         row = summary["prompts"][0]
         attempt = row["attempts"][0]
         self.assertEqual((attempt["outcome"], attempt["score"]), ("complete", None))
-        self.assertIs(attempt["official_reward_recorded"], True)
         check = attempt["score_check"]
         self.assertEqual((check["status"], check["reason"]), ("unverified", "components_missing"))
         self.assertEqual(check["unexplained_values"], 1)
@@ -1004,7 +1003,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((code, report["scores_verified"], report["finished"]), (1, 0, 2))
         for row in report["attempts"]:
             check = row["score_check"]
-            self.assertEqual((check["reason"], check["reconstructed_earlier"]), ("no_list_before_launch", True))
+            self.assertEqual((check["status"], check["reason"]), ("unverified", "no_list_before_launch"))
             self.assertNotIn("score", check)
             self.assertIsNone(row["same_as_recorded"])
         self.assertEqual((self.records(lab), len(lab.calls())), (before, 2))
