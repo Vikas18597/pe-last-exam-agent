@@ -247,11 +247,11 @@ is shown as `unverified_reward`, with a `reason` and a `next_step`:
 | Reason | Meaning |
 |---|---|
 | `run_not_complete` | There is no finished run to check. |
-| `components_missing` | The items, or a field in one of them, are not where `score_map` says. |
+| `components_missing` | The items, or a field in one of them, are not where `score_map` says, or a name in `expected` was not saved. |
 | `components_malformed` | A saved value cannot be used, or `items` does not have the layout that `score_map` describes. Correct `score_map` and run the command again; no run is repeated. |
 | `forfeit_rule_unknown` | A hard check was met but forfeited, and `expected` does not say what that does to the gate. |
 | `score_mismatch` | The items do not add up to the reward. A reward that the grader rounded by more than 0.000001 also ends here. |
-| `records_disagree` | The official files contradict each other. |
+| `records_disagree` | The official files contradict each other, or with `expected` a saved `gate` contradicts the hard checks. |
 | `evidence_not_saved` | The files could not be copied. |
 | `proof_missing`, `proof_changed`, `proof_of_another_run`, `evidence_changed` | The kept files are gone, edited or from another run. |
 | `unsupported_rule` | The task has no documented rule per item. |
@@ -349,5 +349,5 @@ python -m unittest tests.test_prompt_pipeline_proof tests.test_prompt_pipeline_c
 ```
 
 The first two files cover the score rule with numbers worked by hand; the second
-of them is about `expected`. The third drives the real command. Only the official checkout, Docker and the memory
-probe are stand-ins.
+of them is about `expected`. The third drives the real command. Only the
+official checkout, Docker and the memory probe are stand-ins.
