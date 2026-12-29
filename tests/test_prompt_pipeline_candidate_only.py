@@ -282,12 +282,13 @@ class CandidateOnlyTest(unittest.TestCase):
         for step, proven in (("build_entry", False), ("start_detached", True)):
             with self.subTest(interrupted_in=step, request_saved=proven):
                 lab = self.lab(b={"served": OPUS_SERVED})
-                lab.config["limits"]["claim_grace_sec"] = 1
                 lab.allow_opus()
                 self.approve(lab, 3)
                 a, b, c = (lab.prompt(name) for name in "abc")
                 with self.assertRaises(Crash):
                     self.in_process(lab, a, mock.Mock(side_effect=Crash), step)
+                for request in lab.state.glob("attempts/*/*/request.json"):
+                    os.utime(request, (0, 0))  # its worker had its time
                 self.ok(lab.run(b, FLAG, "--model", OPUS))
                 self.ok(lab.run(c, FLAG))
                 # c ran to the end with the settings a was planned with.
