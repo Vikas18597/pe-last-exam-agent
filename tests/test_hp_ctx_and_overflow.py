@@ -337,8 +337,10 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
                 res = await ev.run_task(url, "Write baseline deliverable")
                 self.assertEqual(res["type"], "done")
                 self.assertEqual(
-                    [sha256(json.dumps(req, ensure_ascii=False).encode()).hexdigest()
-                     for req in client.requests],
+                    # The control asked for 32,000 output tokens; nothing else may differ.
+                    [sha256(json.dumps(
+                        {**req, "max_completion_tokens": 32_000}, ensure_ascii=False
+                     ).encode()).hexdigest() for req in client.requests],
                     [
                         "4f59872dca10ed5209672ea90a7774554c3931ab852e272b809ff7ba91b5af47",
                         "2f34ef20b40db609c4962faaad9ff37ac81d6fbc04314b371149cf7f7e4523e6",
