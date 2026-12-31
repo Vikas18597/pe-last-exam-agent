@@ -4,9 +4,12 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,6 +39,35 @@ tasks = [{"id": q, "trial": "." if scores.get("silent") else "", "score": scores
          for q in args[args.index("--tasks") + 1].split(",")]
 (out / "results.json").write_text(json.dumps({"tasks": tasks}))
 sys.exit(1)
+"""
+
+# Logs every image build, and finishes a run only once every prompt named in PEERS has started its own.
+TOGETHER_KIT = """
+import json, pathlib, sys, time
+class ImageNotBuilt(Exception): pass
+def task_image(folder):
+    if folder == "broken": raise ImageNotBuilt()
+    return "image-" + folder
+def task_resources(folder): return 2, 4096
+def default_trials(folders): return len(folders)
+def run_attempts(*a): pass
+def main(argv):
+    name, ids = pathlib.Path(argv[0]).parent.name, argv[argv.index("--tasks") + 1].split(",")
+    with open("order.log", "a") as log: log.write("build " + name + "\\n")
+    time.sleep(0.2)
+    with open("order.log", "a") as log: log.write("built " + name + "\\n")
+    run_attempts({}, ids, {q: q for q in ids}, None)
+    pathlib.Path("started-" + name).touch()
+    until = time.monotonic() + 20
+    while not all(pathlib.Path("started-" + peer).exists() for peer in json.loads(pathlib.Path("peers.json").read_text())):
+        if time.monotonic() > until: sys.exit("the other prompts never started")
+        time.sleep(0.05)
+    out = pathlib.Path(argv[argv.index("--out") + 1])
+    (out / "agent").mkdir(parents=True)
+    (out / "agent" / "pe-last-exam-agent.txt").write_text("" if name == "silent" else "harness: turn 1: in=5 out=6")
+    (out / "results.json").write_text(json.dumps({"tasks": [{"id": q, "trial": ".", "score": 0.25, "measured": True} for q in ids]}))
+    return 0
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
 """
 
 
@@ -125,6 +157,10 @@ class RunPromptsTest(unittest.TestCase):
             "harness: output_limit_cut: case=text consecutive=1\n"
             "harness: turn 2: in=5 out=6\nharness: wrap_up_started: reason=forced\n"
         )
+        (trial / "result.json").write_text(json.dumps({
+            "verifier": {"started_at": "2026-12-31T10:00:00Z", "finished_at": "2026-12-31T10:00:20.500000Z"},
+            "exception_info": {"exception_type": "VerifierTimeoutError", "exception_message": "secret"},
+        }))
         tasks = [
             {"id": "q1", "score": 0.0, "measured": True, "seconds": 90, "trial": "trial"},
             {"id": "q2", "score": 0.0, "measured": False, "seconds": None, "trial": ""},
@@ -133,7 +169,7 @@ class RunPromptsTest(unittest.TestCase):
         counts = run_prompts.read_counts(run)
         self.assertEqual(counts["q1"], {
             "minutes": 1.5, "turns": 2, "replies_cut": 1, "wrap_up": True, "wrap_up_exhausted": False,
-            "files_saved": 1,
+            "files_saved": 1, "grading_seconds": 20.5, "error": "VerifierTimeoutError",
         })
         self.assertEqual(set(counts["q2"].values()), {None})
 
@@ -189,6 +225,94 @@ if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
                 self.assertFalse((self.root / "kit" / "STARTED").exists())
                 summary = json.loads((self.out / "summary.json").read_text())
                 self.assertEqual(summary["scores"]["new"], {questions: None})
+
+    def together(self, names, *, questions="q1,q2", trials="2", free=20000, shown_by_docker=""):
+        kit, real, self.killed = self.root / "kit", subprocess.run, []
+        (kit / "eval" / "run.py").write_text(TOGETHER_KIT)
+        (kit / "peers.json").write_text(json.dumps(names))
+        prompts = [self.root / f"{name}.txt" for name in names]
+        for prompt in prompts:
+            prompt.write_text("the same prompt")
+
+        def run(command, **options):
+            if command[0] != "docker":
+                return real(command, **options)
+            if command[1] == "kill":
+                self.killed.append(command[2])
+            return subprocess.CompletedProcess(command, 0, stdout=shown_by_docker)
+
+        with (
+            mock.patch.object(run_prompts.subprocess, "run", run),
+            mock.patch.object(run_prompts, "free_memory_mb", lambda: free),
+            mock.patch.object(run_prompts.os, "getloadavg", lambda: (1.5, 0, 0), create=True),
+            mock.patch.object(run_prompts, "POLL_SECONDS", 0.05),
+        ):
+            return self.run_tool("--together", "--trials", trials, prompts=prompts, questions=questions)
+
+    def test_together_builds_one_by_one_then_runs_every_prompt_at_once(self):
+        code, shown = self.together(["one", "one_again", "silent"])
+        self.assertEqual(code, 1, shown)
+        order = (self.root / "kit" / "order.log").read_text().splitlines()
+        self.assertEqual(order[:6], ["build one", "built one", "build one_again", "built one_again", "build silent", "built silent"])
+        summary = json.loads((self.out / "summary.json").read_text())
+        measured = {"q1": 0.25, "q2": 0.25}
+        self.assertEqual(summary["scores"], {"one": measured, "one_again": measured, "silent": {"q1": None, "q2": None}})
+        self.assertEqual(summary["stopped_low_memory"], [])
+        row = json.loads((self.out / "machine.jsonl").read_text().splitlines()[0])
+        self.assertEqual({key: row[key] for key in ("free_mb", "load", "solving", "grading")},
+                         {"free_mb": 20000, "load": 1.5, "solving": 0, "grading": 0})
+
+    def test_together_starts_nothing_when_an_image_fails_or_the_limit_is_passed(self):
+        code, _ = self.together(["one", "two"], questions="q1,broken")
+        self.assertIn("no run was started", code)
+        self.assertEqual(list((self.root / "kit").glob("started-*")), [])
+        for names, questions, trials in ((["a", "b", "c", "d", "e"], "q1,q2,q3", "3"), (["a"], "q1,q2", "1")):
+            self.out = self.root / f"refused{trials}"
+            self.assertEqual(self.together(names, questions=questions, trials=trials)[0], 2)
+            self.assertFalse(self.out.exists())
+
+    def test_low_memory_stops_only_the_newest_run_of_this_session(self):
+        folder = "{}/{}/run/tasks/{}/environment".format
+        code, shown = self.together(["one", "two"], free=2000, shown_by_docker="\n".join([
+            "id0|other__env-main-1|" + folder(self.root / "elsewhere", "x", "q1"),
+            "id1|q1__a__verifier__b-main-1|" + folder(self.out, "one", "q1"),
+            "id2|q2__c__env-main-1|" + folder(self.out, "two", "q2"),
+            "id3|q1__d__env-main-1|" + folder(self.out, "one", "q1"),
+        ]))
+        self.assertEqual((code, self.killed), (1, ["id2"]), shown)
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertEqual(summary["stopped_low_memory"], ["two/q2"])
+        self.assertEqual(summary["scores"], {"one": {"q1": 0.25, "q2": 0.25}, "two": {"q1": 0.25, "q2": None}})
+
+    @unittest.skipIf(os.name == "nt", "needs process groups")
+    def test_a_stop_signal_reaches_every_kit_exactly_once(self):
+        kit = (
+            "import pathlib, signal, sys, time\n"
+            "log = pathlib.Path(sys.argv[1])\n"
+            "signal.signal(signal.SIGTERM, lambda *_: log.write_text(log.read_text() + 'stop '))\n"
+            "log.write_text('up ')\n"
+            "while 'stop' not in log.read_text(): time.sleep(0.05)\n"
+            "time.sleep(1)\nlog.write_text(log.read_text() + 'clean')\n"
+        )
+        logs = [self.root / "a.log", self.root / "b.log"]
+        program = (
+            f"import sys; sys.path.insert(0, {str(REPO)!r})\nfrom pathlib import Path\nfrom tools import run_prompts\n"
+            f"commands = {{log: [sys.executable, '-c', {kit!r}, log] for log in {[str(log) for log in logs]!r}}}\n"
+            f"run_prompts.POLL_SECONDS = 0.05\nroot = Path({str(self.root)!r})\n"
+            "run_prompts.run_together(commands, root, root, print, [])\n"
+        )
+        tool = subprocess.Popen(
+            [sys.executable, "-c", program], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(tool.wait)
+        self.addCleanup(tool.kill)
+        until = time.monotonic() + 20
+        while not all(log.exists() and log.read_text() == "up " for log in logs):
+            self.assertLess(time.monotonic(), until, "the kits never started")
+            time.sleep(0.05)
+        os.killpg(tool.pid, signal.SIGTERM)
+        self.assertNotEqual(tool.wait(timeout=20), 0)
+        self.assertEqual([log.read_text() for log in logs], ["up stop clean"] * 2)
 
     def test_refuses_holdouts_unless_allowed(self):
         for question in ("roof-deck-design", "frame-extension-method"):

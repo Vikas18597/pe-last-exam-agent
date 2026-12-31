@@ -9,6 +9,7 @@ can switch the VM off: do it by hand.
 Give names, addresses and folders as parameters or as a JSON object in
 -SettingsFile, which must be outside git. -DryRun prints the steps and contacts nothing.
 -ScoresOnly brings back summary.json alone and leaves answers and logs on the VM.
+-Together runs all prompts at the same time, up to 12 runs, instead of one prompt after another.
 -CheckOnly does every step, builds the images and stops before the agent starts, so it spends no attempt.
 With the adapter, every session (-CheckOnly too) first asks the model one invented question, using the
 entry's own request settings, and stops if there is no answer.
@@ -26,7 +27,7 @@ param(
     [string]$Model = 'claude-opus-5.5',
     [string[]]$Prompts, [string[]]$Questions, [string]$OutDir,
     [int]$Trials = 1, [int]$Attempts = 1, [double]$MaxHours = 12,
-    [switch]$AllowHoldouts, [switch]$ScoresOnly, [switch]$CheckOnly, [switch]$DryRun
+    [switch]$Together, [switch]$AllowHoldouts, [switch]$ScoresOnly, [switch]$CheckOnly, [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -162,7 +163,7 @@ docker run --rm -i --add-host host.docker.internal:host-gateway --env-file $work
 $runner = "python3 $work/repo/tools/run_prompts.py $(($leaves | ForEach-Object { "$work/input/$_" }) -join ' ')" +
     " --kit $KitDir --questions $($Questions -join ',') --tasks-dir $TasksDir --model $Model --env-file $work/key.env" +
     " --trials $Trials --attempts $Attempts --out $work/out" +
-    ($google ? '' : " --model-base-url http://localhost:$port/v1") + ($AllowHoldouts ? ' --allow-holdouts' : '') +
+    ($google ? '' : " --model-base-url http://localhost:$port/v1") + ($AllowHoldouts ? ' --allow-holdouts' : '') + ($Together ? ' --together' : '') +
     ($CheckOnly ? ' --check' : '')
 
 $adapter = $tunnel = $null
