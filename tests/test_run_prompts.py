@@ -29,7 +29,10 @@ known = json.loads(pathlib.Path("scores.json").read_text())
 scores = known.get(prompt.strip(), known["*"])
 out.mkdir(parents=True)
 (out / "argv.json").write_text(json.dumps(args))
-tasks = [{"id": q, "score": scores[q] or 0.0, "measured": scores[q] is not None}
+if scores.get("silent"):
+    (out / "agent").mkdir()
+    (out / "agent" / "pe-last-exam-agent.txt").write_text("harness: started")
+tasks = [{"id": q, "trial": "." if scores.get("silent") else "", "score": scores[q] or 0.0, "measured": scores[q] is not None}
          for q in args[args.index("--tasks") + 1].split(",")]
 (out / "results.json").write_text(json.dumps({"tasks": tasks}))
 sys.exit(1)
@@ -110,6 +113,30 @@ class RunPromptsTest(unittest.TestCase):
         back = run_prompts.with_model(placeholder, "google-cloud/c")
         self.assertEqual(yaml.safe_load(back), {"model_api": "google-cloud/c", "serve": "x"})
 
+    def test_counts_come_from_the_harness_log_and_carry_no_text(self):
+        run = self.root / "run"
+        trial = run / "trial"
+        (trial / "agent").mkdir(parents=True)
+        (trial / "deliverables" / "files" / "app").mkdir(parents=True)
+        (trial / "deliverables" / "files" / "app" / "answer.md").write_text("secret")
+        (trial / "agent" / "pe-last-exam-agent.txt").write_text(
+            "harness: turn 1: in=5 out=6\n"
+            "harness: text of turn 1: secret, quoting output_limit_cut: case=text\n"
+            "harness: output_limit_cut: case=text consecutive=1\n"
+            "harness: turn 2: in=5 out=6\nharness: wrap_up_started: reason=forced\n"
+        )
+        tasks = [
+            {"id": "q1", "score": 0.0, "measured": True, "seconds": 90, "trial": "trial"},
+            {"id": "q2", "score": 0.0, "measured": False, "seconds": None, "trial": ""},
+        ]
+        (run / "results.json").write_text(json.dumps({"tasks": tasks}))
+        counts = run_prompts.read_counts(run)
+        self.assertEqual(counts["q1"], {
+            "minutes": 1.5, "turns": 2, "replies_cut": 1, "wrap_up": True, "wrap_up_exhausted": False,
+            "files_saved": 1,
+        })
+        self.assertEqual(set(counts["q2"].values()), {None})
+
     def test_not_measured_is_kept_apart_from_zero_and_out_of_every_mean(self):
         code, shown = self.run_tool(
             prompts=[BASELINE, self.new], questions="q1,q2,q3",
@@ -127,6 +154,16 @@ class RunPromptsTest(unittest.TestCase):
         self.assertIn("not measured", rows["q2"])
         self.assertTrue(rows["q1"].endswith("0.0000"))
 
+    def test_a_run_the_model_never_answered_is_not_measured_and_stops_the_session(self):
+        code, shown = self.run_tool(
+            prompts=[BASELINE, self.new], questions="q1", scores={"*": {"q1": 0.0, "silent": True}},
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertEqual(summary["scores"], {"system_baseline": {"q1": None}, "new": {"q1": None}})
+        self.assertIn("never answered on q1", shown)
+        self.assertFalse((self.out / "new" / "run").exists())
+
     def test_check_runs_the_kit_up_to_the_agent_and_never_starts_it(self):
         kit = """
 import pathlib, sys
@@ -134,6 +171,8 @@ class ImageNotBuilt(Exception): pass
 def task_image(folder):
     if folder == "q2": raise ImageNotBuilt("text from the question")
     return "image-" + folder
+def task_resources(folder): return 2, 4096
+def default_trials(folders): return len(folders)
 def run_attempts(*a): pathlib.Path("STARTED").touch()
 def main(argv):
     ids = argv[argv.index("--tasks") + 1].split(",")

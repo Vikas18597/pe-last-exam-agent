@@ -10,6 +10,8 @@ Give names, addresses and folders as parameters or as a JSON object in
 -SettingsFile, which must be outside git. -DryRun prints the steps and contacts nothing.
 -ScoresOnly brings back summary.json alone and leaves answers and logs on the VM.
 -CheckOnly does every step, builds the images and stops before the agent starts, so it spends no attempt.
+With the adapter, every session (-CheckOnly too) first asks the model one invented question, using the
+entry's own request settings, and stops if there is no answer.
 .EXAMPLE
 pwsh tools/vm_run.ps1 -SettingsFile D:\private\vm.json -Prompts new.txt -Questions id1,id2 -OutDir D:\runs\1
 #>
@@ -137,6 +139,26 @@ sys.exit("a container cannot reach the adapter")
 EOF
 docker run --rm -i --add-host host.docker.internal:host-gateway python:3.12-slim python3 - < $work/probe.py
 "@
+# The entry's own request, so a setting that the adapter or the model refuses is found before a run is spent.
+$askModel = @"
+cat > $work/ask.py <<'EOF'
+import json, os, sys, urllib.error, urllib.request
+sys.path.insert(0, "/repo")
+from harness.model_rules import build_request
+tool = {"type": "function", "function": {"name": "add", "description": "Adds two numbers", "parameters": {
+    "type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}}}
+body = build_request("$($Model -replace '^openai-compatible/')", [
+    {"role": "system", "content": "You are a calculator."}, {"role": "user", "content": "Add 2 and 3."}], [tool], effort="high")
+request = urllib.request.Request("http://host.docker.internal:$port/v1/chat/completions", json.dumps(body).encode(), {
+    "Content-Type": "application/json", "Authorization": "Bearer " + os.environ["MODEL_API_KEY"].strip("'\"")})
+try:
+    json.load(urllib.request.urlopen(request, timeout=300))["choices"][0]
+except urllib.error.HTTPError as error:
+    sys.exit(f"the model link refused a test question: {error.read().decode()[:400]}")
+print("check: the model answered a test question, reply limit", body["max_completion_tokens"])
+EOF
+docker run --rm -i --add-host host.docker.internal:host-gateway --env-file $work/key.env -v $work/repo:/repo:ro python:3.12-slim python3 - < $work/ask.py
+"@
 $runner = "python3 $work/repo/tools/run_prompts.py $(($leaves | ForEach-Object { "$work/input/$_" }) -join ' ')" +
     " --kit $KitDir --questions $($Questions -join ',') --tasks-dir $TasksDir --model $Model --env-file $work/key.env" +
     " --trials $Trials --attempts $Attempts --out $work/out" +
@@ -216,11 +238,16 @@ mkdir -m 700 $work
             Invoke-Vm $openLink
         }
     }
-    Step "Copy the entry and prompts, then start detached on the VM: $runner" {
+    Step "Copy the entry and prompts to $work" {
         Copy-Vm $OutDir input "${SshTarget}:$work/"
+        Invoke-Vm "cd $work; git clone --quiet -c advice.detachedHead=false input/entry.bundle repo"
+    }
+    if (-not $google) {
+        Step 'Ask the model one invented question from a container, with the entry''s own request settings' { Invoke-Vm $askModel }
+    }
+    Step "Start detached on the VM: $runner" {
         Invoke-Vm @"
 cd $work
-git clone --quiet -c advice.detachedHead=false input/entry.bundle repo
 cat > run.sh <<'EOF'
 $runner
 echo `$? > exit.tmp; mv exit.tmp exit.code

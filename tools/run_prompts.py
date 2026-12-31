@@ -23,6 +23,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 KIT_PYTHON = ["uv", "run", "python"]
+ENTRY_NAME = "pe-last-exam-agent"  # submission.yaml's name; the kit names the harness log after it
 # The kit's own main program, stopped where it would hand the questions to the agent. Its reasons
 # stay out of the "check:" lines when an image fails, because they can quote the question's files.
 CHECK = """
@@ -33,10 +34,13 @@ def stop(agent, wanted, task_dirs, *rest, **more):
     try:
         for task in wanted:
             print("check: image ready,", run.task_image(task_dirs[task]), flush=True)
+            cpus, memory = run.task_resources(task_dirs[task])
+            print(f"check: {task} takes {cpus} CPUs and {memory} MB", flush=True)
     except run.ImageNotBuilt:
         sys.exit("a question's image does not build")
     if len(wanted) != len(task_dirs) or not wanted:
         sys.exit("a question cannot run")
+    print("check: the kit would run", run.default_trials([task_dirs[t] for t in wanted]), "at once", flush=True)
     print("check: ready, stopped before the agent starts on", *wanted, flush=True)
     sys.exit(0)
 run.run_attempts = stop
@@ -100,6 +104,35 @@ def read_scores(run: Path, questions: list[str]) -> dict[str, float | None]:
         tasks = []
     scores = {task["id"]: task["score"] for task in tasks if task["measured"] is True}
     return {question: scores.get(question) for question in questions}
+
+
+def count_run(run: Path, task: dict) -> dict[str, float | bool | None]:
+    """What one run did, as numbers only: the log also holds text about the question."""
+    trial = run / task["trial"] if task.get("trial") else None
+    log = trial / "agent" / f"{ENTRY_NAME}.txt" if trial else None
+    text = log.read_text(encoding="utf-8", errors="replace") if log and log.is_file() else None
+    files = trial / "deliverables" / "files" if trial else None
+
+    def lines(event: str) -> int | None:
+        return None if text is None else len(re.findall(rf"^harness: {event}", text, re.MULTILINE))
+
+    wrapped, exhausted = lines("wrap_up_started: reason="), lines("wrap_up_exhausted: ")
+    return {
+        "minutes": round(task["seconds"] / 60, 1) if task.get("seconds") is not None else None,
+        "turns": lines(r"turn \d+: in="),
+        "replies_cut": lines("output_limit_cut: case="),
+        "wrap_up": None if wrapped is None else wrapped > 0,
+        "wrap_up_exhausted": None if exhausted is None else exhausted > 0,
+        "files_saved": sum(path.is_file() for path in files.rglob("*")) if files and files.is_dir() else None,
+    }
+
+
+def read_counts(run: Path) -> dict[str, dict]:
+    try:
+        tasks = json.loads((run / "results.json").read_text(encoding="utf-8"))["tasks"]
+    except FileNotFoundError:
+        tasks = []
+    return {task["id"]: count_run(run, task) for task in tasks}
 
 
 def summarize(scores: dict[str, dict[str, float | None]], questions: list[str]) -> dict:
@@ -181,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
             *(["--model-base-url", a.model_base_url] if a.model_base_url else []),
         ]
     scores = {name: dict.fromkeys(a.questions) for name in prompts}
-    summary, ready = {}, []
+    summary, counts, ready = {}, {}, []
     for name, command in commands.items():
         if not a.check:
             print(f"{name}: cd {shlex.quote(str(a.kit))} && {shlex.join(command)}", flush=True)
@@ -192,8 +225,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{name}: the kit exited {code}", flush=True)
         ready.append(code == 0)
         scores[name] = read_scores(a.out / name / "run", a.questions)
-        summary = {"entry_commit": commit, "model": a.model, **summarize(scores, a.questions)}
+        counts[name] = read_counts(a.out / name / "run")
+        # The kit grades a run even when the model never answered; that 0 says nothing about the prompt.
+        silent = [q for q, count in counts[name].items() if count["turns"] == 0]
+        scores[name].update(dict.fromkeys(silent))
+        summary = {"entry_commit": commit, "model": a.model, **summarize(scores, a.questions), "counts": counts}
         (a.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        if silent:
+            print(f"{name}: the model never answered on {', '.join(silent)}; no further prompt is started", flush=True)
+            break
     if a.dry_run:
         return 0
     if a.check:

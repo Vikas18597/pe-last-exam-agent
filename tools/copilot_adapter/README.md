@@ -86,6 +86,8 @@ checkout and run `npm ci` in the copy. Then nothing changes in the checkout.
   messages, and the adapter refuses changed history with 400.
 - Copilot's own prompt, tools, memory and MCP servers are off. The adapter
   checks each outgoing request and refuses a mismatch.
+- The largest reply limit is 48,000 tokens. SDK 1.0.34 lowers a higher number,
+  so the adapter refuses that call, although Copilot lists 128,000.
 - If the reported model, effort or output limit differs from the request, or
   usage is not reported, the adapter stops until it is restarted.
 - When a limit is reached, the allowance is too low or extra usage is reported,
