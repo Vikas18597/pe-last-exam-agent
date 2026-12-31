@@ -6,7 +6,8 @@
 
 Each prompt gets NEW_DIR/<prompt>/entry (a private copy of this repo's current
 commit) and NEW_DIR/<prompt>/run (the kit's output, saved answers included).
-The kit does the retries and the grading.
+The kit does the retries and the grading. With --together every prompt runs at the
+same time; to try a prompt twice in one session, give a copy under another name.
 """
 
 from __future__ import annotations
@@ -17,8 +18,11 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -57,6 +61,9 @@ HOLDOUTS = {"roof-deck-design", "frame-extension-method"}
 GOOGLE, ADAPTER = "google-cloud/", "openai-compatible/"
 # The kit refuses a local address in the manifest; --model-base-url replaces this one.
 PLACEHOLDER = "https://local-adapter-placeholder.invalid/v1"
+MOST_AT_ONCE = 12  # each run takes two Docker networks, and the default address pool ran out at 14 runs
+LOW_MEMORY_MB = 3072
+POLL_SECONDS, RECORD_SECONDS, SETTLE_SECONDS = 10, 60, 60
 
 
 def git(repo: Path, *args: str) -> str:
@@ -106,6 +113,10 @@ def read_scores(run: Path, questions: list[str]) -> dict[str, float | None]:
     return {question: scores.get(question) for question in questions}
 
 
+def when(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
 def count_run(run: Path, task: dict) -> dict[str, float | bool | None]:
     """What one run did, as numbers only: the log also holds text about the question."""
     trial = run / task["trial"] if task.get("trial") else None
@@ -117,6 +128,12 @@ def count_run(run: Path, task: dict) -> dict[str, float | bool | None]:
         return None if text is None else len(re.findall(rf"^harness: {event}", text, re.MULTILINE))
 
     wrapped, exhausted = lines("wrap_up_started: reason="), lines("wrap_up_exhausted: ")
+    try:
+        result = json.loads((trial / "result.json").read_text(encoding="utf-8")) if trial else {}
+    except (OSError, ValueError):
+        result = {}
+    grading = result.get("verifier") or {}
+    start, end = (grading.get(key) for key in ("started_at", "finished_at"))
     return {
         "minutes": round(task["seconds"] / 60, 1) if task.get("seconds") is not None else None,
         "turns": lines(r"turn \d+: in="),
@@ -124,6 +141,8 @@ def count_run(run: Path, task: dict) -> dict[str, float | bool | None]:
         "wrap_up": None if wrapped is None else wrapped > 0,
         "wrap_up_exhausted": None if exhausted is None else exhausted > 0,
         "files_saved": sum(path.is_file() for path in files.rglob("*")) if files and files.is_dir() else None,
+        "grading_seconds": round((when(end) - when(start)).total_seconds(), 1) if start and end else None,
+        "error": (result.get("exception_info") or {}).get("exception_type"),
     }
 
 
@@ -154,6 +173,74 @@ def table(summary: dict, questions: list[str]) -> str:
     return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows)
 
 
+def free_memory_mb() -> int:
+    return int(re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.MULTILINE)[1]) // 1024
+
+
+def containers(out: Path) -> tuple[list[tuple[str, str, str]], int]:
+    """This session's solving containers, newest first, as (id, prompt, question), and the number of graders."""
+    label = '{{.Label "com.docker.compose.project.working_dir"}}'
+    shown = subprocess.run(
+        ["docker", "ps", "--format", "{{.ID}}|{{.Names}}|" + label], capture_output=True, text=True, timeout=30, check=True,
+    ).stdout
+    solving, graders = [], 0
+    for ident, name, folder in (line.split("|", 2) for line in shown.splitlines()):
+        if name.endswith("__env-main-1") and Path(folder).is_relative_to(out):
+            prompt, _, _, question = Path(folder).relative_to(out).parts[:4]  # <prompt>/run/tasks/<question>/environment
+            solving.append((ident, prompt, question))
+        graders += "__verifier__" in name and name.endswith("-main-1")
+    return solving, graders
+
+
+def run_together(commands: dict[str, list[str]], kit: Path, out: Path, finished, stopped: list[tuple[str, str]]) -> None:
+    """Runs every command at once and calls finished(name, exit code) as each ends.
+
+    Writes one line a minute to machine.jsonl. When memory runs low it stops the newest run only
+    and adds its (prompt, question) to stopped.
+    """
+    recorded = settled = 0.0
+    # Each kit gets its own session, so a stop signal reaches it once, from here: a second one would cut its cleanup short.
+    children: dict[str, subprocess.Popen] = {}
+    before = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        for name, command in commands.items():
+            children[name] = subprocess.Popen(command, cwd=kit, stdin=subprocess.DEVNULL, start_new_session=True)
+        waiting = dict(children)
+        while waiting:
+            for name in [name for name, child in waiting.items() if child.poll() is not None]:
+                finished(name, waiting.pop(name).returncode)
+            if not waiting:
+                break
+            now = time.monotonic()
+            try:
+                free = free_memory_mb()
+                low = free < LOW_MEMORY_MB and now >= settled
+                if low or now >= recorded:
+                    solving, graders = containers(out)
+                    row = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "free_mb": free,
+                           "load": round(os.getloadavg()[0], 2), "solving": len(solving), "grading": graders}
+                    with (out / "machine.jsonl").open("a", encoding="utf-8") as log:
+                        log.write(json.dumps(row) + "\n")
+                    recorded = now + RECORD_SECONDS
+                    if low and solving:
+                        ident, prompt, question = solving[0]
+                        stopped.append((prompt, question))
+                        print(f"LOW MEMORY, {free} MB free: stopping the newest run, {prompt} on {question}", flush=True)
+                        subprocess.run(["docker", "kill", ident], stdout=subprocess.DEVNULL, timeout=60, check=False)
+                        settled = now + SETTLE_SECONDS
+            except Exception as error:  # a failed look at the machine must never end the runs
+                print(f"the machine could not be checked: {type(error).__name__}", flush=True)
+            time.sleep(POLL_SECONDS)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for child in children.values():
+            if child.poll() is None:
+                child.terminate()
+        for child in children.values():
+            child.wait()
+        signal.signal(signal.SIGTERM, before)
+
+
 def read_args(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("prompts", nargs="+", type=Path, help="prompt files; the file name names the prompt")
@@ -163,7 +250,8 @@ def read_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--model", required=True, help="google-cloud/<id>, or the adapter's model")
     ap.add_argument("--model-base-url", help="the adapter's address, for example http://localhost:8765/v1")
     ap.add_argument("--env-file", required=True, type=Path, help="holds the key; only the kit reads it")
-    ap.add_argument("--trials", type=int, default=1, help="questions run at once")
+    ap.add_argument("--trials", type=int, default=1, help="questions run at once, for each prompt")
+    ap.add_argument("--together", action="store_true", help="build the images, then run all prompts at the same time")
     ap.add_argument("--attempts", type=int, default=1, help="the kit's runs per question on evaluator faults")
     ap.add_argument("--out", required=True, type=Path, help="a folder that does not exist yet")
     ap.add_argument("--allow-holdouts", action="store_true", help="only for the final entry's run")
@@ -186,6 +274,10 @@ def read_args(argv: list[str] | None) -> argparse.Namespace:
     names = [path.stem for path in a.prompts]
     if len(set(names)) != len(names) or not all(re.fullmatch(r"\w[\w.-]*", name) for name in names):
         ap.error("prompt file names must be different and use only letters, digits, dot, dash and underscore")
+    if a.together and a.trials < len(a.questions):
+        ap.error("--together starts every question at once, so --trials must be at least the number of questions")
+    if a.together and len(names) * len(a.questions) > MOST_AT_ONCE:
+        ap.error(f"--together can start {MOST_AT_ONCE} runs at most")
     for name in ("kit", "tasks_dir", "env_file", "out"):
         setattr(a, name, getattr(a, name).resolve())
     if not (a.kit / "eval" / "run.py").is_file():
@@ -203,42 +295,65 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit("a prompt file is empty")
     commit = git(REPO, "rev-parse", "HEAD")
     a.out.mkdir(parents=True)
-    commands = {}
+    commands, checks = {}, {}
     for name, data in prompts.items():
         entry = a.out / name / "entry"
         build_entry(entry, commit, data, a.model)
-        commands[name] = [
-            *KIT_PYTHON, *(["-c", CHECK] if a.check else ["eval/run.py"]), str(entry), "--tasks", ",".join(a.questions),
-            "--tasks-dir", str(a.tasks_dir), "--trials", str(a.trials), "--attempts", str(a.attempts),
-            "--env-file", str(a.env_file), "--out", str(a.out / name / "run"),
-            *(["--model-base-url", a.model_base_url] if a.model_base_url else []),
-        ]
+        for made, start, out in ((commands, ["eval/run.py"], "run"), (checks, ["-c", CHECK], "check")):
+            made[name] = [
+                *KIT_PYTHON, *start, str(entry), "--tasks", ",".join(a.questions),
+                "--tasks-dir", str(a.tasks_dir), "--trials", str(a.trials), "--attempts", str(a.attempts),
+                "--env-file", str(a.env_file), "--out", str(a.out / name / out),
+                *(["--model-base-url", a.model_base_url] if a.model_base_url else []),
+            ]
     scores = {name: dict.fromkeys(a.questions) for name in prompts}
-    summary, counts, ready = {}, {}, []
-    for name, command in commands.items():
-        if not a.check:
-            print(f"{name}: cd {shlex.quote(str(a.kit))} && {shlex.join(command)}", flush=True)
-        if a.dry_run:
-            continue
+    counts: dict[str, dict] = {}
+    stopped: list[tuple[str, str]] = []
+
+    def save() -> None:
+        for name, question in stopped:
+            scores[name][question] = None
+        summary = {"entry_commit": commit, "model": a.model, **summarize(scores, a.questions), "counts": counts}
+        if a.together:
+            summary["stopped_low_memory"] = [f"{name}/{question}" for name, question in stopped]
+        (a.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    def finished(name: str, code: int) -> bool:
+        """Saves what this prompt scored; False when the model never answered one of its runs."""
         # The kit also exits 1 when only its artifact check complains, so results.json decides.
-        code = subprocess.run(command, cwd=a.kit, stdin=subprocess.DEVNULL, check=False).returncode
         print(f"{name}: the kit exited {code}", flush=True)
-        ready.append(code == 0)
         scores[name] = read_scores(a.out / name / "run", a.questions)
         counts[name] = read_counts(a.out / name / "run")
         # The kit grades a run even when the model never answered; that 0 says nothing about the prompt.
         silent = [q for q, count in counts[name].items() if count["turns"] == 0]
         scores[name].update(dict.fromkeys(silent))
-        summary = {"entry_commit": commit, "model": a.model, **summarize(scores, a.questions), "counts": counts}
-        (a.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        save()
         if silent:
-            print(f"{name}: the model never answered on {', '.join(silent)}; no further prompt is started", flush=True)
-            break
+            print(f"{name}: the model never answered on {', '.join(silent)}{'' if a.together else '; no further prompt is started'}", flush=True)
+        return not silent
+
+    def ready() -> bool:
+        """Builds every image, one prompt after another, and stops short of the agent."""
+        codes = [subprocess.run(checks[name], cwd=a.kit, stdin=subprocess.DEVNULL, check=False).returncode for name in checks]
+        return not any(codes)
+
+    if a.check:
+        save()
+        return int(not ready())
+    for name, command in commands.items():
+        print(f"{name}: cd {shlex.quote(str(a.kit))} && {shlex.join(command)}", flush=True)
     if a.dry_run:
         return 0
-    if a.check:
-        return int(not all(ready))
-    print("\n" + table(summary, a.questions))
+    if a.together:
+        save()
+        if not ready():
+            sys.exit("not ready, so no run was started")
+        run_together(commands, a.kit, a.out, finished, stopped)
+    else:
+        for name, command in commands.items():
+            if not finished(name, subprocess.run(command, cwd=a.kit, stdin=subprocess.DEVNULL, check=False).returncode):
+                break
+    print("\n" + table({"scores": scores, **summarize(scores, a.questions)}, a.questions))
     return int(any(value is None for row in scores.values() for value in row.values()))
 
 
