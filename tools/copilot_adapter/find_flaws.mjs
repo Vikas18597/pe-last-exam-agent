@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { text } from "node:stream/consumers";
 import { parseArgs } from "node:util";
 import { PRIVATE_SESSION_OPTIONS, makePrivateHome, privateClientOptions, removeLeftoverHomes } from "./private_runtime.mjs";
 
@@ -17,6 +18,14 @@ function readRun(folder, index) {
     .map((name) => ({ name: `run ${index + 1} (${basename(resolve(folder))}) ${name}`, text: readFileSync(join(folder, name), "utf8") }));
 }
 
+/** The same list as readRun gives, as JSON, so logs from another machine need no file here. */
+function readList(json) {
+  const files = JSON.parse(json);
+  if (!Array.isArray(files) || !files.length || files.some((file) => !file?.name || !file.text || typeof file.name !== "string" || typeof file.text !== "string"))
+    fail("standard input must be a JSON list of {name, text}");
+  return files.map(({ name, text }) => ({ name, text }));
+}
+
 /** Small files stay whole. Long ones share the room that is left and keep their start and end. */
 function shorten(files, room) {
   if (room < files.length * 1000) fail("too many runs for this model; pass fewer");
@@ -29,15 +38,15 @@ function shorten(files, room) {
   }).map((file) => file.name);
 }
 
-export async function main(argv, loadSdk = () => import("@github/copilot-sdk")) {
+export async function main(argv, loadSdk = () => import("@github/copilot-sdk"), input = process.stdin) {
   let dirs, client, problem, usage = [];
   try {
     const { values, positionals: runs } = parseArgs({ args: argv, allowPositionals: true, options: {
-      prompt: { type: "string" }, out: { type: "string" }, model: { type: "string", default: "gpt-6.3-astra" } } });
-    if (!values.prompt || !values.out || !runs.length) fail("usage: find_flaws.mjs --prompt FILE --out NEW_FILE [--model ID] RUN_FOLDER ...");
+      prompt: { type: "string" }, out: { type: "string" }, model: { type: "string", default: "gpt-6.3-astra" }, stdin: { type: "boolean" } } });
+    if (!values.prompt || !values.out || !runs.length === !values.stdin) fail("usage: find_flaws.mjs --prompt FILE --out NEW_FILE [--model ID] (RUN_FOLDER ... | --stdin)");
     if (existsSync(values.out) || !existsSync(dirname(values.out))) fail("--out must be a new file in an existing folder");
     const prompt = readFileSync(values.prompt, "utf8");
-    const files = runs.flatMap(readRun);
+    const files = values.stdin ? readList(await text(input)) : runs.flatMap(readRun);
     const sdk = await loadSdk();
     removeLeftoverHomes();
     dirs = makePrivateHome();
@@ -64,7 +73,7 @@ export async function main(argv, loadSdk = () => import("@github/copilot-sdk")) 
     if (!model.startsWith(values.model)) fail(`asked for ${values.model}, but the model that answered was: ${model}`);
     const total = (field) => usage.reduce((sum, call) => sum + (call[field] ?? 0), 0);
     writeFileSync(values.out, `Model asked: ${values.model}. Model that answered: ${model}.\nShortened files: ${cut.join(", ") || "none"}.\n\n${reply}\n`, { flag: "wx", mode: 0o600 });
-    console.log(`${values.out}\nmodel: ${model}\ntokens: ${total("inputTokens")} in, ${total("outputTokens")} out`);
+    console.log(`${values.out}\nmodel: ${model}\ntokens: ${total("inputTokens")} in, ${total("outputTokens")} out\ncredits: ${usage.every((call) => call.copilotUsage?.totalNanoAiu >= 0) ? usage.reduce((sum, call) => sum + call.copilotUsage.totalNanoAiu, 0) / 1e9 : "unknown"}`);
     return 0;
   } catch (error) {
     console.error(`error: ${error.safe ? error.message : problem ?? `unexpected failure (${error.code ?? error.name})`}`);

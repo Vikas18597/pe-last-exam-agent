@@ -1028,7 +1028,7 @@ test("judge: absent or altered native schemas never reach the provider", fakeOnl
 });
 
 /** Runs find_flaws.mjs on an invented run; `reply` plays the model. */
-async function askForFlaws(t, reply, { log = "LOGTEXT", window = 1_000_000, args = [], result = true, served = "gpt-6.3-astra-seen" } = {}) {
+async function askForFlaws(t, reply, { log = "LOGTEXT", window = 1_000_000, args = [], result = true, served = "gpt-6.3-astra-seen", piped } = {}) {
   const root = mkdtempSync(join(tmpdir(), "flaws-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const run = join(root, "toy__1");
@@ -1053,7 +1053,7 @@ async function askForFlaws(t, reply, { log = "LOGTEXT", window = 1_000_000, args
         return { sendAndWait: async ({ prompt }) => {
           seen.sent.push(prompt);
           const content = reply();
-          config.onEvent({ type: "assistant.usage", data: { responseModel: served, inputTokens: 7, outputTokens: 5 } });
+          config.onEvent({ type: "assistant.usage", data: { responseModel: served, inputTokens: 7, outputTokens: 5, copilotUsage: { totalNanoAiu: 2.5e9 } } });
           return { data: { content } };
         } };
       }
@@ -1061,7 +1061,7 @@ async function askForFlaws(t, reply, { log = "LOGTEXT", window = 1_000_000, args
   };
   for (const name of ["log", "error"]) t.mock.method(console, name, (text) => { seen.printed += `${text}\n`; });
   seen.out = join(root, "flaws.md");
-  seen.code = await findFlaws(["--prompt", join(root, "prompt.txt"), "--out", seen.out, ...args, run], async () => sdk);
+  seen.code = await findFlaws(["--prompt", join(root, "prompt.txt"), "--out", seen.out, ...args, ...(piped === undefined ? [run] : ["--stdin"])], async () => sdk, [piped]);
   t.mock.restoreAll();
   seen.written = existsSync(seen.out) ? readFileSync(seen.out, "utf8") : null;
   return seen;
@@ -1070,7 +1070,7 @@ async function askForFlaws(t, reply, { log = "LOGTEXT", window = 1_000_000, args
 test("flaws: one call without tools; the answer goes only to the output file", async (t) => {
   const seen = await askForFlaws(t, () => "FLAWTEXT");
   assert.equal(seen.code, 0, seen.printed);
-  assert.equal(seen.printed, `${seen.out}\nmodel: gpt-6.3-astra-seen\ntokens: 7 in, 5 out\n`);
+  assert.equal(seen.printed, `${seen.out}\nmodel: gpt-6.3-astra-seen\ntokens: 7 in, 5 out\ncredits: 2.5\n`);
   assert.match(seen.written, /answered: gpt-6\.3-astra-seen\.\nShortened files: none\.\n\nFLAWTEXT/);
   assert.equal(seen.sent.length, 1);
   for (const text of ["PROMPTTEXT", "RESULTTEXT", "LOGTEXT", "TRAJECTORYTEXT", "GRADETEXT"]) assert.ok(seen.sent[0].includes(text), text);
@@ -1094,6 +1094,17 @@ test("flaws: a failed call prints no log text, writes nothing and deletes the te
   assert.doesNotMatch(seen.printed, /LOGTEXT/);
   assert.equal(seen.written, null);
   assert.equal(existsSync(seen.home), false);
+});
+
+test("flaws: --stdin sends only the piped files, and a bad list is refused without printing it", async (t) => {
+  const seen = await askForFlaws(t, () => "FLAWTEXT", { piped: JSON.stringify([{ name: "run A", text: "PIPEDTEXT" }]) });
+  assert.equal(seen.code, 0, seen.printed);
+  assert.match(seen.sent[0], /PROMPTTEXT\n\n===== run A =====\nPIPEDTEXT$/);
+  for (const piped of ["SECRETLOG, not JSON", "[]", '[{"name":"SECRETLOG"}]']) {
+    const bad = await askForFlaws(t, () => "FLAWTEXT", { piped });
+    assert.deepEqual([bad.code, bad.sent.length, bad.written], [1, 0, null]);
+    assert.doesNotMatch(bad.printed, /SECRETLOG/);
+  }
 });
 
 test("flaws: an answer from another model is refused", async (t) => {
