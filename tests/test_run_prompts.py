@@ -127,6 +127,30 @@ class RunPromptsTest(unittest.TestCase):
         self.assertIn("not measured", rows["q2"])
         self.assertTrue(rows["q1"].endswith("0.0000"))
 
+    def test_check_runs_the_kit_up_to_the_agent_and_never_starts_it(self):
+        kit = """
+import pathlib, sys
+class ImageNotBuilt(Exception): pass
+def task_image(folder):
+    if folder == "q2": raise ImageNotBuilt("text from the question")
+    return "image-" + folder
+def run_attempts(*a): pathlib.Path("STARTED").touch()
+def main(argv):
+    ids = argv[argv.index("--tasks") + 1].split(",")
+    if "unknown" in ids: sys.exit("dev tasks: unknown")
+    run_attempts({}, ids, {q: q for q in ids}, None)
+    return 0
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
+"""
+        (self.root / "kit" / "eval" / "run.py").write_text(kit)
+        for number, (questions, expected) in enumerate({"q1": 0, "q2": 1, "unknown": 1}.items()):
+            self.out = self.root / f"check{number}"
+            with self.subTest(questions):
+                self.assertEqual(self.run_tool("--check", questions=questions)[0], expected)
+                self.assertFalse((self.root / "kit" / "STARTED").exists())
+                summary = json.loads((self.out / "summary.json").read_text())
+                self.assertEqual(summary["scores"]["new"], {questions: None})
+
     def test_refuses_holdouts_unless_allowed(self):
         for question in ("roof-deck-design", "frame-extension-method"):
             code, shown = self.run_tool("--dry-run", questions=f"q1,{question}")

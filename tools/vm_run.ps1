@@ -8,6 +8,8 @@ results back and always deallocates the VM. If this PC loses power, nothing here
 can switch the VM off: do it by hand.
 Give names, addresses and folders as parameters or as a JSON object in
 -SettingsFile, which must be outside git. -DryRun prints the steps and contacts nothing.
+-ScoresOnly brings back summary.json alone and leaves answers and logs on the VM.
+-CheckOnly does every step, builds the images and stops before the agent starts, so it spends no attempt.
 .EXAMPLE
 pwsh tools/vm_run.ps1 -SettingsFile D:\private\vm.json -Prompts new.txt -Questions id1,id2 -OutDir D:\runs\1
 #>
@@ -22,7 +24,7 @@ param(
     [string]$Model = 'claude-opus-5.5',
     [string[]]$Prompts, [string[]]$Questions, [string]$OutDir,
     [int]$Trials = 1, [int]$Attempts = 1, [double]$MaxHours = 12,
-    [switch]$AllowHoldouts, [switch]$DryRun
+    [switch]$AllowHoldouts, [switch]$ScoresOnly, [switch]$CheckOnly, [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -138,7 +140,8 @@ docker run --rm -i --add-host host.docker.internal:host-gateway python:3.12-slim
 $runner = "python3 $work/repo/tools/run_prompts.py $(($leaves | ForEach-Object { "$work/input/$_" }) -join ' ')" +
     " --kit $KitDir --questions $($Questions -join ',') --tasks-dir $TasksDir --model $Model --env-file $work/key.env" +
     " --trials $Trials --attempts $Attempts --out $work/out" +
-    ($google ? '' : " --model-base-url http://localhost:$port/v1") + ($AllowHoldouts ? ' --allow-holdouts' : '')
+    ($google ? '' : " --model-base-url http://localhost:$port/v1") + ($AllowHoldouts ? ' --allow-holdouts' : '') +
+    ($CheckOnly ? ' --check' : '')
 
 $adapter = $tunnel = $null
 $vmTouched = $keySent = $finished = $false
@@ -169,8 +172,13 @@ try {
         Invoke-Vm @"
 for i in `$(seq 30); do docker info > /dev/null 2>&1 && break; sleep 2; done
 docker info > /dev/null
-test -d $TasksDir
+command -v uv > /dev/null || { echo 'uv is not installed' >&2; exit 1; }
+for q in $($Questions -join ' '); do test -d $TasksDir/`$q || { echo "no question folder `$q" >&2; exit 1; }; done
+if [ ! -e $KitDir ]; then git clone --quiet https://github.com/google-research/ple $KitDir; git -C $KitDir checkout --quiet 40357c9; fi
 case `$(git -C $KitDir rev-parse HEAD) in 40357c9*) ;; *) echo 'the kit is not at 40357c9' >&2; exit 1 ;; esac
+test -z "`$(git -C $KitDir status --porcelain --untracked-files=no)" || { echo 'the kit has local changes' >&2; exit 1; }
+# Docker keeps file modes, and the containers do not run as the owner of these files.
+chmod -R go+rX $KitDir $($Questions.ForEach({ "$TasksDir/$_" }) -join ' ')
 mkdir -p $RemoteRoot
 mkdir -m 700 $work
 "@
@@ -235,7 +243,19 @@ echo `$! > run.pid
             $script:runCode = $state -match '^\d+$' ? [int]$state : 1
         }
     }
-    Step "Copy the results to $OutDir\results.tgz and unpack them" {
+    if ($CheckOnly) {
+        # Only our own lines and error type names: the rest of the log can hold text from the question.
+        Step 'Show what the check found, and the free disk' {
+            Invoke-Vm "grep -E '^check:|^run_prompts.py: error:' $work/run.log || true; grep -oE '^[A-Za-z_.]+(Error|Exception|Expired)' $work/run.log | sort -u || true; df -h --output=avail,pcent /"
+        }
+    }
+    Step ($ScoresOnly ? "Copy only summary.json to $OutDir; everything else stays on the VM in $work" : "Copy the results to $OutDir\results.tgz and unpack them") {
+        if ($ScoresOnly) {
+            if (-not $finished) { throw "the run was not finished after $MaxHours hours; what there is stays on the VM in $work" }
+            Copy-Vm $OutDir "${SshTarget}:$work/out/summary.json" .
+            Get-Content -Raw (Join-Path $OutDir 'summary.json') | Write-Host
+            return
+        }
         Invoke-Vm "cd $work; tail -n 25 run.log; mkdir -p out; tar czf results.tgz out run.log || test `$? -eq 1 # 1: a file changed while being read"
         Copy-Vm $OutDir "${SshTarget}:$work/results.tgz" .
         Push-Location $OutDir
@@ -275,5 +295,5 @@ echo `$! > run.pid
     $env:AZURE_CONFIG_DIR = $oldProfile
 }
 if ($problems) { exit 2 }
-Write-Host ($DryRun ? 'Dry run: nothing was contacted.' : "Done. Results: $OutDir (run exit code $runCode; 1 means something was not measured)")
+Write-Host ($DryRun ? 'Dry run: nothing was contacted.' : "Done. Results: $OutDir (run exit code $runCode; 1 means $($CheckOnly ? 'not ready' : 'something was not measured'))")
 exit $runCode
