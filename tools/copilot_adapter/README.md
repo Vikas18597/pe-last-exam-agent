@@ -126,6 +126,8 @@ shapes offline and through the real SDK with scripted replies. Two things are
 to `gpt-6.3-astra` (`--model` changes it) and writes the flaws to `NEW_FILE`. A
 run folder is the kit's `jobs/dev/<task>__<id>/`. **Real logs need the repo
 owner's approval first.** Keep the output out of git: it may still name task details.
+With `--stdin` instead of run folders it reads a JSON list of `{name, text}` from
+standard input, so logs piped from a VM are not saved as files on this PC.
 
 ## Is anything stored?
 
