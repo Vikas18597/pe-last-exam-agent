@@ -8,6 +8,7 @@ results back and always deallocates the VM. If this PC loses power, nothing here
 can switch the VM off: do it by hand.
 Give names, addresses and folders as parameters or as a JSON object in
 -SettingsFile, which must be outside git. -DryRun prints the steps and contacts nothing.
+-ScoresOnly brings back summary.json alone and leaves answers and logs on the VM.
 .EXAMPLE
 pwsh tools/vm_run.ps1 -SettingsFile D:\private\vm.json -Prompts new.txt -Questions id1,id2 -OutDir D:\runs\1
 #>
@@ -22,7 +23,7 @@ param(
     [string]$Model = 'claude-opus-5.5',
     [string[]]$Prompts, [string[]]$Questions, [string]$OutDir,
     [int]$Trials = 1, [int]$Attempts = 1, [double]$MaxHours = 12,
-    [switch]$AllowHoldouts, [switch]$DryRun
+    [switch]$AllowHoldouts, [switch]$ScoresOnly, [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -235,7 +236,13 @@ echo `$! > run.pid
             $script:runCode = $state -match '^\d+$' ? [int]$state : 1
         }
     }
-    Step "Copy the results to $OutDir\results.tgz and unpack them" {
+    Step ($ScoresOnly ? "Copy only summary.json to $OutDir; everything else stays on the VM in $work" : "Copy the results to $OutDir\results.tgz and unpack them") {
+        if ($ScoresOnly) {
+            if (-not $finished) { throw "the run was not finished after $MaxHours hours; what there is stays on the VM in $work" }
+            Copy-Vm $OutDir "${SshTarget}:$work/out/summary.json" .
+            Get-Content -Raw (Join-Path $OutDir 'summary.json') | Write-Host
+            return
+        }
         Invoke-Vm "cd $work; tail -n 25 run.log; mkdir -p out; tar czf results.tgz out run.log || test `$? -eq 1 # 1: a file changed while being read"
         Copy-Vm $OutDir "${SshTarget}:$work/results.tgz" .
         Push-Location $OutDir
