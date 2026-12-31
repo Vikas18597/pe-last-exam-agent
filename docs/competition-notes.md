@@ -1,7 +1,7 @@
 # Competition notes - Physical-Engineering's Last Exam (PLE)
 
 What we need to run and submit the entry, with sources. Most sources were
-read between 27 Nov and 23 Dec 2026, with the upstream `ple` repo at
+read between 27 Nov and 31 Dec 2026, with the upstream `ple` repo at
 revision [`40357c9`][ple-pin] unless marked older. **If a source changes,
 the source wins.** The [Kaggle page][k-overview] and [official rules][k-rules]
 govern if they differ from the upstream repo. Older fuller notes are in
@@ -61,8 +61,10 @@ One **Kaggle Writeup** and one **GitHub commit**
   competition rules ([pinned `docs/artifacts.md`][ple-artifacts-pin]).
 - A **private** repo must install the
   [ple-submission GitHub App](https://github.com/apps/ple-submission/installations/new)
-  and be made public when the competition closes ([Submission
-  Requirements][k-overview]). It is installed for this repo.
+  and stay private, shared with that app, until the deadline (5 Jan 2027,
+  23:59 UTC), then be made public right after ([Submission
+  Requirements][k-overview]; Addison Howard, Kaggle staff, FAQ
+  [771070][f771070], read 31 Dec). It is installed for this repo.
 - If dev scores came from a non-frontier local judge, the writeup must
   name the actual `JUDGE_MODEL` ([Submission Requirements][k-overview]).
   For local judge selection and defaults, see §9.
@@ -109,6 +111,10 @@ From the [Evaluation][k-overview] tab unless noted:
   separate, with its own resources (3 Dec;
   [pinned `kit/README.md`][ple-kit-pin]; §9). A task with no `done` or
   `error` frame scores 0.
+- **Token cap**: at most 100 million total tokens per task, input plus
+  output (FAQ [771070][f771070], read 31 Dec). **Open:** a participant
+  counted cached re-reads towards it; staff had neither confirmed nor
+  corrected that in what we read.
 - **Grading**: verification scripts for numbers, CAD/IFC geometry and
   constraints. An LLM judge (Claude Opus 5.5) for open-ended work. Each
   task scores 0.0-1.0.
@@ -138,13 +144,16 @@ and how cache writes and retries are costed ([759266][f759266]).
 The submission's `model_api` must name one of **12** `google-cloud/<id>`
 models ([pinned `docs/models.md`][ple-models-pin], 22 Dec 2026). Gemini 4
 Carbon, Neon and Hydrogen were added after launch, and
-`google-cloud/gemini-helium` on 22 Dec.
-Not every model on the research leaderboard is
-an eligible final model.
+`google-cloud/gemini-helium` on 22 Dec. Not every model on the research
+leaderboard is an eligible final model. The official kit accepts Helium
+(FAQ [771070][f771070], read 31 Dec). Staff said there that support for
+`google-cloud/claude-sonnet-5-6` and `google-cloud/claude-opus-5-6` is
+coming "shortly". On 31 Dec their ids were not in the kit: **they cannot
+be named as `model_api` until the kit's [`docs/models.md`][ple-models]
+lists them**, and they are not among the 12.
 
 Prices per million tokens, **fixed for the whole competition** (Addison
-Howard, forum [761530][f761530], 24 Nov 2026). The post predates Gemini
-Helium, so we have no fixed competition price for that model:
+Howard, forum [761530][f761530], posted 24 Nov 2026, read again 31 Dec):
 
 | `model_api` | Input | Output | Cached input |
 |---|---:|---:|---:|
@@ -152,11 +161,13 @@ Helium, so we have no fixed competition price for that model:
 | `google-cloud/gemini-4-neon` | $3.00 | $15.00 | $0.15 |
 | `google-cloud/gemini-4-hydrogen` | $1.50 | $7.50 | $0.075 |
 | `google-cloud/gemini-4-argon` | $4.00 | $20.00 | $0.20 |
-| `google-cloud/gemini-helium` | not published | not published | not published |
+| `google-cloud/gemini-helium` | $1.50 | $7.50 | $0.075 |
 | `google-cloud/gemini-3.8-flash` | $1.50 | $7.50 | $0.15 |
 | `google-cloud/gemini-3.1-pro-preview` | $2.00 ($4.00 over 200K) | $12.00 ($18.00) | $0.20 ($0.40) |
 | `google-cloud/gemma-4-26b` | $0.15 | $0.60 | $0.015 |
 | `google-cloud/claude-opus-5-5` | $4.00 | $20.00 | $0.20 |
+| `google-cloud/claude-sonnet-5-6` (not in the kit yet) | $2.00 | $10.00 | $0.10 |
+| `google-cloud/claude-opus-5-6` (not in the kit yet) | $4.00 | $20.00 | $0.20 |
 | `google-cloud/gpt-oss-120b` | $0.09 | $0.36 | n/a |
 | `google-cloud/glm-5.2` | $1.40 | $4.40 | $0.14 |
 | `google-cloud/llama-4-maverick` | $0.35 | $1.15 | n/a |
@@ -373,13 +384,17 @@ From [`docs/models.md`][ple-models] and [`eval/README.md`][ple-eval]:
 - Making artifacts on a cheaper model and then switching `model_api` is
   accepted. Document both models in the writeup, and make sure the harness
   speaks the target model's API format (Addison Howard, [761330][f761330],
-  24 Nov). Older kit wording on artifact and model consistency predates
-  this ruling (3 Dec) and was removed upstream on 22 Dec. Keep the real provenance of every artifact and never
-  relabel outputs as coming from another model.
-- A personal subscription may serve the listed model. Entrants are asked
-  to turn off provider training and data-sharing toggles (Arijit Ray,
-  [757453][f757453], 19 Nov). The ruling is about personal subscriptions
-  only. Do not cite it as cover for our Copilot practice runs.
+  24 Nov; FAQ [771070][f771070], read 31 Dec). Older kit wording on
+  artifact and model consistency predates this ruling (3 Dec) and was
+  removed upstream on 22 Dec. Keep the real provenance of every artifact and
+  never relabel outputs as coming from another model.
+- Not all 29 dev tasks must be run again after small late edits. The
+  writeup must say which commit made which answers (FAQ [771070][f771070],
+  read 31 Dec).
+- Practice runs may use a personal API key or subscription only with
+  provider training and data-sharing turned off (Arijit Ray,
+  [757453][f757453], 19 Nov, on subscriptions; FAQ [771070][f771070], read
+  31 Dec). Do not cite either as cover for our Copilot practice runs.
 - In the same thread Arijit Ray also wrote that artifact generation "can
   only be run using the listed models" ([757453][f757453]). The later staff
   ruling ([761330][f761330]) and the Evaluation tab allow other models, so
@@ -454,3 +469,4 @@ account settings, spend or publish for him.
 [f761330]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/761330
 [f761530]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/761530
 [f762002]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/762002
+[f771070]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/discussion/771070
