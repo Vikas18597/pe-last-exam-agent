@@ -29,7 +29,10 @@ known = json.loads(pathlib.Path("scores.json").read_text())
 scores = known.get(prompt.strip(), known["*"])
 out.mkdir(parents=True)
 (out / "argv.json").write_text(json.dumps(args))
-tasks = [{"id": q, "score": scores[q] or 0.0, "measured": scores[q] is not None}
+if scores.get("silent"):
+    (out / "agent").mkdir()
+    (out / "agent" / "pe-last-exam-agent.txt").write_text("harness: started")
+tasks = [{"id": q, "trial": "." if scores.get("silent") else "", "score": scores[q] or 0.0, "measured": scores[q] is not None}
          for q in args[args.index("--tasks") + 1].split(",")]
 (out / "results.json").write_text(json.dumps({"tasks": tasks}))
 sys.exit(1)
@@ -150,6 +153,16 @@ class RunPromptsTest(unittest.TestCase):
         rows = {line.split()[0]: line for line in shown.splitlines() if line.startswith("q")}
         self.assertIn("not measured", rows["q2"])
         self.assertTrue(rows["q1"].endswith("0.0000"))
+
+    def test_a_run_the_model_never_answered_is_not_measured_and_stops_the_session(self):
+        code, shown = self.run_tool(
+            prompts=[BASELINE, self.new], questions="q1", scores={"*": {"q1": 0.0, "silent": True}},
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertEqual(summary["scores"], {"system_baseline": {"q1": None}, "new": {"q1": None}})
+        self.assertIn("never answered on q1", shown)
+        self.assertFalse((self.out / "new" / "run").exists())
 
     def test_check_runs_the_kit_up_to_the_agent_and_never_starts_it(self):
         kit = """

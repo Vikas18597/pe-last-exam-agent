@@ -226,8 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         ready.append(code == 0)
         scores[name] = read_scores(a.out / name / "run", a.questions)
         counts[name] = read_counts(a.out / name / "run")
+        # The kit grades a run even when the model never answered; that 0 says nothing about the prompt.
+        silent = [q for q, count in counts[name].items() if count["turns"] == 0]
+        scores[name].update(dict.fromkeys(silent))
         summary = {"entry_commit": commit, "model": a.model, **summarize(scores, a.questions), "counts": counts}
         (a.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        if silent:
+            print(f"{name}: the model never answered on {', '.join(silent)}; no further prompt is started", flush=True)
+            break
     if a.dry_run:
         return 0
     if a.check:
