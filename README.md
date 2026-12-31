@@ -19,7 +19,7 @@ harness. The official evaluator in
 | `third_party/ple/` | Unchanged files from the official kit |
 | `prompts/` | Prompts to compare with `tools/run_prompts.py` |
 | `tools/run_prompts.py` | Runs a set of prompts through the official evaluator |
-| `tools/vm_run.ps1` | Does the same on a VM; `-ScoresOnly` brings back only the scores |
+| `tools/vm_run.ps1` | Does the same on a VM; `-ScoresOnly` brings back only the scores; `-CheckOnly` stops before the agent starts |
 | `tools/copilot_adapter/` | [Local model server](tools/copilot_adapter/README.md) backed by GitHub Copilot; not part of the entry |
 | `tests/` | Offline tests |
 | `docs/competition-notes.md` | [Rules, scoring, environment and open items](docs/competition-notes.md) |

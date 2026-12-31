@@ -23,6 +23,31 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 KIT_PYTHON = ["uv", "run", "python"]
+# The kit's own main program, stopped where it would hand the questions to the agent. Its reasons
+# stay out of the "check:" lines when an image fails, because they can quote the question's files.
+CHECK = """
+import pathlib, sys
+sys.path.insert(0, "eval")
+import run
+def stop(agent, wanted, task_dirs, *rest, **more):
+    try:
+        for task in wanted:
+            print("check: image ready,", run.task_image(task_dirs[task]), flush=True)
+    except run.ImageNotBuilt:
+        sys.exit("a question's image does not build")
+    if len(wanted) != len(task_dirs) or not wanted:
+        sys.exit("a question cannot run")
+    print("check: ready, stopped before the agent starts on", *wanted, flush=True)
+    sys.exit(0)
+run.run_attempts = stop
+try:
+    code = run.main(sys.argv[1:]) or "a question cannot run"
+except SystemExit as end:
+    code = end.code
+if code:
+    print("check: NOT READY,", str(code)[:400], flush=True)
+sys.exit(1 if code else 0)
+"""
 PROMPT, PIN, MANIFEST = "harness/prompts/system_baseline.txt", "harness/agent.py", "submission.yaml"
 HOLDOUTS = {"roof-deck-design", "frame-extension-method"}
 GOOGLE, ADAPTER = "google-cloud/", "openai-compatible/"
@@ -109,6 +134,7 @@ def read_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--attempts", type=int, default=1, help="the kit's runs per question on evaluator faults")
     ap.add_argument("--out", required=True, type=Path, help="a folder that does not exist yet")
     ap.add_argument("--allow-holdouts", action="store_true", help="only for the final entry's run")
+    ap.add_argument("--check", action="store_true", help="do all the kit does before the agent starts, then stop")
     ap.add_argument("--dry-run", action="store_true", help="build the copies and print the commands only")
     a = ap.parse_args(argv)
 
@@ -149,25 +175,29 @@ def main(argv: list[str] | None = None) -> int:
         entry = a.out / name / "entry"
         build_entry(entry, commit, data, a.model)
         commands[name] = [
-            *KIT_PYTHON, "eval/run.py", str(entry), "--tasks", ",".join(a.questions),
+            *KIT_PYTHON, *(["-c", CHECK] if a.check else ["eval/run.py"]), str(entry), "--tasks", ",".join(a.questions),
             "--tasks-dir", str(a.tasks_dir), "--trials", str(a.trials), "--attempts", str(a.attempts),
             "--env-file", str(a.env_file), "--out", str(a.out / name / "run"),
             *(["--model-base-url", a.model_base_url] if a.model_base_url else []),
         ]
     scores = {name: dict.fromkeys(a.questions) for name in prompts}
-    summary = {}
+    summary, ready = {}, []
     for name, command in commands.items():
-        print(f"{name}: cd {shlex.quote(str(a.kit))} && {shlex.join(command)}", flush=True)
+        if not a.check:
+            print(f"{name}: cd {shlex.quote(str(a.kit))} && {shlex.join(command)}", flush=True)
         if a.dry_run:
             continue
         # The kit also exits 1 when only its artifact check complains, so results.json decides.
         code = subprocess.run(command, cwd=a.kit, stdin=subprocess.DEVNULL, check=False).returncode
         print(f"{name}: the kit exited {code}", flush=True)
+        ready.append(code == 0)
         scores[name] = read_scores(a.out / name / "run", a.questions)
         summary = {"entry_commit": commit, "model": a.model, **summarize(scores, a.questions)}
         (a.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if a.dry_run:
         return 0
+    if a.check:
+        return int(not all(ready))
     print("\n" + table(summary, a.questions))
     return int(any(value is None for row in scores.values() for value in row.values()))
 
