@@ -17,6 +17,7 @@ harness. The official evaluator in
 | `submission.yaml`, `serve.py`, `requirements.txt` | The entry: model, start command, dependencies |
 | `harness/` | The agent |
 | `third_party/ple/` | Unchanged files from the official kit |
+| `prompts/` | Prompts to compare with `tools/run_prompts.py` |
 | `tools/run_prompts.py` | Runs a set of prompts through the official evaluator (arrives in a parallel PR) |
 | `tools/vm_run.ps1` | Does the same on a VM (arrives in a parallel PR) |
 | `tools/copilot_adapter/` | [Local model server](tools/copilot_adapter/README.md) backed by GitHub Copilot; not part of the entry |

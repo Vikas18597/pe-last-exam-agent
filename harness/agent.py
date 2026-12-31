@@ -334,6 +334,8 @@ class Agent:
                 f"hit={reply.usage.cache_hit_rate:.3f} "
                 f"tool_calls={len(reply.tool_calls)}"
             )
+            if (reply.content or "").strip():
+                await self.session.log(f"text of turn {self.turns}: {reply.content}")
 
             if reply.finish_reason == "length":
                 cuts += 1

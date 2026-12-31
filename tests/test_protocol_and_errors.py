@@ -84,6 +84,34 @@ class ProtocolAndErrorTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_visible_text_of_each_turn_is_logged_without_changing_the_run(self) -> None:
+        async def scenario() -> None:
+            final = "Done. " + "x" * 25_000
+            steps = [
+                make_tool_reply([("c1", "write_file", {"path": "a.txt", "content": "A"})], content="First I write A.\nThen B."),
+                make_tool_reply([("c2", "write_file", {"path": "b.txt", "content": "B"})]),
+                make_text_reply(final),
+            ]
+            client = ScriptedModelClient(steps)
+            server, url = await _run_server(make_handler(client, Settings()))
+            try:
+                ev = MockEvaluator()
+                result = await ev.run_task(url, "Write A and B")
+            finally:
+                server.close()
+                await server.wait_closed()
+            self.assertEqual((result["type"], result["final_message"]), ("done", final))
+            self.assertEqual(ev.files, {"/app/a.txt": b"A", "/app/b.txt": b"B"})
+            texts = [line for line in ev.logs if line.startswith("text of turn ")]
+            self.assertEqual(texts[0], "text of turn 1: First I write A.\nThen B.")
+            self.assertTrue(texts[1].startswith("text of turn 3: Done. x"))
+            self.assertEqual(len(texts), 2)
+            sent = client.requests[-1]["messages"]
+            self.assertEqual([m["role"] for m in sent], ["system", "user", "assistant", "tool", "assistant", "tool"])
+            self.assertEqual([sent[2], sent[4]], [steps[0].raw_message, steps[1].raw_message])
+
+        asyncio.run(scenario())
+
     def test_mcp_list_and_call_via_http_frame(self) -> None:
         async def scenario() -> None:
             rpc_requests: list[dict[str, Any]] = []
@@ -555,7 +583,9 @@ class OutputLimitRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 current["messages"][: len(previous["messages"])], previous["messages"]
             )
-        self.assertFalse(any("CUT" in line for line in ev.logs), ev.logs)
+        # Only the step-text line may show what the model wrote.
+        other = [line for line in ev.logs if not line.startswith("text of turn ")]
+        self.assertFalse(any("CUT" in line for line in other), other)
         return result, client, ev
 
     @staticmethod
