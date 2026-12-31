@@ -74,7 +74,7 @@ Two gate failures remain: `roof-deck-design`, where some strength checks failed 
 
 The file-checker run scored 0.578, not a change caused by the checker. The separate checker flagged a correct answer and missed a bad one, though it caught a planted error earlier. The judge picked the worse cooling answer all four times.
 
-**Repeat scores moved more than any tested gain.** Three Claude Opus 5.5 repeats with the same requested settings averaged 0.53, 0.59 and 0.67. The submitted agent uses none of these additions.
+**Repeat scores moved more than any tested gain.** Three Claude Opus 5.5 repeats with the same requested settings averaged 0.53, 0.59 and 0.67. We removed the code for both checkers, and the submitted agent uses none of these additions.
 
 ## 3. Does it hold on a second model?
 

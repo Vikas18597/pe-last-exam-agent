@@ -14,8 +14,7 @@ import re
 from typing import Any
 
 from harness import VENDOR_DIR  # noqa: F401
-from harness import cc_evg, d_evg
-from harness.config import DEFAULT_CC_EVG_VERIFIER_MAX_OUTPUT_TOKENS, Settings
+from harness.config import Settings
 from harness.context_elision import (
     ElisionState,
     elide_messages_in_place,
@@ -28,7 +27,6 @@ from harness.gate_bridge import (
 )
 from harness.model_client import ModelClient, ModelError, ModelReply, Usage
 from harness.model_rules import build_request, cache_mode_for
-from harness.snapshot import rollback_via_session, session_inputs_unchanged, snapshot_via_session
 from harness.tools import ToolRunner
 import taskbridge
 
@@ -152,7 +150,6 @@ class Agent:
         self.usage = Usage()
         self.turns = 0
         self.last_text = ""
-        self._repair_turns_used: int = 0
         self._episode_budget_sec: float | None = None
         self._time_pacing_noticed: bool = False
         self._last_turn_input_tokens: int = 0
@@ -215,66 +212,49 @@ class Agent:
             {"role": "user", "content": self.session.instruction},
         ]
         try:
-            input_snapshot = (
-                await self.gate_bridge.snapshot(self.session, strict=True)
-                if (self.settings.enable_d_evg or self.settings.enable_cc_evg)
-                else await self.gate_bridge.snapshot(self.session)
-            )
+            input_snapshot = await self.gate_bridge.snapshot(self.session)
 
             final = await self._work(messages)
 
             if not self.session.cancelled.is_set() and not self._in_wrap_up():
-                if self.settings.enable_d_evg:
-                    final = await self._run_d_evg(messages, input_snapshot, final)
+                gate_ok, findings, repair_prompt, meta = (
+                    await self.gate_bridge.inspect(
+                        self.session,
+                        input_snapshot,
+                        final,
+                        gate_turns_used=0,
+                    )
+                )
+                codes = sorted(
+                    {
+                        str(f).split(":", 1)[0].strip()
+                        for f in findings
+                        if str(f).strip()
+                    }
+                )
+                checked_count = len(meta.get("checked_files") or [])
+                if meta.get("gate_error"):
+                    error_type = str(meta["gate_error"]).split(":", 1)[0]
+                    await self.session.log(
+                        f"pre_exit_gate: gate_error={error_type}"
+                    )
+                elif meta.get("skipped"):
+                    await self.session.log(
+                        f"pre_exit_gate: skipped={meta['skipped']}"
+                    )
                 else:
-                    gate_ok, findings, repair_prompt, meta = (
-                        await self.gate_bridge.inspect(
-                            self.session,
-                            input_snapshot,
-                            final,
-                            gate_turns_used=0,
-                        )
+                    await self.session.log(
+                        f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
+                        f"findings={len(findings)} "
+                        f"codes={','.join(codes) or 'none'}"
                     )
-                    codes = sorted(
-                        {
-                            str(f).split(":", 1)[0].strip()
-                            for f in findings
-                            if str(f).strip()
-                        }
-                    )
-                    checked_count = len(meta.get("checked_files") or [])
-                    if meta.get("gate_error"):
-                        error_type = str(meta["gate_error"]).split(":", 1)[0]
-                        await self.session.log(
-                            f"pre_exit_gate: gate_error={error_type}"
-                        )
-                    elif meta.get("skipped"):
-                        await self.session.log(
-                            f"pre_exit_gate: skipped={meta['skipped']}"
-                        )
-                    else:
-                        await self.session.log(
-                            f"pre_exit_gate: ok={gate_ok} checked={checked_count} "
-                            f"findings={len(findings)} "
-                            f"codes={','.join(codes) or 'none'}"
-                        )
-                    if not gate_ok and repair_prompt:
-                        self._repair_turns_used += 1
-                        messages.append({"role": "user", "content": repair_prompt})
-                        final = await self._work(messages, require_final=True)
-
-                if (
-                    self.settings.enable_cc_evg
-                    and not self.session.cancelled.is_set()
-                ):
-                    final = await self._run_cc_evg(messages, input_snapshot, final)
+                if not gate_ok and repair_prompt:
+                    messages.append({"role": "user", "content": repair_prompt})
+                    final = await self._work(messages, require_final=True)
 
             return final or self.last_text
         except ModelError as exc:
             self.session.final_message = ""
-            if self.settings.enable_d_evg or self.settings.enable_cc_evg:
-                await self.session.log("harness failed: model_error")
-                raise ModelError(exc.status, "model_error") from None
             await self.session.log(f"harness failed: {exc}")
             raise
         except taskbridge.Cancelled:
@@ -288,506 +268,6 @@ class Agent:
                 f"cache_write={self.usage.cache_write_tokens} "
                 f"cache_hit_rate={self.usage.cache_hit_rate:.3f}"
             )
-
-    async def _run_d_evg(
-        self,
-        messages: list[dict[str, Any]],
-        input_snapshot: dict[str, Any] | None,
-        final: str,
-    ) -> str:
-        """Runs shared D-EVG with pre-repair snapshot, 1 bounded repair turn, and rollback."""
-        now = asyncio.get_running_loop().time()
-        left = self.session.time_left()
-        deadline = None if left is None else now + left - self.settings.wrap_up_sec
-        before = await self.gate_bridge.inspect_d_evg(
-            self.session, input_snapshot, final, deadline=deadline,
-        )
-        if before.get("gate_error"):
-            await self.session.log("d_evg: gate_error=inspection_failed rollback=false")
-            return final
-        if before.get("skipped"):
-            await self.session.log(
-                "d_evg: skipped=snapshot_unavailable rollback=false"
-            )
-            return final
-
-        findings = before["findings"]
-        repair_findings = before["repair_findings"]
-        checked_files = list(before.get("checked_files") or [])
-        codes = sorted(
-            {str(f).split(":", 1)[0].strip() for f in findings if str(f).strip()}
-        )
-        await self.session.log(
-            f"d_evg: ok={not findings} checked={len(checked_files)} "
-            f"findings={len(findings)} codes={','.join(codes) or 'none'}"
-        )
-        if (
-            not repair_findings
-            or self.session.cancelled.is_set()
-            or self._in_wrap_up()
-        ):
-            return final
-
-        roots = before["workspace_roots"]
-        try:
-            snap = await snapshot_via_session(
-                self.session, allowed_roots=roots, deadline=deadline,
-            )
-            if snap.get("ok") and not d_evg.captured_generation_matches(before, snap["files"]):
-                snap = {"ok": False}
-        except (taskbridge.Cancelled, asyncio.CancelledError):
-            raise
-        except Exception:
-            snap = {"ok": False}
-        if not snap.get("ok"):
-            await self.session.log(
-                "d_evg: reason=snapshot_unavailable "
-                "repair_skipped=true rollback=false"
-            )
-            return final
-        if (self.session.cancelled.is_set() or self._in_wrap_up()
-                or (deadline is not None and asyncio.get_running_loop().time() >= deadline)):
-            await self.session.log("d_evg: reason=repair_budget_unavailable repair_skipped=true")
-            return final
-
-        pre_repair_last_text = self.last_text
-        pre_repair_session_final = self.session.final_message
-
-        self._repair_turns_used += 1
-        repair_prompt = d_evg.build_d_evg_repair_prompt(repair_findings)
-        messages.append({"role": "user", "content": repair_prompt})
-
-        cancel_status = "unattempted_cancelled"
-
-        def mark_rollback_mutation():
-            nonlocal cancel_status
-            if self.session.cancelled.is_set():
-                raise taskbridge.Cancelled()
-            cancel_status = "interrupted_cancelled"
-
-        def mark_rollback_restored():
-            nonlocal cancel_status
-            cancel_status = "completed_unverified_cancelled"
-
-        try:
-            after_count = 0
-            repaired_final = final
-            try:
-                repaired_final = await self._work(
-                    messages, require_final=True, recover_cuts=False
-                )
-                generation = await self.gate_bridge._workspace_inventory(self.session, roots=roots)
-                after = await self.gate_bridge.inspect_d_evg(
-                    self.session, input_snapshot,
-                    "\n".join((final, repaired_final)),
-                )
-                after_count = after["total_findings"]
-                verdict = d_evg.compare_repair_outcome(before, after)
-                reason, accepted = verdict["reason"], verdict["accepted"]
-                if accepted and not await session_inputs_unchanged(self.session, snap, checked_files):
-                    reason, accepted = "pre_existing_input_changed", False
-                if accepted and generation != await self.gate_bridge._workspace_inventory(
-                    self.session, roots=roots,
-                ):
-                    reason, accepted = "verdict_generation_mismatch", False
-            except (taskbridge.Cancelled, asyncio.CancelledError):
-                raise
-            except Exception:
-                reason, accepted = "repair_error", False
-            if self.session.cancelled.is_set():
-                raise taskbridge.Cancelled()
-
-            outcome = (
-                f"d_evg: accepted={str(accepted).lower()} reason={reason} "
-                f"before={before['total_findings']} after={after_count}"
-            )
-            if not accepted:
-                rb = await rollback_via_session(
-                    self.session, snap, allowed_roots=roots,
-                    on_mutation=mark_rollback_mutation,
-                    on_restored=mark_rollback_restored,
-                )
-                self.last_text = pre_repair_last_text
-                self.session.final_message = pre_repair_session_final
-                await self.session.log(
-                    f"{outcome} rollback=true rollback_complete={rb['rollback_complete']} "
-                    f"restored={len(rb['restored_files'])} "
-                    f"deleted_new={len(rb['deleted_new_files'])} failures={len(rb['failures'])}"
-                )
-                return final
-
-            await self.session.log(f"{outcome} rollback=false")
-            return repaired_final
-        except (taskbridge.Cancelled, asyncio.CancelledError):
-            self.last_text = pre_repair_last_text
-            self.session.final_message = pre_repair_session_final
-            await self.session.log(f"d_evg: accepted=false rollback={cancel_status}")
-            raise
-
-    async def _run_cc_evg(
-        self,
-        messages: list[dict[str, Any]],
-        input_snapshot: dict[str, Any] | None,
-        final: str,
-    ) -> str:
-        """Runs shared Cold-Context Executable Verifier (CC-EVG) with <=1 shared repair budget."""
-        shadow = self.settings.cc_evg_shadow
-        if self._repair_turns_used >= 1 and not shadow:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="SKIPPED",
-                reason="repair_budget_exhausted",
-                shadow=False,
-                repair_skipped=True,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        now = asyncio.get_running_loop().time()
-        left = self.session.time_left()
-        deadline = None if left is None else now + left - self.settings.wrap_up_sec
-        verifier_deadline = None if deadline is None else deadline - cc_evg.SCRIPT_EXEC_RESERVE_S
-        if verifier_deadline is not None and verifier_deadline <= now:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="SKIPPED",
-                reason="repair_budget_unavailable",
-                shadow=shadow,
-                repair_skipped=True,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        cold_ctx = await self.gate_bridge.collect_cold_context(
-            self.session, deadline=verifier_deadline,
-        )
-        if not cold_ctx.get("ok"):
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="INCONCLUSIVE",
-                reason=str(cold_ctx.get("error") or "cold_context_unavailable"),
-                shadow=shadow,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        cold_messages = cc_evg.build_cold_verifier_messages(
-            self.session.instruction,
-            cold_ctx["inventory"],
-            cold_ctx["excerpts"],
-        )
-        cold_request = build_request(
-            model=self.settings.model,
-            effort=self.settings.cc_evg_verifier_effort,
-            messages=cold_messages,
-            tools=[],
-            max_output_tokens=DEFAULT_CC_EVG_VERIFIER_MAX_OUTPUT_TOKENS,
-        )
-        try:
-            if verifier_deadline is not None and asyncio.get_running_loop().time() >= verifier_deadline:
-                raise TimeoutError()
-            # Optional cold verification stays single-attempt and fails open to
-            # INCONCLUSIVE so transient errors never burn solver budget or drop final.
-            async with asyncio.timeout_at(verifier_deadline):
-                reply = await self._call_cancelable(
-                    cold_request, wrap_up=False, left=self.session.time_left()
-                )
-        except (taskbridge.Cancelled, asyncio.CancelledError):
-            raise
-        except asyncio.TimeoutError:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="INCONCLUSIVE",
-                reason="verifier_timeout",
-                shadow=shadow,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-        except ModelError:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="INCONCLUSIVE",
-                reason="verifier_model_error",
-                shadow=shadow,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        self.turns += 1
-        self.usage.add(reply.usage)
-        await self.session.usage(
-            self.settings.model,
-            reply.usage.input_tokens,
-            reply.usage.output_tokens,
-            reply.usage.cache_read_tokens,
-        )
-        if reply.tool_calls or reply.finish_reason != "stop":
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="INCONCLUSIVE",
-                reason="verifier_incomplete_output",
-                shadow=shadow,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        parsed = cc_evg.parse_verifier_response(reply.content)
-        if parsed["status"] != "READY":
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="INCONCLUSIVE",
-                reason=parsed["reason"],
-                shadow=shadow,
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        frozen_script: str = parsed["verification_script"]
-        frozen_checklist: list[dict[str, str]] = parsed["checklist"]
-        roots: list[str] = cold_ctx["roots"]
-        before = await self.gate_bridge.run_cc_evg_script(
-            self.session,
-            frozen_script,
-            frozen_checklist,
-            roots,
-            deadline=deadline,
-        )
-        if before["status"] != "FAIL":
-            receipt = cc_evg.format_cc_evg_receipt(
-                status=before["status"],
-                reason=before["reason"],
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=shadow,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        if shadow:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason=before["reason"],
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=True,
-                repair_attempted=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        if (
-            self.session.cancelled.is_set()
-            or self._in_wrap_up()
-            or (deadline is not None and asyncio.get_running_loop().time() >= deadline)
-        ):
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason="repair_budget_unavailable",
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        if input_snapshot is None:
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason="snapshot_unavailable",
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        d_evg_before = await self.gate_bridge.inspect_d_evg(
-            self.session, input_snapshot, final, deadline=deadline,
-        )
-        if not cc_evg.d_evg_available(d_evg_before):
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason="d_evg_baseline_unavailable",
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-        checked_files = list(d_evg_before.get("checked_files") or [])
-
-        try:
-            snap = await snapshot_via_session(
-                self.session, allowed_roots=roots, deadline=deadline,
-            )
-            if (
-                snap.get("ok")
-                and (
-                    not d_evg.captured_generation_matches(d_evg_before, snap["files"])
-                    or before["workspace_generation"] != await self.gate_bridge.cc_evg_workspace_inventory(
-                        self.session, roots=roots, deadline=deadline,
-                    )
-                )
-            ):
-                snap = {"ok": False}
-        except (taskbridge.Cancelled, asyncio.CancelledError):
-            raise
-        except Exception:
-            snap = {"ok": False}
-        if not snap.get("ok"):
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason="snapshot_unavailable",
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        if (
-            self.session.cancelled.is_set()
-            or self._in_wrap_up()
-            or (deadline is not None and asyncio.get_running_loop().time() >= deadline)
-        ):
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason="repair_budget_unavailable",
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=False,
-                repair_skipped=True,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return final
-
-        pre_repair_last_text = self.last_text
-        pre_repair_session_final = self.session.final_message
-
-        self._repair_turns_used += 1
-        repair_prompt = cc_evg.build_cc_evg_repair_prompt(before["failed_assertions"])
-        messages.append({"role": "user", "content": repair_prompt})
-
-        cancel_status = "unattempted_cancelled"
-
-        def mark_rollback_mutation():
-            nonlocal cancel_status
-            if self.session.cancelled.is_set():
-                raise taskbridge.Cancelled()
-            cancel_status = "interrupted_cancelled"
-
-        def mark_rollback_restored():
-            nonlocal cancel_status
-            cancel_status = "completed_unverified_cancelled"
-
-        try:
-            repaired_final = final
-            after: dict[str, Any] | None = None
-            try:
-                async with asyncio.timeout_at(deadline):
-                    repaired_final = await self._work(
-                        messages, require_final=True, recover_cuts=False
-                    )
-                after = await self.gate_bridge.run_cc_evg_script(
-                    self.session, frozen_script, frozen_checklist, roots, deadline=deadline,
-                )
-                d_evg_after = await self.gate_bridge.inspect_d_evg(
-                    self.session, input_snapshot, "\n".join((final, repaired_final)), deadline=deadline,
-                )
-                verdict = cc_evg.compare_cc_evg_repair(
-                    before,
-                    after,
-                    d_evg_before=d_evg_before,
-                    d_evg_after=d_evg_after,
-                )
-                reason, accepted = verdict["reason"], verdict["accepted"]
-                if accepted and not await session_inputs_unchanged(
-                    self.session, snap, checked_files, deadline=deadline,
-                ):
-                    reason, accepted = "pre_existing_input_changed", False
-                if accepted and after["workspace_generation"] != await self.gate_bridge.cc_evg_workspace_inventory(
-                    self.session, roots=roots, deadline=deadline,
-                ):
-                    reason, accepted = "verdict_generation_mismatch", False
-            except (taskbridge.Cancelled, asyncio.CancelledError):
-                raise
-            except Exception:
-                reason, accepted = "repair_error", False
-            if self.session.cancelled.is_set():
-                raise taskbridge.Cancelled()
-
-            if not accepted:
-                rb = await rollback_via_session(
-                    self.session,
-                    snap,
-                    allowed_roots=roots,
-                    on_mutation=mark_rollback_mutation,
-                    on_restored=mark_rollback_restored,
-                )
-                self.last_text = pre_repair_last_text
-                self.session.final_message = pre_repair_session_final
-                receipt = cc_evg.format_cc_evg_receipt(
-                    status="FAIL",
-                    reason=reason,
-                    checklist_count=len(frozen_checklist),
-                    passed_count=before["passed_count"],
-                    failed_count=before["failed_count"],
-                    results=before["results"],
-                    shadow=False,
-                    repair_attempted=True,
-                    accepted=False,
-                    rollback=True,
-                    rollback_complete=bool(rb["rollback_complete"]),
-                    after_status=after.get("status") if after is not None else None,
-                    after_passed_count=after.get("passed_count") if after is not None else None,
-                    after_failed_count=after.get("failed_count") if after is not None else None,
-                    script_sha256=before.get("script_sha256"),
-                )
-                await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-                return final
-
-            receipt = cc_evg.format_cc_evg_receipt(
-                status="FAIL",
-                reason=reason,
-                checklist_count=len(frozen_checklist),
-                passed_count=before["passed_count"],
-                failed_count=before["failed_count"],
-                results=before["results"],
-                shadow=False,
-                repair_attempted=True,
-                accepted=True,
-                rollback=False,
-                after_status=after.get("status") if after is not None else None,
-                after_passed_count=after.get("passed_count") if after is not None else None,
-                after_failed_count=after.get("failed_count") if after is not None else None,
-                script_sha256=before.get("script_sha256"),
-            )
-            await self.session.log(cc_evg.format_cc_evg_log_line(receipt))
-            return repaired_final
-        except (taskbridge.Cancelled, asyncio.CancelledError):
-            self.last_text = pre_repair_last_text
-            self.session.final_message = pre_repair_session_final
-            await self.session.log(f"cc_evg: accepted=false rollback={cancel_status}")
-            raise
 
     def _append_reply(self, messages: list[dict[str, Any]], reply: ModelReply) -> None:
         messages.append(reply.raw_message)
@@ -805,7 +285,6 @@ class Agent:
         messages: list[dict[str, Any]],
         *,
         require_final: bool = False,
-        recover_cuts: bool = True,
     ) -> str:
         wrap_up_prompted = False
         cuts = 0
@@ -856,7 +335,7 @@ class Agent:
                 f"tool_calls={len(reply.tool_calls)}"
             )
 
-            if recover_cuts and reply.finish_reason == "length":
+            if reply.finish_reason == "length":
                 cuts += 1
                 if reply.tool_calls:
                     case = "tool_calls"
@@ -1055,9 +534,7 @@ class Agent:
                             "model context overflow; unrecoverable after stage 3 elision",
                         ) from None
                     await self.session.log(
-                        "non-retryable model error (status=400)"
-                        if self.settings.enable_d_evg or self.settings.enable_cc_evg
-                        else f"non-retryable model error (status=400): {str(exc)[:200]}"
+                        f"non-retryable model error (status=400): {str(exc)[:200]}"
                     )
                     raise
 

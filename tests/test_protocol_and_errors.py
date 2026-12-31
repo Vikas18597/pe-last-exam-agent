@@ -1539,43 +1539,6 @@ class MockUpstreamRetryAndDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(log_cancelled_at_turn, [log_behavior == "stalled"])
 
-    async def test_optional_cold_verification_stays_single_attempt_and_fails_open(self) -> None:
-        def responder(n: int, _body: dict[str, Any]):
-            if n == 1:
-                return (200, _ok_completion_payload("Final deliverable ready."), {})
-            return (503, {"error": {"message": "cold verifier 503"}}, {})
-
-        gate = PreExitGateBridge()
-        gate.snapshot = AsyncMock(return_value={})
-        gate.inspect = AsyncMock(return_value=(True, [], "", {}))
-        gate.collect_cold_context = AsyncMock(
-            return_value={
-                "ok": True,
-                "inventory": ["/app/out.txt"],
-                "excerpts": {"/app/out.txt": "ok"},
-                "roots": ["/app"],
-            }
-        )
-        settings = Settings(enable_cc_evg=True)
-        result, upstream, ev = await self._run_with_upstream(
-            responder, settings=settings, gate=gate
-        )
-
-        self.assertEqual(result["type"], "done")
-        self.assertEqual(result["final_message"], "Final deliverable ready.")
-        # 1 solver attempt + exactly 1 cold verifier attempt (no retries).
-        self.assertEqual(upstream.attempts, 2)
-        self.assertFalse(any("transient model error" in line for line in ev.logs))
-        self.assertTrue(
-            any(
-                "cc_evg:" in line
-                and "status=INCONCLUSIVE" in line
-                and "reason=verifier_model_error" in line
-                for line in ev.logs
-            ),
-            ev.logs,
-        )
-
 
 NOT_RUN = "error: not run, time is up"
 
