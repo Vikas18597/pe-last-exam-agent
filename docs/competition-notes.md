@@ -234,7 +234,7 @@ From the [Guide][guide], the [Agents][agents] page and the
   checks the frozen prompt and gate hashes.
   - **Loop** ([agent](../harness/agent.py)): history is append-only so the
     prompt cache works, and tools run one at a time. Requests are not
-    streamed and ask for at most 32,000 output tokens.
+    streamed and ask for at most 64,000 output tokens.
   - **Retries**: transient errors (`408`, `409`, `429`, `5xx`, lost
     connections) are retried within the time left; `400` and `402` are not.
     Replies cut at the output limit are retried twice, then the agent wraps

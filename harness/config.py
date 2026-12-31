@@ -5,11 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from harness.model_rules import effort_for
+from harness.model_rules import DEFAULT_MAX_OUTPUT_TOKENS, effort_for
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_EFFORT = "high"
-DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 DEFAULT_WRAP_UP_SEC = 240.0
 DEFAULT_EXEC_TIMEOUT_SEC = 120
 DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000

@@ -20,6 +20,8 @@ import hashlib
 import json
 from typing import Any
 
+# Per reply; hidden thinking counts towards it.
+DEFAULT_MAX_OUTPUT_TOKENS = 64_000
 EPHEMERAL_CACHE_CONTROL = {"type": "ephemeral"}
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
@@ -141,7 +143,7 @@ def build_request(
     *,
     effort: str | None = None,
     wrap_up: bool = False,
-    max_output_tokens: int = 32_000,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> dict[str, Any]:
     """Builds a deterministic, cache-friendly Chat Completions request."""
     mode = cache_mode_for(model)
