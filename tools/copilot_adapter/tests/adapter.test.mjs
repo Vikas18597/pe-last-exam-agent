@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { main as findFlaws } from "../find_flaws.mjs";
 import { DEFAULTS, readOptions } from "../server.mjs";
 import {
   Caller, REAL, SYSTEM, TOOLS, answer, askThenHangUp, callTools, messageStart, pause, say, seen, startAdapter, stream,
@@ -1023,6 +1024,92 @@ test("judge: absent or altered native schemas never reach the provider", fakeOnl
     const result = await caller.ask({ response_format: { type: "json_schema", json_schema: { name: "verdict", schema } } });
     assert.deepEqual(code(result), ok ? [200, undefined] : [400, "history_mismatch"]);
     assert.equal(adapter.model.requests.length - before, ok ? 1 : 0);
+  }
+});
+
+/** Runs find_flaws.mjs on an invented run; `reply` plays the model. */
+async function askForFlaws(t, reply, { log = "LOGTEXT", window = 1_000_000, args = [], result = true, served = "gpt-6.3-astra-seen" } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "flaws-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = join(root, "toy__1");
+  for (const name of ["agent", "verifier"]) fs.mkdirSync(join(run, name), { recursive: true });
+  if (result) writeFileSync(join(run, "result.json"), "RESULTTEXT");
+  writeFileSync(join(run, "agent", "toy.txt"), log);
+  writeFileSync(join(run, "agent", "trajectory.json"), "TRAJECTORYTEXT");
+  writeFileSync(join(run, "verifier", "grade.json"), "not JSON: GRADETEXT");
+  writeFileSync(join(root, "prompt.txt"), "PROMPTTEXT");
+  const seen = { sent: [], printed: "" };
+  const sdk = {
+    RuntimeConnection: { forStdio: (options) => options },
+    CopilotClient: class {
+      constructor(options) { seen.home = options.baseDirectory; }
+      async start() {}
+      async forceStop() {}
+      async listModels() {
+        return [{ id: "gpt-6.3-astra", capabilities: { limits: { max_context_window_tokens: window, max_output_tokens: 1000 } } }];
+      }
+      async createSession(config) {
+        seen.config = config;
+        return { sendAndWait: async ({ prompt }) => {
+          seen.sent.push(prompt);
+          const content = reply();
+          config.onEvent({ type: "assistant.usage", data: { responseModel: served, inputTokens: 7, outputTokens: 5 } });
+          return { data: { content } };
+        } };
+      }
+    },
+  };
+  for (const name of ["log", "error"]) t.mock.method(console, name, (text) => { seen.printed += `${text}\n`; });
+  seen.out = join(root, "flaws.md");
+  seen.code = await findFlaws(["--prompt", join(root, "prompt.txt"), "--out", seen.out, ...args, run], async () => sdk);
+  t.mock.restoreAll();
+  seen.written = existsSync(seen.out) ? readFileSync(seen.out, "utf8") : null;
+  return seen;
+}
+
+test("flaws: one call without tools; the answer goes only to the output file", async (t) => {
+  const seen = await askForFlaws(t, () => "FLAWTEXT");
+  assert.equal(seen.code, 0, seen.printed);
+  assert.equal(seen.printed, `${seen.out}\nmodel: gpt-6.3-astra-seen\ntokens: 7 in, 5 out\n`);
+  assert.match(seen.written, /answered: gpt-6\.3-astra-seen\.\nShortened files: none\.\n\nFLAWTEXT/);
+  assert.equal(seen.sent.length, 1);
+  for (const text of ["PROMPTTEXT", "RESULTTEXT", "LOGTEXT", "TRAJECTORYTEXT", "GRADETEXT"]) assert.ok(seen.sent[0].includes(text), text);
+  assert.deepEqual([seen.config.tools, seen.config.availableTools, seen.config.onPermissionRequest().kind], [[], [], "reject"]);
+  assert.equal(seen.config.enableSessionStore, false);
+  assert.equal(existsSync(seen.home), false);
+});
+
+test("flaws: a log that is too long keeps its start and end, and the output names it", async (t) => {
+  const seen = await askForFlaws(t, () => "FLAWTEXT", { window: 11_000, log: `START${"x".repeat(50_000)}END` });
+  assert.equal(seen.code, 0, seen.printed);
+  assert.match(seen.sent[0], /START(x+)\n\[\.\.\. middle left out \.\.\.\]\n(x+)END/);
+  assert.ok(seen.sent[0].length < 20_000);
+  assert.match(seen.written, /Shortened files: run 1 \(toy__1\) agent\/toy\.txt\./);
+});
+
+test("flaws: a failed call prints no log text, writes nothing and deletes the temporary home", async (t) => {
+  const seen = await askForFlaws(t, () => { throw new Error("bad request: LOGTEXT"); });
+  assert.equal(seen.code, 1);
+  assert.match(seen.printed, /^error: /);
+  assert.doesNotMatch(seen.printed, /LOGTEXT/);
+  assert.equal(seen.written, null);
+  assert.equal(existsSync(seen.home), false);
+});
+
+test("flaws: an answer from another model is refused", async (t) => {
+  const seen = await askForFlaws(t, () => "FLAWTEXT", { served: "gpt-5" });
+  assert.deepEqual([seen.code, seen.written], [1, null]);
+  assert.match(seen.printed, /answered was: gpt-5\n$/);
+});
+
+test("flaws: a missing result or model is refused before any model call", async (t) => {
+  for (const [options, message] of [
+    [{ result: false }, /no result\.json/],
+    [{ args: ["--model", "other"] }, /does not offer other/],
+  ]) {
+    const seen = await askForFlaws(t, () => "FLAWTEXT", options);
+    assert.deepEqual([seen.code, seen.sent.length, seen.written], [1, 0, null]);
+    assert.match(seen.printed, message);
   }
 });
 

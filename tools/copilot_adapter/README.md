@@ -118,6 +118,13 @@ shapes offline and through the real SDK with scripted replies. Two things are
 - The kit's judge code is inside the gated tasks, so we have not seen its exact
   requests.
 
+## Find flaws in a prompt
+
+`node find_flaws.mjs --prompt FILE --out NEW_FILE RUN_FOLDER ...` makes one call
+to `gpt-6.3-astra` (`--model` changes it) and writes the flaws to `NEW_FILE`. A
+run folder is the kit's `jobs/dev/<task>__<id>/`. **Real logs need the repo
+owner's approval first.** Keep the output out of git: it may still name task details.
+
 ## Is anything stored?
 
 We checked on 23 December 2026 with invented sessions
