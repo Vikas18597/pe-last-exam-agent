@@ -298,6 +298,9 @@ class Agent:
             if wrap_up and not wrap_up_prompted:
                 messages.append({"role": "user", "content": WRAP_UP_NOTE})
                 wrap_up_prompted = True
+                await self.session.log(
+                    f"wrap_up_started: reason={'forced' if self._wrap_up_forced else 'time'}"
+                )
                 # The note asks for a whole new summary, not a continuation.
                 pieces.clear()
 

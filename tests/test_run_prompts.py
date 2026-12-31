@@ -110,6 +110,30 @@ class RunPromptsTest(unittest.TestCase):
         back = run_prompts.with_model(placeholder, "google-cloud/c")
         self.assertEqual(yaml.safe_load(back), {"model_api": "google-cloud/c", "serve": "x"})
 
+    def test_counts_come_from_the_harness_log_and_carry_no_text(self):
+        run = self.root / "run"
+        trial = run / "trial"
+        (trial / "agent").mkdir(parents=True)
+        (trial / "deliverables" / "files" / "app").mkdir(parents=True)
+        (trial / "deliverables" / "files" / "app" / "answer.md").write_text("secret")
+        (trial / "agent" / "pe-last-exam-agent.txt").write_text(
+            "harness: turn 1: in=5 out=6\n"
+            "harness: text of turn 1: secret, quoting output_limit_cut: case=text\n"
+            "harness: output_limit_cut: case=text consecutive=1\n"
+            "harness: turn 2: in=5 out=6\nharness: wrap_up_started: reason=forced\n"
+        )
+        tasks = [
+            {"id": "q1", "score": 0.0, "measured": True, "seconds": 90, "trial": "trial"},
+            {"id": "q2", "score": 0.0, "measured": False, "seconds": None, "trial": ""},
+        ]
+        (run / "results.json").write_text(json.dumps({"tasks": tasks}))
+        counts = run_prompts.read_counts(run)
+        self.assertEqual(counts["q1"], {
+            "minutes": 1.5, "turns": 2, "replies_cut": 1, "wrap_up": True, "wrap_up_exhausted": False,
+            "files_saved": 1,
+        })
+        self.assertEqual(set(counts["q2"].values()), {None})
+
     def test_not_measured_is_kept_apart_from_zero_and_out_of_every_mean(self):
         code, shown = self.run_tool(
             prompts=[BASELINE, self.new], questions="q1,q2,q3",
@@ -134,6 +158,8 @@ class ImageNotBuilt(Exception): pass
 def task_image(folder):
     if folder == "q2": raise ImageNotBuilt("text from the question")
     return "image-" + folder
+def task_resources(folder): return 2, 4096
+def default_trials(folders): return len(folders)
 def run_attempts(*a): pathlib.Path("STARTED").touch()
 def main(argv):
     ids = argv[argv.index("--tasks") + 1].split(",")
