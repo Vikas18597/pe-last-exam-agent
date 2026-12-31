@@ -24,6 +24,11 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2026-12-22 | `W21-7-T1D` | `4aa0795` | `google-cloud/claude-opus-5-5` | `t1d` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 8 | screen | 0.5965 | 6.5286 | ₹0 | 68,400,341 / 94.9% | 1,890.4 | NO DETECTABLE GAIN |
 | 2026-12-22 | `W21-7-N0` | `4aa0795` | `google-cloud/claude-opus-5-5` | `control` / `high` | `HRLCC`, `DCSM`, `CWFP`, `MVCS` | `none` | 4 | screen (control) | 0.6735 | 6.0731 | ₹0 | 33,592,410 / 95.4% | 1,745.0 | BASELINE |
 | 2026-12-31 | `VM-1` | `dcfbd73` | `openai-compatible/claude-opus-5.5` | `eval/run.py` *(first VM run)*, `revision-check` prompt / `high` | `SDS` | `none` | 1 | practice | 0.3059 | — | ₹0 (650 included credits) | 11,702,025 / 97.4% | 1,915.8 | WORKS |
+| 2026-12-31 | `R1-lost` | `ccb2aa3` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, prompt comparison / `high` | `SDS`, `WDS`, `D26` | `none` | 6 | practice | not measured | — | ₹0 | 0 | — | LOST (model never reached) |
+| 2026-12-31 | `R1-A1` | `c2bc882` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, 4 prompts, 2 at once / `high` | `SDS`, `WDS`, `D26` | `none` | 12 | practice | 0.2979 | — | ₹0 (9,494 included credits) | 190,990,461 / 97.6% | 2,094.0 | COMPARISON |
+| 2026-12-31 | `R1-A2` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, 4 prompts, 12 at once / `high` | `SDS`, `WDS`, `D26` | `none` | 12 | practice | 0.2984 | — | ₹0 (9,394 included credits) | 194,415,002 / 97.4% | 2,289.0 | COMPARISON |
+| 2026-12-31 | `R1-REV` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `revision_check`, 2 tries, 12 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3655 | — | ₹0 (9,823 included credits) | 192,524,230 / 97.2% | 2,137.5 | NO CLEAR GAIN |
+| 2026-12-31 | `R1-B` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `current` and `step_by_step`, 2 tries, 12 at once / `high` | `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.4198 | — | ₹0 (8,861 included credits) | 166,861,610 / 97.5% | 1,849.0 | NO CLEAR WINNER |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -44,6 +49,96 @@ All task-score results below are **local practice/screen results** (local ACP ru
 - `W21-8` (`a0bd69c`, `ple @ 40357c967e22240509792623c54ffd4a61e044d3`, `₹0` scripted local fake model): `kit validate` **PASS** and `kit check --cancel-test` **PASS (`exit 0`)** on `submission.yaml`, files, build, model, listen, smoke, MCP and cancel. Its one warning is that there is no `artifacts/` folder yet. `kit artifacts` therefore refused the commit (`exit 1`, `0` of `29` dev tasks), as expected before the dev pass. All `8` harness requests were non-streamed and sent `reasoning_effort="high"`, so the new gateway default (`xhigh` for Neon) does not apply to us. The vendored `protocol.py`, `taskbridge.py` and `LICENSE` are byte-identical to the new pin. The only local kit change was a package-mirror setting in the builder image, needed on this network.
 - [GitHub Copilot adapter connection check](https://github.com/Vikas18597/pe-last-exam-agent/blob/72a5083ffa587b326e962f7713298672d68ae4b9/tools/copilot_adapter/README.md#live-proof) (`9abcf94`, judge `none`): invented task only; no evaluation score.
 - `VM-1`: first full run through `tools/vm_run.ps1` (one question, one prompt, one attempt, 70 model calls, no reply cut at the output limit). It tested the scripts, not the prompt: there was no paired baseline. The score equals the 17 December Neon baseline for this question. Wall time is first to last model call. The Git SHA is the local commit before rebasing.
+
+## Prompt comparison, round 1 (31 December 2026)
+
+Practice scores. Claude Opus 5.5, high effort, one attempt per run, 48,000-token
+reply limit, through `tools/vm_run.ps1`. `current` is
+`harness/prompts/system_baseline.txt`; the others are in `prompts/`, except
+`revision_check`, which was tested but is not in the repo.
+
+**No clear winner, so the entry's prompt stays as it is.** Mean over the two
+tries of each question:
+
+| Prompt | `SDS`, `WDS`, `D26` | `MVCS`, `CWFP`, `HRLCC` | All six |
+|---|---:|---:|---:|
+| `step_by_step` | 0.3134 | 0.4273 | 0.3704 |
+| `revision_check` | 0.2964 | 0.4346 | 0.3655 |
+| `current` | 0.2941 | 0.4123 | 0.3532 |
+| `checker` | 0.3000 | — | — |
+| `checklist` | 0.2850 | — | — |
+
+- The same prompt on the same question moved by 0.066 on average between two
+  tries, and by up to 0.31. The prompts differ by much less.
+- `step_by_step` was picked for the last three questions from its scores on the
+  first three, before those runs started.
+- `revision_check` had no `current` runs in its own session. Against the
+  `current` runs that also ran 12 at once, it scored 0.3655 to 0.3567. It was
+  built from `CWFP`; without that question it scored 0.3571 to 0.3591.
+- `HRLCC` lands on about 0.39 or about 0.69. Every prompt tested got one of each.
+- 12 runs at once caused no grader time-out and no lost run.
+- Largest single run: 41.8 million tokens (`checker`, `D26`, `R1-A1`), with
+  cached re-reads counted. That is 42% of the Stage 2 cap.
+- `R1-lost`: the entry asked for 64,000-token replies and the adapter's limit is
+  48,000, so it refused every first call (fixed in #44). These six are not zeros.
+  Six more runs planned for that session never started.
+
+| Session | Prompt | Try | Task | Score | Minutes | Model turns |
+|---|---|---:|---|---:|---:|---:|
+| `R1-lost` | `current` | — | `SDS` | not measured | — | — |
+| `R1-lost` | `current` | — | `WDS` | not measured | — | — |
+| `R1-lost` | `current` | — | `D26` | not measured | — | — |
+| `R1-lost` | `step_by_step` | — | `SDS` | not measured | — | — |
+| `R1-lost` | `step_by_step` | — | `WDS` | not measured | — | — |
+| `R1-lost` | `step_by_step` | — | `D26` | not measured | — | — |
+| `R1-A1` | `current` | 1 | `SDS` | 0.2941 | 26.1 | 52 |
+| `R1-A1` | `current` | 1 | `WDS` | 0.3111 | 48.2 | 62 |
+| `R1-A1` | `current` | 1 | `D26` | 0.2562 | 23.6 | 104 |
+| `R1-A1` | `step_by_step` | 1 | `SDS` | 0.2924 | 31.0 | 59 |
+| `R1-A1` | `step_by_step` | 1 | `WDS` | 0.3460 | 42.5 | 65 |
+| `R1-A1` | `step_by_step` | 1 | `D26` | 0.3102 | 29.2 | 100 |
+| `R1-A1` | `checklist` | 1 | `SDS` | 0.3176 | 30.6 | 63 |
+| `R1-A1` | `checklist` | 1 | `WDS` | 0.2841 | 68.4 | 78 |
+| `R1-A1` | `checklist` | 1 | `D26` | 0.2781 | 21.9 | 88 |
+| `R1-A1` | `checker` | 1 | `SDS` | 0.3277 | 21.3 | 50 |
+| `R1-A1` | `checker` | 1 | `WDS` | 0.2603 | 44.1 | 87 |
+| `R1-A1` | `checker` | 1 | `D26` | 0.2965 | 31.9 | 142 |
+| `R1-A2` | `checker` | 2 | `SDS` | 0.3059 | 26.4 | 61 |
+| `R1-A2` | `checker` | 2 | `WDS` | 0.2825 | 62.8 | 83 |
+| `R1-A2` | `checker` | 2 | `D26` | 0.3271 | 30.4 | 100 |
+| `R1-A2` | `checklist` | 2 | `SDS` | 0.3059 | 22.9 | 57 |
+| `R1-A2` | `checklist` | 2 | `WDS` | 0.2698 | 52.4 | 77 |
+| `R1-A2` | `checklist` | 2 | `D26` | 0.2545 | 19.5 | 73 |
+| `R1-A2` | `step_by_step` | 2 | `SDS` | 0.3059 | 27.6 | 59 |
+| `R1-A2` | `step_by_step` | 2 | `WDS` | 0.3317 | 37.5 | 65 |
+| `R1-A2` | `step_by_step` | 2 | `D26` | 0.2939 | 28.9 | 113 |
+| `R1-A2` | `current` | 2 | `SDS` | 0.3059 | 50.9 | 76 |
+| `R1-A2` | `current` | 2 | `WDS` | 0.2857 | 69.7 | 102 |
+| `R1-A2` | `current` | 2 | `D26` | 0.3115 | 28.8 | 106 |
+| `R1-REV` | `revision_check` | 1 | `SDS` | 0.3294 | 20.3 | 57 |
+| `R1-REV` | `revision_check` | 1 | `WDS` | 0.2587 | 45.5 | 90 |
+| `R1-REV` | `revision_check` | 1 | `D26` | 0.2905 | 25.1 | 101 |
+| `R1-REV` | `revision_check` | 1 | `MVCS` | 0.3544 | 23.7 | 71 |
+| `R1-REV` | `revision_check` | 1 | `CWFP` | 0.3556 | 38.6 | 74 |
+| `R1-REV` | `revision_check` | 1 | `HRLCC` | 0.6929 | 37.0 | 95 |
+| `R1-REV` | `revision_check` | 2 | `SDS` | 0.2824 | 27.6 | 60 |
+| `R1-REV` | `revision_check` | 2 | `WDS` | 0.3238 | 82.2 | 80 |
+| `R1-REV` | `revision_check` | 2 | `D26` | 0.2935 | 24.8 | 93 |
+| `R1-REV` | `revision_check` | 2 | `MVCS` | 0.3600 | 23.8 | 75 |
+| `R1-REV` | `revision_check` | 2 | `CWFP` | 0.4592 | 45.4 | 96 |
+| `R1-REV` | `revision_check` | 2 | `HRLCC` | 0.3857 | 33.5 | 99 |
+| `R1-B` | `current` | 1 | `MVCS` | 0.3600 | 23.0 | 54 |
+| `R1-B` | `current` | 1 | `CWFP` | 0.3444 | 26.0 | 63 |
+| `R1-B` | `current` | 1 | `HRLCC` | 0.3857 | 32.4 | 91 |
+| `R1-B` | `step_by_step` | 1 | `MVCS` | 0.3719 | 24.8 | 72 |
+| `R1-B` | `step_by_step` | 1 | `CWFP` | 0.4632 | 43.8 | 69 |
+| `R1-B` | `step_by_step` | 1 | `HRLCC` | 0.6902 | 31.3 | 93 |
+| `R1-B` | `step_by_step` | 2 | `MVCS` | 0.3138 | 28.5 | 72 |
+| `R1-B` | `step_by_step` | 2 | `CWFP` | 0.3389 | 25.4 | 42 |
+| `R1-B` | `step_by_step` | 2 | `HRLCC` | 0.3857 | 27.1 | 78 |
+| `R1-B` | `current` | 2 | `MVCS` | 0.3492 | 29.0 | 70 |
+| `R1-B` | `current` | 2 | `CWFP` | 0.3444 | 48.7 | 88 |
+| `R1-B` | `current` | 2 | `HRLCC` | 0.6901 | 29.8 | 98 |
 
 ## W21-1a v2 live wire-format handshake
 
