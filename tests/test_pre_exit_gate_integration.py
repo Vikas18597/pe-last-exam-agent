@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import zipfile
 
 from harness import VENDOR_DIR  # noqa: F401
@@ -1028,6 +1028,59 @@ exec(compile(sys.argv[1], "<gate-worker>", "exec"))
         for mode in modes:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 asyncio.run(scenario(Path(tmp), mode))
+
+    def test_archive_member_citation_is_not_reported_missing(self) -> None:
+        from harness import gate_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            session = _WorkspaceSession(ws, "Archive citation")
+            bridge = PreExitGateBridge()
+            with patch.object(gate_bridge, "_roots_for", return_value=("/app",)):
+                snapshot = asyncio.run(bridge.snapshot(session))
+                with zipfile.ZipFile(ws / "Bundle.zip", "w") as archive:
+                    archive.writestr("existing.json", b'{"load_kn": 1}')
+                ok, findings, _, _ = asyncio.run(
+                    bridge.inspect(
+                        session, snapshot, "Included `/app/Bundle.zip::missing.json`.",
+                        gate_turns_used=0,
+                    )
+                )
+            self.assertTrue(ok)
+            self.assertEqual(findings, [])
+
+    def test_worker_deadline_covers_serialization_and_startup(self) -> None:
+        async def scenario() -> None:
+            bridge, session = PreExitGateBridge(), Mock(cancelled=None)
+            loop = asyncio.get_running_loop()
+            clock = loop.time()
+
+            def serialize_after_deadline(_request):
+                nonlocal clock
+                clock += 2
+                return "{}"
+
+            with (
+                patch.object(loop, "time", side_effect=lambda: clock),
+                patch.object(json, "dumps", side_effect=serialize_after_deadline),
+                patch.object(asyncio, "create_subprocess_exec") as spawn,
+            ):
+                with self.assertRaises(TimeoutError):
+                    await bridge._run_worker(session, {}, clock + 1, 1)
+            spawn.assert_not_called()
+
+            async def slow_start(*args, **kwargs):
+                await asyncio.sleep(0.25)
+                self.fail("worker startup ran past the inspection deadline")
+
+            with patch.object(
+                asyncio, "create_subprocess_exec", side_effect=slow_start
+            ) as spawn:
+                with self.assertRaises(TimeoutError):
+                    await bridge._run_worker(session, {}, loop.time() + 0.1, 0.1)
+            spawn.assert_awaited_once()
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

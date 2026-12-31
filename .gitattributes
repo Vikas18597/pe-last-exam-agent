@@ -12,6 +12,4 @@ harness/prompts/*.txt text eol=lf
 third_party/ple/* text eol=lf
 /README.md text eol=lf
 /docs/competition-notes.md text eol=lf
-/docs/plan.md text eol=lf
 /runs.md text eol=lf
-/tools/acp/README.md text eol=lf
