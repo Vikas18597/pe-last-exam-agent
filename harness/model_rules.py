@@ -20,8 +20,9 @@ import hashlib
 import json
 from typing import Any
 
-# Per reply; hidden thinking counts towards it.
-DEFAULT_MAX_OUTPUT_TOKENS = 64_000
+# Per reply; hidden thinking counts towards it. The Copilot SDK sends no more than 48,000,
+# so the local adapter refuses a higher number.
+DEFAULT_MAX_OUTPUT_TOKENS = 48_000
 EPHEMERAL_CACHE_CONTROL = {"type": "ephemeral"}
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 

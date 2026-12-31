@@ -125,7 +125,7 @@ uv run python -m kit check ../pe-last-exam-agent --cancel-test
 uv run python -m kit artifacts ../pe-last-exam-agent
 ```
 
-- **Settings:** high effort, at most 64,000 output tokens per reply, optional features off.
+- **Settings:** high effort, at most 48,000 output tokens per reply, optional features off.
 - **Checked:** our stand-in check passed but warned of missing sample answers (`artifacts/`), so readiness is unproven. Later commits added connection and cut-off reply recovery, with no score measured since.
 - **Figures:** Install with `python -m pip install -r docs/figures/requirements.txt`, then run `python docs/figures/make_figures.py`.
 - **Grading:** scripts only. The AI judge was calibration-only.
