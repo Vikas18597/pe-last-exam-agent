@@ -45,6 +45,9 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-01 | `R4-8` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_8`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3383 | — | ₹0 (12,984 included credits) | 263,065,208 / 97.1% | 3,086.0 | COMPARISON |
 | 2027-01-01 | `R4-9` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_9`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3591 | — | ₹0 (11,305 included credits) | 240,239,305 / 97.7% | 2,741.0 | COMPARISON |
 | 2027-01-01 | `R4-C` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `current`, tries 5-6 / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3931 | — | ₹0 (10,063 included credits) | 216,454,669 / 97.8% | 1,900.0 | COMPARISON |
+| 2027-01-01 | `R5-10` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_10`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3319 | — | ₹0 (11,081 included credits) | 207,581,377 / 96.8% | 2,754.5 | COMPARISON |
+| 2027-01-01 | `R5-11` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_11`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3452 | — | ₹0 (10,111 included credits) | 208,474,833 / 97.6% | 2,116.0 | COMPARISON |
+| 2027-01-01 | `R5-12` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_12`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3255 | — | ₹0 (10,822 included credits) | 227,507,742 / 97.7% | 2,653.5 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -481,6 +484,73 @@ like. The entry's model did not change.
 | `R4-C` | `current` | 6 | `MVCS` | 0.3743 | 23.4 | 71 |
 | `R4-C` | `current` | 6 | `CWFP` | 0.3444 | 44.3 | 77 |
 | `R4-C` | `current` | 6 | `HRLCC` | 0.6929 | 26.4 | 101 |
+
+## Prompt comparison, round 5 (1 January 2027)
+
+Practice scores, set up as in rounds 1 to 4, 36 at once on one VM. From this
+round `current` is not run again; new prompts are compared with its six
+pooled tries. The new prompts target the kinds of grader items most often lost
+on `SDS`, `WDS` and `D26` (design checks that fail, and checks missing from the
+requirements register): `fix_10` writes its own check script from the sources
+before designing, `fix_11` lists every clause of the sources and maps it both
+ways to requirements, deliverables and register rows, and `fix_12` first makes
+the design pass every requirement and only then improves it. They are built on
+`step_by_step` and are not in the repo.
+
+**No clear winner, so the entry's prompt stays as it is.**
+
+| Prompt | Tries | `SDS`, `WDS`, `D26` | `MVCS`, `CWFP`, `HRLCC` | All six | Without `HRLCC` | Mean try spread |
+|---|---:|---:|---:|---:|---:|---:|
+| `current` | 6 | 0.2926 | 0.4311 | 0.3619 | 0.3265 | 0.1014 |
+| `fix_11` | 2 | 0.3241 | 0.3663 | 0.3452 | 0.3371 | 0.0359 |
+| `fix_10` | 2 | 0.3050 | 0.3587 | 0.3319 | 0.3211 | 0.0123 |
+| `fix_12` | 2 | 0.2891 | 0.3618 | 0.3255 | 0.3134 | 0.0401 |
+
+- `fix_11` leads on the first three questions mostly because of one `D26` try
+  (0.4619), the first run of those three questions to pass any hard check.
+  Without `HRLCC` it leads `current` by 0.011, less than `current`'s spread.
+- `HRLCC` got the low score (about 0.39) in all six round 5 tries.
+- All 36 runs were measured and no model call failed. Round 5 used 32,014
+  included Copilot credits.
+
+| Session | Prompt | Try | Task | Score | Minutes | Model turns |
+|---|---|---:|---|---:|---:|---:|
+| `R5-10` | `fix_10` | 1 | `SDS` | 0.3176 | 27.4 | 66 |
+| `R5-10` | `fix_10` | 1 | `WDS` | 0.3175 | 56.3 | 67 |
+| `R5-10` | `fix_10` | 1 | `D26` | 0.2822 | 38.3 | 163 |
+| `R5-10` | `fix_10` | 1 | `MVCS` | 0.3600 | 24.6 | 68 |
+| `R5-10` | `fix_10` | 1 | `CWFP` | 0.3361 | 39.0 | 68 |
+| `R5-10` | `fix_10` | 1 | `HRLCC` | 0.3857 | 39.6 | 87 |
+| `R5-10` | `fix_10` | 2 | `SDS` | 0.3412 | 39.2 | 77 |
+| `R5-10` | `fix_10` | 2 | `WDS` | 0.2905 | 140.2 | 79 |
+| `R5-10` | `fix_10` | 2 | `D26` | 0.2809 | 34.4 | 117 |
+| `R5-10` | `fix_10` | 2 | `MVCS` | 0.3433 | 25.9 | 55 |
+| `R5-10` | `fix_10` | 2 | `CWFP` | 0.3417 | 44.6 | 79 |
+| `R5-10` | `fix_10` | 2 | `HRLCC` | 0.3857 | 41.4 | 103 |
+| `R5-11` | `fix_11` | 1 | `SDS` | 0.3059 | 28.4 | 77 |
+| `R5-11` | `fix_11` | 1 | `WDS` | 0.3095 | 43.6 | 88 |
+| `R5-11` | `fix_11` | 1 | `D26` | 0.2795 | 36.8 | 116 |
+| `R5-11` | `fix_11` | 1 | `MVCS` | 0.3688 | 27.6 | 65 |
+| `R5-11` | `fix_11` | 1 | `CWFP` | 0.3417 | 33.9 | 81 |
+| `R5-11` | `fix_11` | 1 | `HRLCC` | 0.3857 | 32.0 | 84 |
+| `R5-11` | `fix_11` | 2 | `SDS` | 0.2941 | 24.9 | 67 |
+| `R5-11` | `fix_11` | 2 | `WDS` | 0.2937 | 52.7 | 94 |
+| `R5-11` | `fix_11` | 2 | `D26` | 0.4619 | 34.5 | 117 |
+| `R5-11` | `fix_11` | 2 | `MVCS` | 0.3742 | 28.4 | 69 |
+| `R5-11` | `fix_11` | 2 | `CWFP` | 0.3417 | 39.5 | 78 |
+| `R5-11` | `fix_11` | 2 | `HRLCC` | 0.3857 | 40.9 | 114 |
+| `R5-12` | `fix_12` | 1 | `SDS` | 0.3176 | 40.4 | 64 |
+| `R5-12` | `fix_12` | 1 | `WDS` | 0.3175 | 76.7 | 72 |
+| `R5-12` | `fix_12` | 1 | `D26` | 0.2936 | 33.8 | 110 |
+| `R5-12` | `fix_12` | 1 | `MVCS` | 0.3194 | 32.7 | 68 |
+| `R5-12` | `fix_12` | 1 | `CWFP` | 0.3722 | 48.0 | 84 |
+| `R5-12` | `fix_12` | 1 | `HRLCC` | 0.3857 | 47.3 | 109 |
+| `R5-12` | `fix_12` | 2 | `SDS` | 0.2706 | 28.5 | 72 |
+| `R5-12` | `fix_12` | 2 | `WDS` | 0.2381 | 74.7 | 77 |
+| `R5-12` | `fix_12` | 2 | `D26` | 0.2971 | 34.9 | 125 |
+| `R5-12` | `fix_12` | 2 | `MVCS` | 0.3830 | 39.7 | 95 |
+| `R5-12` | `fix_12` | 2 | `CWFP` | 0.3250 | 31.2 | 61 |
+| `R5-12` | `fix_12` | 2 | `HRLCC` | 0.3857 | 42.8 | 127 |
 
 ## W21-1a v2 live wire-format handshake
 
