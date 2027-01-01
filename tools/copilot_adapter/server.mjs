@@ -105,7 +105,7 @@ const defaultStateDir = () =>
 const HELP = `Usage: node server.mjs --campaign <name> [options]
 
   --campaign <name>        required; credits are counted per campaign, across restarts
-  --model <name>           default ${DEFAULTS.model}
+  --model <name>           claude-opus-5.5 (default), claude-opus-5.6 or claude-sonnet-5.6
   --port <n>               default ${DEFAULTS.port}
   --task-limit <credits>   default ${DEFAULTS.taskLimit}
   --campaign-limit <n>     default ${DEFAULTS.campaignLimit}
@@ -115,7 +115,7 @@ const HELP = `Usage: node server.mjs --campaign <name> [options]
 
 function checkModel(model, acceptProviderRetention) {
   const key = modelKey(model);
-  if (!key) throw new Error("--model must be claude-opus-5.5 or claude-opus-5.6");
+  if (!key) throw new Error("--model must be claude-opus-5.5, claude-opus-5.6 or claude-sonnet-5.6");
   if (key === "claude-opus-5.6" && !acceptProviderRetention) {
     throw new Error("the provider may keep prompts sent to claude-opus-5.6; read README.md, then add --accept-provider-retention");
   }
