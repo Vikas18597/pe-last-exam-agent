@@ -41,6 +41,10 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-01 | `R3-6` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_6` / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3724 | — | ₹0 (10,992 included credits) | 233,108,900 / 97.7% | 2,699.0 | COMPARISON |
 | 2027-01-01 | `R3-C` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `current`, tries 3-4 / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3393 | — | ₹0 (10,474 included credits) | 193,737,317 / 96.5% | 2,540.5 | COMPARISON |
 | 2027-01-01 | `R3-O56` | `acf005b` | `openai-compatible/claude-opus-5.6` | `eval/run.py`, `current`, graded by Opus 5.6 / `high` | `SDS`, `WDS`, `D26` | `none` | 6 | practice | 0.4106 | — | ₹0 (4,709 included credits) | 54,125,863 / 90.9% | 3,584.0 | MODEL TEST |
+| 2027-01-01 | `R4-7` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_7`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3550 | — | ₹0 (10,542 included credits) | 247,388,275 / 98.3% | 2,738.5 | COMPARISON |
+| 2027-01-01 | `R4-8` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_8`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3383 | — | ₹0 (12,984 included credits) | 263,065,208 / 97.1% | 3,086.0 | COMPARISON |
+| 2027-01-01 | `R4-9` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_9`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3591 | — | ₹0 (11,305 included credits) | 240,239,305 / 97.7% | 2,741.0 | COMPARISON |
+| 2027-01-01 | `R4-C` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `current`, tries 5-6 / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3931 | — | ₹0 (10,063 included credits) | 216,454,669 / 97.8% | 1,900.0 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -380,6 +384,103 @@ did not change.
 | `R3-O56` | `current` | 2 | `SDS` | 0.3176 | 37.8 | 30 |
 | `R3-O56` | `current` | 2 | `WDS` | 0.3333 | 118.0 | 36 |
 | `R3-O56` | `current` | 2 | `D26` | 0.5225 | 24.3 | 46 |
+
+## Prompt comparison, round 4 (1 January 2027)
+
+Practice scores, set up as in rounds 1 to 3, at most 36 at once on one VM,
+graded by the Opus 5.5 judge. The logs of round 3 showed requirement lines
+grouped together and marked PASS without proof, checks that reused the design
+code, and concerns left as caveats. Each new prompt keeps `fix_6`'s rule (save
+a design that passes every line before making it cheaper or smaller) and adds
+one remedy: `fix_7` marks each line PASS, FAIL or UNSURE and never counts
+UNSURE as PASS, `fix_8` checks the saved deliverables with new code and checks
+the requirements register both ways, and `fix_9` checks that the deliverables
+agree with each other and counts any caveat as FAIL. They are built on
+`step_by_step` and are not in the repo. `current` ran tries 5 and 6 so it has
+six tries.
+
+**No clear winner, so the entry's prompt stays as it is.**
+
+| Prompt | Tries | `SDS`, `WDS`, `D26` | `MVCS`, `CWFP`, `HRLCC` | All six | Without `HRLCC` | Mean try spread |
+|---|---:|---:|---:|---:|---:|---:|
+| `current` | 6 | 0.2926 | 0.4311 | 0.3619 | 0.3265 | 0.1014 |
+| `fix_9` | 2 | 0.3015 | 0.4167 | 0.3591 | 0.3230 | 0.0628 |
+| `fix_7` | 2 | 0.2956 | 0.4143 | 0.3550 | 0.3181 | 0.0654 |
+| `fix_8` | 2 | 0.3174 | 0.3592 | 0.3383 | 0.3288 | 0.0142 |
+
+| Prompt | `SDS` | `WDS` | `D26` | `MVCS` | `CWFP` | `HRLCC` |
+|---|---:|---:|---:|---:|---:|---:|
+| `current` (6 tries) | 0.0370 | 0.0444 | 0.0568 | 0.0419 | 0.1214 | 0.3071 |
+| `fix_7` | 0.0118 | 0.0381 | 0.0265 | 0.0089 | 0.0000 | 0.3071 |
+| `fix_8` | 0.0353 | 0.0016 | 0.0215 | 0.0243 | 0.0028 | 0.0000 |
+| `fix_9` | 0.0000 | 0.0254 | 0.0165 | 0.0276 | 0.0000 | 0.3071 |
+
+- `HRLCC` again lands on about 0.39 or about 0.69 whatever the prompt;
+  `current` got the high one in three of six tries. Without it the four
+  prompts are within 0.011 of each other.
+- `fix_8` is best on the first three questions (+0.025 over `current`), less
+  than `current`'s spread there (0.046).
+- All 48 runs were measured and no model call failed. 36 ran at once; `R4-C`
+  started when `R4-9` ended. Round 4 used 44,894 included Copilot credits.
+
+**Opus 5.6 graded again by the Opus 5.5 judge.** The six `R3-O56` answers
+were graded again with the kit's `--regrade` replay, on copies of the run
+folders, with `claude-opus-5.5` as judge. All six scores came back the same
+to six decimals (mean 0.4106). The graders of `SDS`, `WDS` and `D26` are
+code checks and never call the judge model, so the round 3 comparison (Opus
+5.6 0.4106 against Opus 5.5 0.2926 over six tries) was already like for
+like. The entry's model did not change.
+
+| Session | Prompt | Try | Task | Score | Minutes | Model turns |
+|---|---|---:|---|---:|---:|---:|
+| `R4-7` | `fix_7` | 1 | `SDS` | 0.3059 | 43.6 | 75 |
+| `R4-7` | `fix_7` | 1 | `WDS` | 0.2889 | 63.9 | 95 |
+| `R4-7` | `fix_7` | 1 | `D26` | 0.2805 | 36.6 | 142 |
+| `R4-7` | `fix_7` | 1 | `MVCS` | 0.3547 | 30.6 | 83 |
+| `R4-7` | `fix_7` | 1 | `CWFP` | 0.3444 | 97.4 | 135 |
+| `R4-7` | `fix_7` | 1 | `HRLCC` | 0.3857 | 36.5 | 85 |
+| `R4-7` | `fix_7` | 2 | `SDS` | 0.3176 | 26.6 | 60 |
+| `R4-7` | `fix_7` | 2 | `WDS` | 0.3270 | 70.4 | 109 |
+| `R4-7` | `fix_7` | 2 | `D26` | 0.2540 | 43.2 | 122 |
+| `R4-7` | `fix_7` | 2 | `MVCS` | 0.3635 | 33.0 | 68 |
+| `R4-7` | `fix_7` | 2 | `CWFP` | 0.3444 | 33.7 | 85 |
+| `R4-7` | `fix_7` | 2 | `HRLCC` | 0.6929 | 32.2 | 96 |
+| `R4-8` | `fix_8` | 1 | `SDS` | 0.3042 | 39.1 | 78 |
+| `R4-8` | `fix_8` | 1 | `WDS` | 0.2968 | 57.0 | 80 |
+| `R4-8` | `fix_8` | 1 | `D26` | 0.3451 | 40.4 | 148 |
+| `R4-8` | `fix_8` | 1 | `MVCS` | 0.3338 | 40.9 | 93 |
+| `R4-8` | `fix_8` | 1 | `CWFP` | 0.3444 | 97.7 | 73 |
+| `R4-8` | `fix_8` | 1 | `HRLCC` | 0.3857 | 54.9 | 117 |
+| `R4-8` | `fix_8` | 2 | `SDS` | 0.3395 | 35.4 | 75 |
+| `R4-8` | `fix_8` | 2 | `WDS` | 0.2952 | 63.6 | 67 |
+| `R4-8` | `fix_8` | 2 | `D26` | 0.3236 | 39.6 | 144 |
+| `R4-8` | `fix_8` | 2 | `MVCS` | 0.3581 | 31.8 | 76 |
+| `R4-8` | `fix_8` | 2 | `CWFP` | 0.3472 | 69.8 | 98 |
+| `R4-8` | `fix_8` | 2 | `HRLCC` | 0.3857 | 47.0 | 105 |
+| `R4-9` | `fix_9` | 1 | `SDS` | 0.3176 | 36.2 | 83 |
+| `R4-9` | `fix_9` | 1 | `WDS` | 0.2698 | 58.6 | 81 |
+| `R4-9` | `fix_9` | 1 | `D26` | 0.3125 | 33.1 | 107 |
+| `R4-9` | `fix_9` | 1 | `MVCS` | 0.3526 | 34.0 | 64 |
+| `R4-9` | `fix_9` | 1 | `CWFP` | 0.3444 | 51.3 | 99 |
+| `R4-9` | `fix_9` | 1 | `HRLCC` | 0.3857 | 63.3 | 130 |
+| `R4-9` | `fix_9` | 2 | `SDS` | 0.3176 | 30.8 | 63 |
+| `R4-9` | `fix_9` | 2 | `WDS` | 0.2952 | 71.0 | 109 |
+| `R4-9` | `fix_9` | 2 | `D26` | 0.2960 | 59.1 | 138 |
+| `R4-9` | `fix_9` | 2 | `MVCS` | 0.3802 | 35.5 | 80 |
+| `R4-9` | `fix_9` | 2 | `CWFP` | 0.3444 | 41.2 | 65 |
+| `R4-9` | `fix_9` | 2 | `HRLCC` | 0.6929 | 34.1 | 104 |
+| `R4-C` | `current` | 5 | `SDS` | 0.3160 | 27.6 | 66 |
+| `R4-C` | `current` | 5 | `WDS` | 0.2698 | 42.5 | 73 |
+| `R4-C` | `current` | 5 | `D26` | 0.3043 | 32.9 | 144 |
+| `R4-C` | `current` | 5 | `MVCS` | 0.3658 | 22.1 | 63 |
+| `R4-C` | `current` | 5 | `CWFP` | 0.4658 | 36.2 | 68 |
+| `R4-C` | `current` | 5 | `HRLCC` | 0.6929 | 25.6 | 90 |
+| `R4-C` | `current` | 6 | `SDS` | 0.2824 | 27.1 | 73 |
+| `R4-C` | `current` | 6 | `WDS` | 0.3143 | 42.1 | 64 |
+| `R4-C` | `current` | 6 | `D26` | 0.2945 | 29.8 | 129 |
+| `R4-C` | `current` | 6 | `MVCS` | 0.3743 | 23.4 | 71 |
+| `R4-C` | `current` | 6 | `CWFP` | 0.3444 | 44.3 | 77 |
+| `R4-C` | `current` | 6 | `HRLCC` | 0.6929 | 26.4 | 101 |
 
 ## W21-1a v2 live wire-format handshake
 
