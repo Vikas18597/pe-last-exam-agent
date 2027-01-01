@@ -59,6 +59,7 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-02 | `R8-a` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r8_a`, 24 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3109 | — | ₹0 (shared 7,880 included credits with R8-b and R8-c) | 189,096,516 / 91.3% (shared) | 4,662.0 | COMPARISON |
 | 2027-01-02 | `R8-b` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r8_b`, 24 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3165 | — | ₹0 (shared, see R8-a) | shared, see R8-a | 5,673.0 | COMPARISON |
 | 2027-01-02 | `R8-c` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r8_c`, 24 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3086 | — | ₹0 (shared, see R8-a) | shared, see R8-a | 3,253.5 | COMPARISON |
+| 2027-01-02 | `R9-guard` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r9_guard`, 3 tries, 12 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 12 | practice | 0.3360 | — | ₹0 (7,544 included credits) | 220,695,858 / 93.9% | 3,527.5 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -775,6 +776,50 @@ three also tell the agent not to stop early or hand in placeholder files.
 | `R8-c` | `r8_c` | 1 | `WDS` | 0.2762 | 124.2 | 47 |
 | `R8-c` | `r8_c` | 1 | `D26` | 0.3427 | 27.9 | 69 |
 | `R8-c` | `r8_c` | 1 | `MVCS` | 0.3332 | 29.0 | 45 |
+
+## Prompt comparison, round 9 (2 January 2027)
+
+Practice scores with `claude-sonnet-5.6`, the same four questions, and
+`current`'s six round 7 tries as the baseline. `r9_guard` is `current` plus
+one sentence from round 8 that tells the agent not to stop early or hand in
+placeholder files. It ran 3 times on each question, 12 runs at once.
+
+**No winner, so the entry's prompt stays as it is.** The rule for a winner
+is a better four-question mean, beyond try-to-try noise, with the first three
+questions no worse. `r9_guard`'s lead is too small to be more than noise, so
+no `claude-opus-5.5` check was run.
+
+| Prompt | Tries | `SDS` | `WDS` | `D26` | `MVCS` | `SDS`, `WDS`, `D26` | All four |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `current` (round 7 mean) | 6 | 0.3056 | 0.2897 | 0.4025 | 0.2450 | 0.3326 | 0.3107 |
+| `current` spread (max - min) | 6 | 0.0487 | 0.0746 | 0.1847 | 0.4129 | | |
+| `r9_guard` (mean) | 3 | 0.2941 | 0.2799 | 0.4169 | 0.3530 | 0.3303 | 0.3360 |
+
+- All-four mean per try: `r9_guard` 0.316, 0.357 and 0.335, against
+  0.235-0.368 for `current`. The gap of +0.025 is about 1.3 standard
+  errors, which is inside noise. On the first three questions the gap is
+  -0.002, about 0.1 standard errors.
+- The whole lead comes from `MVCS`, where the agent did not stop early in any
+  of the 3 tries. `current` stopped early and scored 0 in 2 of its 6 tries.
+  Over rounds 8 and 9 the added sentence has been used 6 times on `MVCS`
+  with no early stop.
+- All 12 runs were measured, none reached the 2,500-credit per-task limit,
+  and round 9 used 7,544 included Copilot credits.
+
+| Session | Prompt | Try | Task | Score | Minutes | Model turns |
+|---|---|---:|---|---:|---:|---:|
+| `R9-guard` | `r9_guard` | 1 | `SDS` | 0.2941 | 40.7 | 51 |
+| `R9-guard` | `r9_guard` | 1 | `WDS` | 0.2698 | 122.7 | 44 |
+| `R9-guard` | `r9_guard` | 1 | `D26` | 0.3522 | 30.4 | 85 |
+| `R9-guard` | `r9_guard` | 1 | `MVCS` | 0.3465 | 24.2 | 52 |
+| `R9-guard` | `r9_guard` | 2 | `SDS` | 0.2706 | 58.6 | 90 |
+| `R9-guard` | `r9_guard` | 2 | `WDS` | 0.2698 | 109.5 | 44 |
+| `R9-guard` | `r9_guard` | 2 | `D26` | 0.5352 | 26.6 | 75 |
+| `R9-guard` | `r9_guard` | 2 | `MVCS` | 0.3519 | 26.3 | 47 |
+| `R9-guard` | `r9_guard` | 3 | `SDS` | 0.3176 | 67.3 | 76 |
+| `R9-guard` | `r9_guard` | 3 | `WDS` | 0.3000 | 142.2 | 42 |
+| `R9-guard` | `r9_guard` | 3 | `D26` | 0.3633 | 27.3 | 83 |
+| `R9-guard` | `r9_guard` | 3 | `MVCS` | 0.3606 | 29.7 | 53 |
 
 ## W21-1a v2 live wire-format handshake
 
