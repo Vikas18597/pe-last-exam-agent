@@ -241,7 +241,7 @@ export function makeFakeSdk(state) {
         if (this.dead) throw new Error("connection closed");
       }
       async listModels() {
-        return ["claude-opus-5.5", "claude-opus-5.6"].map((id) => ({
+        return ["claude-opus-5.5", "claude-opus-5.6", "claude-sonnet-5.6"].map((id) => ({
           id,
           capabilities: { limits: { max_output_tokens: 64_000, max_context_window_tokens: 200_000 } },
           supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],

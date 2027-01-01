@@ -22,8 +22,8 @@ export function canonical(value) {
 }
 
 export function modelKey(name) {
-  const version = typeof name === "string" && /^claude-opus-5[.-]([56])$/.exec(name)?.[1];
-  return version ? `claude-opus-5.${version}` : null;
+  const match = typeof name === "string" && /^claude-(opus-5[.-][56]|sonnet-5[.-]6)$/.exec(name);
+  return match ? `claude-${match[1].replace(/-(\d)$/, ".$1")}` : null;
 }
 
 export function callerModelKey(name) {

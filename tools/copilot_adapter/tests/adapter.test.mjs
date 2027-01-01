@@ -178,6 +178,17 @@ test("3: the model is a start-up setting; a provider that keeps prompts needs an
   assert.throws(() => readOptions(["--campaign", "a", "--model", "claude-opus-5.6"]), /retention/);
   assert.equal(readOptions(["--campaign", "a", "--model", "claude-opus-5.6", "--accept-provider-retention"]).model, "claude-opus-5.6");
   assert.throws(() => readOptions(["--campaign", "a", "--model", "claude-sonnet-5", "--accept-provider-retention"]), /--model/);
+  assert.equal(readOptions(["--campaign", "a", "--model", "claude-sonnet-5.6"]).model, "claude-sonnet-5.6");
+  assert.throws(() => readOptions(["--campaign", "a", "--model", "claude-sonnet-5.5"]), /--model/);
+});
+
+test("3: a Sonnet 5.6 adapter serves its own harness and judge names and refuses Opus", async (t) => {
+  const adapter = await startAdapter(t, { options: { model: "claude-sonnet-5.6" } });
+  adapter.model.script = [say("ok", { model: "claude-sonnet-5-6" }), say("ok", { model: "claude-sonnet-5-6" })];
+  assert.equal((await new Caller(adapter).ask({ model: "claude-sonnet-5.6" })).body.model, "claude-sonnet-5.6");
+  assert.equal((await new Caller(adapter).ask({ model: "openai-compatible/claude-sonnet-5-6-judge" })).body.model, "claude-sonnet-5.6");
+  assert.deepEqual(code(await new Caller(adapter).ask({ model: "claude-opus-5.5" })), [400, "wrong_model"]);
+  assert.equal(adapter.model.requests.length, 2);
 });
 
 test("4: unsupported request metadata and storage settings are refused by name", async (t) => {

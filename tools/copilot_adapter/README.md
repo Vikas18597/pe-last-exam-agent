@@ -51,7 +51,7 @@ its task limit on retry, even if the caller adds notes.
 
 | Setting | Default |
 |---|---|
-| Model | `claude-opus-5.5` (`claude-opus-5.6` also needs `--accept-provider-retention`) |
+| Model | `claude-opus-5.5`, or `claude-sonnet-5.6` (`claude-opus-5.6` also needs `--accept-provider-retention`) |
 | Credits per task | 2,500 |
 | Credits per campaign, across restarts | 25,000 |
 | Refuse to run when the included allowance is below | 250,000 |
@@ -140,10 +140,10 @@ We checked on 23 December 2026 with invented sessions
 - **Copilot Memory:** not used.
 - **Telemetry:** the adapter's session sent no events that we could
   see. We cannot see or switch off what GitHub's servers record.
-- **The model provider:** GitHub says Opus 5.5 runs with zero data retention, but
-  Anthropic keeps prompts and answers for Opus 5.6 by default
+- **The model provider:** GitHub says Opus 5.5 and Sonnet 5.6 run with zero data
+  retention, but Anthropic keeps prompts and answers for Opus 5.6 by default
   ([model hosting][hosting]). That is why Opus 5.6 needs
-  `--accept-provider-retention`.
+  `--accept-provider-retention` and the other two do not.
 - **This PC:** the SDK keeps each conversation's text in a temporary folder named
   `copilot-adapter-<pid>-...`. It is deleted on a normal stop. After a crash it
   stays until the adapter next starts.
