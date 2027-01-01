@@ -51,6 +51,10 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-01 | `R6-13` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_13`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.1785 | — | ₹0 (25,142 included credits) | 95,321,077 / 95.2% | 2,350.5 | COMPARISON |
 | 2027-01-01 | `R6-14` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_14`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3604 | — | ₹0 (11,587 included credits) | 230,458,918 / 97.2% | 2,710.0 | COMPARISON |
 | 2027-01-01 | `R6-15` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `fix_15`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS`, `CWFP`, `HRLCC` | `none` | 12 | practice | 0.3212 | — | ₹0 (19,594 included credits) | 239,347,332 / 97.0% | 3,665.0 | COMPARISON |
+| 2027-01-01 | `R7-C` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `current`, 6 tries / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 24 | practice | 0.3107 | — | ₹0 (18,508 included credits) | 463,314,172 / 92.0% | 4,214.2 | COMPARISON |
+| 2027-01-01 | `R7-reg` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r7_register`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.2861 | — | ₹0 (shared 7,235 included credits with R7-rep and R7-int) | 196,346,962 / 94.1% (shared) | 3,550.5 | COMPARISON |
+| 2027-01-01 | `R7-rep` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r7_reproduce`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.2765 | — | ₹0 (shared, see R7-reg) | shared, see R7-reg | 4,741.5 | COMPARISON |
+| 2027-01-01 | `R7-int` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r7_integrity`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3225 | — | ₹0 (shared, see R7-reg) | shared, see R7-reg | 4,029.0 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -620,6 +624,84 @@ of the sources both ways and fixes the register's format.
 | `R6-15` | `fix_15` | 2 | `MVCS` | 0.3658 | 45.1 | 75 |
 | `R6-15` | `fix_15` | 2 | `CWFP` | 0.3389 | 60.6 | 105 |
 | `R6-15` | `fix_15` | 2 | `HRLCC` | 0.3857 | 63.4 | 112 |
+
+## Prompt comparison, round 7 (1 January 2027)
+
+Practice scores on a new dev model: the search runs used
+`claude-sonnet-5.6` through the Copilot adapter, not `claude-opus-5.5`.
+That makes them cheaper, so `current` could have six real tries in the same
+batch. Four questions (`SDS`, `WDS`, `D26`, `MVCS`), 36 runs at once on one
+VM: `current` six times, and three new prompts, written from scratch and
+not in the repo, once each. `r7_register` makes the agent check its
+register against the sources and the checks it ran, `r7_reproduce` has it
+recompute every reported value, and `r7_integrity` combines both and keeps
+the existing layout.
+
+**No winner, so the entry's prompt stays as it is.** A new prompt counts as
+better only if it beats `current`'s mean by more than `current`'s own
+try-to-try spread on a question; none did on any question.
+
+| Prompt | Tries | `SDS` | `WDS` | `D26` | `MVCS` | `SDS`, `WDS`, `D26` | All four |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `current` (mean) | 6 | 0.3056 | 0.2897 | 0.4025 | 0.2450 | 0.3326 | 0.3107 |
+| `current` spread (max - min) | 6 | 0.0487 | 0.0746 | 0.1847 | 0.4129 | | |
+| `r7_register` | 1 | 0.2941 | 0.3429 | 0.5073 | 0.0000 | 0.3814 | 0.2861 |
+| `r7_reproduce` | 1 | 0.3059 | 0.2762 | 0.5240 | 0.0000 | 0.3687 | 0.2765 |
+| `r7_integrity` | 1 | 0.3059 | 0.2794 | 0.3528 | 0.3519 | 0.3127 | 0.3225 |
+
+- `r7_register` leads on the first three questions (+0.049), but that is
+  inside the spread, and it scored 0 on `MVCS`.
+- `current` on the first three questions: 0.3326 with `claude-sonnet-5.6`,
+  0.4106 with `claude-opus-5.6` (2 tries) and 0.2926 with
+  `claude-opus-5.5` (6 tries). Sonnet scores are not comparable with the
+  entry's model and do not change it.
+- The judge does not matter for these four questions: `MVCS`'s grader made
+  no model calls, and regrading its 8 earlier answers with a
+  `claude-opus-5.5` judge gave the same scores.
+- No `SDS` or `WDS` run passed a hard check; this has held since round 3.
+- All 36 runs were measured. One (`current` try 2, `SDS`) reached the
+  adapter's 2,500-credit per-task limit after 238 minutes and was graded
+  from the answer it had saved. Round 7 used 25,743 included Copilot
+  credits.
+
+| Session | Prompt | Try | Task | Score | Minutes | Model turns |
+|---|---|---:|---|---:|---:|---:|
+| `R7-C` | `current` | 1 | `SDS` | 0.3176 | 39.7 | 42 |
+| `R7-C` | `current` | 1 | `WDS` | 0.2587 | 129.3 | 46 |
+| `R7-C` | `current` | 1 | `D26` | 0.3382 | 35.8 | 77 |
+| `R7-C` | `current` | 1 | `MVCS` | 0.3447 | 57.5 | 80 |
+| `R7-C` | `current` | 2 | `SDS` | 0.3176 | 238.2 | 77 |
+| `R7-C` | `current` | 2 | `WDS` | 0.3111 | 91.4 | 53 |
+| `R7-C` | `current` | 2 | `D26` | 0.5229 | 35.2 | 83 |
+| `R7-C` | `current` | 2 | `MVCS` | 0.0000 | 21.6 | 34 |
+| `R7-C` | `current` | 3 | `SDS` | 0.2807 | 67.5 | 50 |
+| `R7-C` | `current` | 3 | `WDS` | 0.3333 | 90.5 | 44 |
+| `R7-C` | `current` | 3 | `D26` | 0.4990 | 30.7 | 84 |
+| `R7-C` | `current` | 3 | `MVCS` | 0.3578 | 36.1 | 53 |
+| `R7-C` | `current` | 4 | `SDS` | 0.3059 | 114.5 | 68 |
+| `R7-C` | `current` | 4 | `WDS` | 0.2778 | 140.9 | 58 |
+| `R7-C` | `current` | 4 | `D26` | 0.3579 | 38.9 | 90 |
+| `R7-C` | `current` | 4 | `MVCS` | 0.0000 | 20.9 | 29 |
+| `R7-C` | `current` | 5 | `SDS` | 0.2824 | 84.7 | 62 |
+| `R7-C` | `current` | 5 | `WDS` | 0.2667 | 106.6 | 54 |
+| `R7-C` | `current` | 5 | `D26` | 0.3419 | 40.2 | 99 |
+| `R7-C` | `current` | 5 | `MVCS` | 0.3547 | 43.4 | 64 |
+| `R7-C` | `current` | 6 | `SDS` | 0.3294 | 24.7 | 52 |
+| `R7-C` | `current` | 6 | `WDS` | 0.2905 | 117.3 | 43 |
+| `R7-C` | `current` | 6 | `D26` | 0.3549 | 39.0 | 102 |
+| `R7-C` | `current` | 6 | `MVCS` | 0.4129 | 41.1 | 70 |
+| `R7-reg` | `r7_register` | 1 | `SDS` | 0.2941 | 40.6 | 51 |
+| `R7-reg` | `r7_register` | 1 | `WDS` | 0.3429 | 115.2 | 42 |
+| `R7-reg` | `r7_register` | 1 | `D26` | 0.5073 | 60.0 | 98 |
+| `R7-reg` | `r7_register` | 1 | `MVCS` | 0.0000 | 20.9 | 30 |
+| `R7-rep` | `r7_reproduce` | 1 | `SDS` | 0.3059 | 79.0 | 62 |
+| `R7-rep` | `r7_reproduce` | 1 | `WDS` | 0.2762 | 164.1 | 42 |
+| `R7-rep` | `r7_reproduce` | 1 | `D26` | 0.5240 | 45.6 | 85 |
+| `R7-rep` | `r7_reproduce` | 1 | `MVCS` | 0.0000 | 27.4 | 30 |
+| `R7-int` | `r7_integrity` | 1 | `SDS` | 0.3059 | 59.3 | 48 |
+| `R7-int` | `r7_integrity` | 1 | `WDS` | 0.2794 | 132.0 | 49 |
+| `R7-int` | `r7_integrity` | 1 | `D26` | 0.3528 | 38.8 | 86 |
+| `R7-int` | `r7_integrity` | 1 | `MVCS` | 0.3519 | 38.5 | 61 |
 
 ## W21-1a v2 live wire-format handshake
 
