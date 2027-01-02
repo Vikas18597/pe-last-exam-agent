@@ -91,7 +91,7 @@ class PromptCachingTests(unittest.TestCase):
                 self.assertEqual(effort_for(model, "xhigh"), "high")
                 self.assertEqual(effort_for(model, "max"), "high")
 
-        for claude_model in ("claude-opus-5.5", "google-cloud/claude-opus-5-5"):
+        for claude_model in ("claude-opus-5.5", "google-cloud/claude-opus-5-5", "claude-opus-5-6", "google-cloud/claude-opus-5-6"):
             with self.subTest(model=claude_model):
                 self.assertEqual(family(claude_model), "claude")
                 self.assertEqual(cache_mode_for(claude_model), "breakpoints")

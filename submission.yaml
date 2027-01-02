@@ -13,11 +13,11 @@
 # limitations under the License.
 #
 # Modified by the pe-last-exam-agent authors: Stage-2 submission entry
-# packaging the Gemini 4 Neon baseline (google-cloud/gemini-4-neon,
+# packaging Claude Opus 5.6 (google-cloud/claude-opus-5-6,
 # reasoning_effort=high, frozen system_baseline.txt = r10_fromcode prompt, frozen pre_exit_gate.py).
 
 name: pe-last-exam-agent
-model_api: google-cloud/gemini-4-neon
+model_api: google-cloud/claude-opus-5-6
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt

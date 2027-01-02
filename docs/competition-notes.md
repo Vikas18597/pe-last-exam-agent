@@ -148,9 +148,12 @@ Carbon, Neon and Hydrogen were added after launch, and
 leaderboard is an eligible final model. The official kit accepts Helium
 (FAQ [771070][f771070], read 31 Dec). Staff said there that support for
 `google-cloud/claude-sonnet-5-6` and `google-cloud/claude-opus-5-6` is
-coming "shortly". On 31 Dec their ids were not in the kit: **they cannot
-be named as `model_api` until the kit's [`docs/models.md`][ple-models]
-lists them**, and they are not among the 12.
+coming "shortly". On 2 Jan 2027 the repo owner confirmed that
+`google-cloud/claude-opus-5-6` is on Kaggle's allowed list (added after
+launch), and the entry now names it. **Open:** on 2 Jan neither the pinned
+kit (`40357c9`) nor upstream `main` listed it. `kit/models.py` rejects an
+unlisted `google-cloud/<id>`, so `kit validate`, `kit check` and
+`eval/run.py` fail on the entry until the kit adds the id.
 
 Prices per million tokens, **fixed for the whole competition** (Addison
 Howard, forum [761530][f761530], posted 24 Nov 2026, read again 31 Dec):
@@ -167,7 +170,7 @@ Howard, forum [761530][f761530], posted 24 Nov 2026, read again 31 Dec):
 | `google-cloud/gemma-4-26b` | $0.15 | $0.60 | $0.015 |
 | `google-cloud/claude-opus-5-5` | $4.00 | $20.00 | $0.20 |
 | `google-cloud/claude-sonnet-5-6` (not in the kit yet) | $2.00 | $10.00 | $0.10 |
-| `google-cloud/claude-opus-5-6` (not in the kit yet) | $4.00 | $20.00 | $0.20 |
+| `google-cloud/claude-opus-5-6` (on Kaggle's list, added after launch; not in the kit at `40357c9`) | $4.00 | $20.00 | $0.20 |
 | `google-cloud/gpt-oss-120b` | $0.09 | $0.36 | n/a |
 | `google-cloud/glm-5.2` | $1.40 | $4.40 | $0.14 |
 | `google-cloud/llama-4-maverick` | $0.35 | $1.15 | n/a |
@@ -241,7 +244,8 @@ From the [Guide][guide], the [Agents][agents] page and the
   [pinned `docs/models.md`][ple-models-pin]). Never log or
   keep hidden-task content.
 - **Our packaged runtime**: [`submission.yaml`](../submission.yaml) pins
-  `google-cloud/gemini-4-neon` with `REASONING_EFFORT="high"`. Startup
+  `google-cloud/claude-opus-5-6` with `REASONING_EFFORT="high"` (Neon until
+  2 Jan 2027; see [`runs.md`](../runs.md)). Startup
   checks the frozen prompt and gate hashes.
   - **Loop** ([agent](../harness/agent.py)): history is append-only so the
     prompt cache works, and tools run one at a time. Requests are not
@@ -440,6 +444,7 @@ account settings, spend or publish for him.
 | Repo made public | Approved, but only after the close and a clean full-history scan for secrets and exam text. If the scan finds anything, stop and tell the repo owner |
 | Team and prize eligibility | Open |
 | Final commit SHA in the Writeup | Open |
+| Official kit accepts `google-cloud/claude-opus-5-6` (§5) | Open on 2 Jan 2027. The pinned kit and upstream `main` reject it. The final `artifacts/` run needs a kit that lists it, or the repo owner's decision |
 
 [k-overview]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview
 [k-timeline]: https://www.kaggle.com/competitions/physical-engineerings-last-exam/overview/timeline
