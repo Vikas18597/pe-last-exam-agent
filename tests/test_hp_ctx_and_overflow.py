@@ -342,11 +342,11 @@ class FeatureFlagAndBaselineTests(unittest.TestCase):
                         {**req, "max_completion_tokens": 32_000}, ensure_ascii=False
                      ).encode()).hexdigest() for req in client.requests],
                     [
-                        "4f59872dca10ed5209672ea90a7774554c3931ab852e272b809ff7ba91b5af47",
-                        "2f34ef20b40db609c4962faaad9ff37ac81d6fbc04314b371149cf7f7e4523e6",
-                        "9e4da4ad4c75f1ed6dfc8245e7c8beed4ee72152a7bbf92082c7140e8548557d",
+                        "b675acb560117522c72de30aba504bcb5de7d58089ef90148a8ac952b92194fc",
+                        "2a4b42ed2fd5e6832afa6c002f555c9f10701380a0684f83e638f92a113dea70",
+                        "7392def3cf226d759392fb33a32bbddef6d10f327e6f5c03e1a2d0561176abdc",
                     ],
-                    "Serialized requests captured from the frozen 56a79f2 control",
+                    "Serialized requests from the 56a79f2 control, with the r10_fromcode system prompt",
                 )
                 self.assertEqual(
                     [t["function"]["name"] for t in client.requests[0]["tools"]],
