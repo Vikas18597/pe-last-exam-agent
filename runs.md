@@ -64,6 +64,14 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-02 | `R10-fromcode` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r10_fromcode`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3711 | — | ₹0 (3,004 included credits; session shared, see R10-format) | shared, see R10-format | 4,812.0 | COMPARISON |
 | 2027-01-02 | `R10-lean` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r10_lean`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3030 | — | ₹0 (2,396 included credits; session shared, see R10-format) | shared, see R10-format | 4,311.0 | COMPARISON |
 | 2027-01-02 | `R10-opus` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `r9_guard`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3256 | — | ₹0 (4,777 included credits) | 75,263,598 / 93.9% | 3,745.5 | COMPARISON |
+| 2027-01-02 | `R11-fromcode` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r10_fromcode`, 2 tries, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 8 | practice | 0.3537 | — | ₹0 (5,744 included credits) | 162,586,665 / 93.0% | 4,842.0 | COMPARISON |
+| 2027-01-02 | `R11-opus` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `r10_fromcode`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3348 | — | ₹0 (3,189 included credits) | 69,085,220 / 98.0% | 2,481.0 | COMPARISON |
+| 2027-01-02 | `R11b-signoff` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_signoff`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3211 | — | ₹0 (1,960 included credits; session 7,354 shared with R11b-accept and R11b-review) | 207,245,402 / 93.6% (shared) | 2,856.0 | COMPARISON |
+| 2027-01-02 | `R11b-accept` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_accept`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3553 | — | ₹0 (2,703 included credits; session shared, see R11b-signoff) | shared, see R11b-signoff | 4,458.0 | COMPARISON |
+| 2027-01-02 | `R11b-review` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_review`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3122 | — | ₹0 (2,690 included credits; session shared, see R11b-signoff) | shared, see R11b-signoff | 5,178.0 | COMPARISON |
+| 2027-01-02 | `R11b-compact` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_compact`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.2375 | — | ₹0 (2,510 included credits; session 7,371 shared with R11b-units and R11b-trace) | 204,119,055 / 93.3% (shared) | 4,203.0 | COMPARISON |
+| 2027-01-02 | `R11b-units` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_units`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3029 | — | ₹0 (2,305 included credits; session shared, see R11b-compact) | shared, see R11b-compact | 3,907.5 | COMPARISON |
+| 2027-01-02 | `R11b-trace` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_trace`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3252 | — | ₹0 (2,557 included credits; session shared, see R11b-compact) | shared, see R11b-compact | 4,252.5 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -881,6 +889,96 @@ owner's decision.
 | `R10-opus` | `r9_guard` | Opus 5.5 | `WDS` | 0.3286 | 154.4 | 90 | 2,003 |
 | `R10-opus` | `r9_guard` | Opus 5.5 | `D26` | 0.2915 | 27.9 | 132 | 1,257 |
 | `R10-opus` | `r9_guard` | Opus 5.5 | `MVCS` | 0.3530 | 24.4 | 63 | 829 |
+
+## Prompt comparison, round 11 and 11b (2 January 2027)
+
+Practice scores on the same four questions. Round 11 repeats
+`r10_fromcode`, round 10's best single try. It ran twice more on
+`claude-sonnet-5.6` and once on `claude-opus-5.5`. Round 11b ran at the same
+time. It tried six new prompts once each on `claude-sonnet-5.6`. Each one is
+`r10_fromcode` plus one sentence: `r11b_signoff`, `r11b_accept`,
+`r11b_review`, `r11b_compact`, `r11b_units` and `r11b_trace`. That made
+36 runs at once.
+
+**No change to the entry's prompt yet.** The repeat tries confirm
+`r10_fromcode`, but only narrowly. It is now the prompt to beat in the
+`claude-sonnet-5.6` search. None of the six round 11b prompts beat it. On
+`claude-opus-5.5`, `r10_fromcode` scored above the earlier `current` tries.
+Whether the entry switches is the repo owner's decision.
+
+| Prompt | Model | Tries | `SDS` | `WDS` | `D26` | `MVCS` | `SDS`, `WDS`, `D26` | All four |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `r9_guard` (round 9 mean) | Sonnet 5.6 | 3 | 0.2941 | 0.2799 | 0.4169 | 0.3530 | 0.3303 | 0.3360 |
+| `r10_fromcode` (round 11 tries) | Sonnet 5.6 | 2 | 0.3235 | 0.2452 | 0.5062 | 0.3398 | 0.3583 | 0.3537 |
+| `r10_fromcode` (rounds 10 and 11) | Sonnet 5.6 | 3 | 0.3216 | 0.2635 | 0.5005 | 0.3523 | 0.3619 | 0.3595 |
+| `r11b_signoff` | Sonnet 5.6 | 1 | 0.3294 | 0.2921 | 0.6629 | 0.0000 | 0.4281 | 0.3211 |
+| `r11b_accept` | Sonnet 5.6 | 1 | 0.2941 | 0.2794 | 0.5172 | 0.3305 | 0.3636 | 0.3553 |
+| `r11b_review` | Sonnet 5.6 | 1 | 0.2706 | 0.2889 | 0.3587 | 0.3305 | 0.3061 | 0.3122 |
+| `r11b_compact` | Sonnet 5.6 | 1 | 0.3176 | 0.2968 | 0.3356 | 0.0000 | 0.3167 | 0.2375 |
+| `r11b_units` | Sonnet 5.6 | 1 | 0.2471 | 0.2984 | 0.3426 | 0.3237 | 0.2960 | 0.3029 |
+| `r11b_trace` | Sonnet 5.6 | 1 | 0.3059 | 0.3127 | 0.3487 | 0.3335 | 0.3224 | 0.3252 |
+| `current` (earlier tries) | Opus 5.5 | 4-6 | 0.3005 | 0.2930 | 0.2876 | 0.3576 | 0.2937 | 0.3087 |
+| `r9_guard` (round 10) | Opus 5.5 | 1 | 0.3294 | 0.3286 | 0.2915 | 0.3530 | 0.3165 | 0.3256 |
+| `r10_fromcode` | Opus 5.5 | 1 | 0.3395 | 0.3175 | 0.3079 | 0.3746 | 0.3216 | 0.3348 |
+
+- With all three tries, `r10_fromcode` is about 2.2 standard errors above
+  `r9_guard` on all four questions and about 2.4 on the first three. That is
+  just over the bar of about 2. The two round 11 tries alone were lower than
+  round 10's first try, mainly on `WDS`.
+- No round 11b prompt beat `r10_fromcode` on all four questions.
+  `r11b_accept` roughly tied it. The other five were clearly lower.
+  `r11b_signoff` had the best first-three score so far (0.4281, from `D26`),
+  but it stopped early on `MVCS` and scored 0 there.
+- Two of the 24 round 11b runs stopped early on `MVCS` (`r11b_signoff` and
+  `r11b_compact`). None of the 12 round 11 runs did.
+- On `claude-opus-5.5`, `r10_fromcode` beat the mean of the earlier `current`
+  tries by 0.026 on all four and 0.028 on the first three. It was 0.009 above
+  `r9_guard` on all four, from one try each, which is too close to separate.
+- All 36 runs were measured. None reached the 2,500-credit per-task limit,
+  and no model call failed.
+- Rounds 11 and 11b used 23,658 included Copilot credits: 5,744 for the
+  `r10_fromcode` `claude-sonnet-5.6` repeats, 3,189 for `claude-opus-5.5`,
+  and 14,725 for round 11b. The two `r10_fromcode` repeat tries ran the same
+  prompt at once, so their credits cannot be split per run.
+
+| Session | Prompt | Model | Task | Score | Minutes | Model turns | Credits |
+|---|---|---|---|---:|---:|---:|---:|
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `SDS` | 0.3294 | 93.6 | 67 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `SDS` | 0.3176 | 127.5 | 65 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `WDS` | 0.2365 | 110.1 | 37 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `WDS` | 0.2540 | 151.9 | 56 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `D26` | 0.5125 | 38.0 | 93 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `D26` | 0.4998 | 51.9 | 94 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `MVCS` | 0.3305 | 29.3 | 46 | — |
+| `R11-fromcode` | `r10_fromcode` | Sonnet 5.6 | `MVCS` | 0.3491 | 43.3 | 77 | — |
+| `R11-opus` | `r10_fromcode` | Opus 5.5 | `SDS` | 0.3395 | 34.1 | 67 | 609 |
+| `R11-opus` | `r10_fromcode` | Opus 5.5 | `WDS` | 0.3175 | 66.5 | 90 | 657 |
+| `R11-opus` | `r10_fromcode` | Opus 5.5 | `D26` | 0.3079 | 35.9 | 110 | 1,118 |
+| `R11-opus` | `r10_fromcode` | Opus 5.5 | `MVCS` | 0.3746 | 28.9 | 78 | 805 |
+| `R11b-signoff` | `r11b_signoff` | Sonnet 5.6 | `SDS` | 0.3294 | 74.2 | 68 | 621 |
+| `R11b-signoff` | `r11b_signoff` | Sonnet 5.6 | `WDS` | 0.2921 | 66.2 | 47 | 301 |
+| `R11b-signoff` | `r11b_signoff` | Sonnet 5.6 | `D26` | 0.6629 | 30.1 | 80 | 754 |
+| `R11b-signoff` | `r11b_signoff` | Sonnet 5.6 | `MVCS` | 0.0000 | 19.9 | 21 | 284 |
+| `R11b-accept` | `r11b_accept` | Sonnet 5.6 | `SDS` | 0.2941 | 63.6 | 70 | 737 |
+| `R11b-accept` | `r11b_accept` | Sonnet 5.6 | `WDS` | 0.2794 | 122.6 | 60 | 637 |
+| `R11b-accept` | `r11b_accept` | Sonnet 5.6 | `D26` | 0.5172 | 67.5 | 86 | 835 |
+| `R11b-accept` | `r11b_accept` | Sonnet 5.6 | `MVCS` | 0.3305 | 43.5 | 49 | 494 |
+| `R11b-review` | `r11b_review` | Sonnet 5.6 | `SDS` | 0.2706 | 171.7 | 77 | 1,056 |
+| `R11b-review` | `r11b_review` | Sonnet 5.6 | `WDS` | 0.2889 | 109.7 | 49 | 470 |
+| `R11b-review` | `r11b_review` | Sonnet 5.6 | `D26` | 0.3587 | 30.3 | 73 | 643 |
+| `R11b-review` | `r11b_review` | Sonnet 5.6 | `MVCS` | 0.3305 | 33.5 | 63 | 521 |
+| `R11b-compact` | `r11b_compact` | Sonnet 5.6 | `SDS` | 0.3176 | 72.5 | 57 | 705 |
+| `R11b-compact` | `r11b_compact` | Sonnet 5.6 | `WDS` | 0.2968 | 148.8 | 72 | 765 |
+| `R11b-compact` | `r11b_compact` | Sonnet 5.6 | `D26` | 0.3356 | 35.5 | 74 | 678 |
+| `R11b-compact` | `r11b_compact` | Sonnet 5.6 | `MVCS` | 0.0000 | 23.4 | 28 | 362 |
+| `R11b-units` | `r11b_units` | Sonnet 5.6 | `SDS` | 0.2471 | 59.6 | 55 | 577 |
+| `R11b-units` | `r11b_units` | Sonnet 5.6 | `WDS` | 0.2984 | 130.1 | 43 | 438 |
+| `R11b-units` | `r11b_units` | Sonnet 5.6 | `D26` | 0.3426 | 42.8 | 92 | 886 |
+| `R11b-units` | `r11b_units` | Sonnet 5.6 | `MVCS` | 0.3237 | 28.0 | 52 | 404 |
+| `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `SDS` | 0.3059 | 106.3 | 66 | 831 |
+| `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `WDS` | 0.3127 | 93.4 | 54 | 410 |
+| `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `D26` | 0.3487 | 42.9 | 79 | 812 |
+| `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `MVCS` | 0.3335 | 40.9 | 58 | 504 |
 
 ## W21-1a v2 live wire-format handshake
 
