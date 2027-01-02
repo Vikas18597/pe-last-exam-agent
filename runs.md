@@ -72,6 +72,17 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-02 | `R11b-compact` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_compact`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.2375 | — | ₹0 (2,510 included credits; session 7,371 shared with R11b-units and R11b-trace) | 204,119,055 / 93.3% (shared) | 4,203.0 | COMPARISON |
 | 2027-01-02 | `R11b-units` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_units`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3029 | — | ₹0 (2,305 included credits; session shared, see R11b-compact) | shared, see R11b-compact | 3,907.5 | COMPARISON |
 | 2027-01-02 | `R11b-trace` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_trace`, 36 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3252 | — | ₹0 (2,557 included credits; session shared, see R11b-compact) | shared, see R11b-compact | 4,252.5 | COMPARISON |
+| 2027-01-02 | `R12-1` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_1`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3297 | — | ₹0 (3,375 included credits; session 8,590 shared with R12-2 and R12-3) | 237,207,461 / 92.7% (shared) | 4,713.0 | COMPARISON |
+| 2027-01-02 | `R12-2` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_2`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3832 | — | ₹0 (2,711 included credits; session 8,590 shared with R12-1 and R12-3) | 237,207,461 / 92.7% (shared) | 5,035.5 | COMPARISON |
+| 2027-01-02 | `R12-3` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_3`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3242 | — | ₹0 (2,505 included credits; session 8,590 shared with R12-1 and R12-2) | 237,207,461 / 92.7% (shared) | 4,692.0 | COMPARISON |
+| 2027-01-02 | `R12-4` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_4`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3114 | — | ₹0 (2,246 included credits; session 9,222 shared with R12-5 and R12-6) | 234,086,601 / 91.3% (shared) | 3,870.0 | COMPARISON |
+| 2027-01-02 | `R12-5` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_5`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3573 | — | ₹0 (4,517 included credits; session 9,222 shared with R12-4 and R12-6) | 234,086,601 / 91.3% (shared) | 7,033.5 | COMPARISON |
+| 2027-01-02 | `R12-6` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_6`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.2754 | — | ₹0 (2,459 included credits; session 9,222 shared with R12-4 and R12-5) | 234,086,601 / 91.3% (shared) | 4,120.5 | COMPARISON |
+| 2027-01-02 | `R12-7` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_7`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | — (`SDS` not measured) | — | ₹0 (3,413 included credits; session 6,809 shared with R12-8) | 150,225,580 / 89.1% (shared) | — | COMPARISON |
+| 2027-01-02 | `R12-8` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r12_8`, 32 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3427 | — | ₹0 (3,396 included credits; session 6,809 shared with R12-7) | 150,225,580 / 89.1% (shared) | 7,678.5 | COMPARISON |
+| 2027-01-02 | `R12-opus56` | `acf005b` | `openai-compatible/claude-opus-5.6` | `eval/run.py`, `r10_fromcode` / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.4478 | — | ₹0 (3,580 included credits) | 40,300,775 / 90.3% | 3,181.5 | COMPARISON |
+| 2027-01-02 | `ST1-signoff` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r11b_signoff`, 2 tries / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 8 | practice | 0.3621 | — | ₹0 (5,447 included credits) | 170,497,527 / 94.3% | 4,579.5 | COMPARISON |
+| 2027-01-02 | `ST1-accept-opus56` | `acf005b` | `openai-compatible/claude-opus-5.6` | `eval/run.py`, `r11b_accept` / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3982 | — | ₹0 (3,072 included credits) | 26,152,838 / 86.5% | 2,967.0 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -980,6 +991,113 @@ Whether the entry switches is the repo owner's decision.
 | `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `WDS` | 0.3127 | 93.4 | 54 | 410 |
 | `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `D26` | 0.3487 | 42.9 | 79 | 812 |
 | `R11b-trace` | `r11b_trace` | Sonnet 5.6 | `MVCS` | 0.3335 | 40.9 | 58 | 504 |
+
+## Prompt comparison, round 12 (2-3 January 2027)
+
+Practice scores on the same four questions. Round 12 tried eight new
+prompts once each on `claude-sonnet-5.6`, `r12_1` to `r12_8`, in three
+sessions of at most 12 runs. Each is compared with `r10_fromcode`'s three
+`claude-sonnet-5.6` tries from rounds 10 and 11. At the same time
+`r10_fromcode` ran once on `claude-opus-5.6`, and a second VM ran a first
+batch of challengers: `r11b_signoff` twice on `claude-sonnet-5.6` and
+`r11b_accept` once on `claude-opus-5.6`.
+
+**No change to the entry's prompt yet.** `r12_2` beat `r10_fromcode` on
+`claude-sonnet-5.6` by about 5 standard errors on all four questions, from
+one try. It now runs twice on `claude-opus-5.6`, the model the entry is
+moving to, before anyone proposes it for the entry.
+
+| Prompt | Model | Tries | `SDS` | `WDS` | `D26` | `MVCS` | `SDS`, `WDS`, `D26` | All four |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `r10_fromcode` (rounds 10 and 11) | Sonnet 5.6 | 3 | 0.3216 | 0.2635 | 0.5005 | 0.3523 | 0.3619 | 0.3595 |
+| `r12_1` | Sonnet 5.6 | 1 | 0.3176 | 0.2460 | 0.3389 | 0.4164 | 0.3008 | 0.3297 |
+| `r12_2` | Sonnet 5.6 | 1 | 0.3176 | 0.2905 | 0.5086 | 0.4163 | 0.3722 | 0.3832 |
+| `r12_3` | Sonnet 5.6 | 1 | 0.3294 | 0.3000 | 0.3339 | 0.3335 | 0.3211 | 0.3242 |
+| `r12_4` | Sonnet 5.6 | 1 | 0.2824 | 0.2825 | 0.3443 | 0.3363 | 0.3031 | 0.3114 |
+| `r12_5` | Sonnet 5.6 | 1 | 0.2941 | 0.2841 | 0.5020 | 0.3491 | 0.3601 | 0.3573 |
+| `r12_6` | Sonnet 5.6 | 1 | 0.2941 | 0.3032 | 0.5045 | 0.0000 | 0.3673 | 0.2754 |
+| `r12_7` | Sonnet 5.6 | 1 | not measured | 0.2873 | 0.3535 | 0.3497 | — | — |
+| `r12_8` | Sonnet 5.6 | 1 | 0.2824 | 0.2683 | 0.5148 | 0.3055 | 0.3552 | 0.3427 |
+| `r11b_signoff` | Sonnet 5.6 | 2 | 0.2942 | 0.2865 | 0.5142 | 0.3533 | 0.3650 | 0.3621 |
+| `r10_fromcode` | Opus 5.5 | 1 | 0.3395 | 0.3175 | 0.3079 | 0.3746 | 0.3216 | 0.3348 |
+| `r10_fromcode` | Opus 5.6 | 1 | 0.3059 | 0.3095 | 0.8180 | 0.3579 | 0.4778 | 0.4478 |
+| `r11b_accept` | Opus 5.6 | 1 | 0.3059 | 0.3175 | 0.6420 | 0.3276 | 0.4218 | 0.3982 |
+
+- `r12_2` was 0.024 above `r10_fromcode` on all four questions (about 5.0
+  standard errors) and 0.010 above on the first three (about 3.5). That
+  clears the bar of about 2, but it is a single try.
+- `r12_5` roughly tied `r10_fromcode`. The other five measured prompts were
+  lower. `r12_6` stopped early on `MVCS` and scored 0 there; it was the only
+  early stop of the 31 measured runs.
+- `r12_7`'s `SDS` run is not measured, and is not counted as 0. It was still
+  running after about five hours when the PC side of its session reached its
+  five-hour limit and closed the model link. It was then stopped, and the
+  kit marks it unmeasured. So `r12_7` has no four-question or first-three
+  score.
+- On `claude-opus-5.6`, `r10_fromcode` scored 0.113 above its
+  `claude-opus-5.5` try on all four questions, mostly from `D26`. Both are
+  single tries.
+- The two `r11b_signoff` tries roughly tied `r10_fromcode` (about 0.5
+  standard errors). In round 11b its one try had stopped early on `MVCS`;
+  neither try here did. `r11b_accept` on `claude-opus-5.6` was 0.050 below
+  `r10_fromcode` on the same model.
+- None of the runs reached the 2,500-credit per-task limit, and no model call
+  failed.
+- Round 12 used 24,621 included Copilot credits. `r10_fromcode` on
+  `claude-opus-5.6` used 3,580, and the second VM's first batch used 8,519.
+  The two `r11b_signoff` tries ran the same prompt at once, so their credits
+  cannot be split per run.
+
+| Session | Prompt | Model | Task | Score | Minutes | Model turns | Credits |
+|---|---|---|---|---:|---:|---:|---:|
+| `R12-1` | `r12_1` | Sonnet 5.6 | `SDS` | 0.3176 | 102.4 | 73 | 1,306 |
+| `R12-1` | `r12_1` | Sonnet 5.6 | `WDS` | 0.2460 | 134.5 | 53 | 663 |
+| `R12-1` | `r12_1` | Sonnet 5.6 | `D26` | 0.3389 | 40.7 | 99 | 880 |
+| `R12-1` | `r12_1` | Sonnet 5.6 | `MVCS` | 0.4164 | 36.6 | 56 | 526 |
+| `R12-2` | `r12_2` | Sonnet 5.6 | `SDS` | 0.3176 | 146.1 | 61 | 983 |
+| `R12-2` | `r12_2` | Sonnet 5.6 | `WDS` | 0.2905 | 124.2 | 53 | 478 |
+| `R12-2` | `r12_2` | Sonnet 5.6 | `D26` | 0.5086 | 38.0 | 82 | 859 |
+| `R12-2` | `r12_2` | Sonnet 5.6 | `MVCS` | 0.4163 | 27.4 | 43 | 391 |
+| `R12-3` | `r12_3` | Sonnet 5.6 | `SDS` | 0.3294 | 127.0 | 54 | 641 |
+| `R12-3` | `r12_3` | Sonnet 5.6 | `WDS` | 0.3000 | 104.7 | 49 | 526 |
+| `R12-3` | `r12_3` | Sonnet 5.6 | `D26` | 0.3339 | 38.2 | 76 | 793 |
+| `R12-3` | `r12_3` | Sonnet 5.6 | `MVCS` | 0.3335 | 42.9 | 67 | 545 |
+| `R12-4` | `r12_4` | Sonnet 5.6 | `SDS` | 0.2824 | 53.6 | 44 | 418 |
+| `R12-4` | `r12_4` | Sonnet 5.6 | `WDS` | 0.2825 | 125.1 | 46 | 505 |
+| `R12-4` | `r12_4` | Sonnet 5.6 | `D26` | 0.3443 | 39.2 | 97 | 813 |
+| `R12-4` | `r12_4` | Sonnet 5.6 | `MVCS` | 0.3363 | 40.1 | 62 | 510 |
+| `R12-5` | `r12_5` | Sonnet 5.6 | `SDS` | 0.2941 | 224.3 | 84 | 2,163 |
+| `R12-5` | `r12_5` | Sonnet 5.6 | `WDS` | 0.2841 | 139.6 | 51 | 701 |
+| `R12-5` | `r12_5` | Sonnet 5.6 | `D26` | 0.5020 | 37.3 | 91 | 827 |
+| `R12-5` | `r12_5` | Sonnet 5.6 | `MVCS` | 0.3491 | 67.7 | 58 | 826 |
+| `R12-6` | `r12_6` | Sonnet 5.6 | `SDS` | 0.2941 | 86.9 | 57 | 692 |
+| `R12-6` | `r12_6` | Sonnet 5.6 | `WDS` | 0.3032 | 116.1 | 50 | 673 |
+| `R12-6` | `r12_6` | Sonnet 5.6 | `D26` | 0.5045 | 45.0 | 89 | 833 |
+| `R12-6` | `r12_6` | Sonnet 5.6 | `MVCS` | 0.0000 | 26.7 | 33 | 261 |
+| `R12-7` | `r12_7` | Sonnet 5.6 | `SDS` | not measured | — | — | — |
+| `R12-7` | `r12_7` | Sonnet 5.6 | `WDS` | 0.2873 | 173.5 | — | — |
+| `R12-7` | `r12_7` | Sonnet 5.6 | `D26` | 0.3535 | 39.1 | — | — |
+| `R12-7` | `r12_7` | Sonnet 5.6 | `MVCS` | 0.3497 | 36.0 | — | — |
+| `R12-8` | `r12_8` | Sonnet 5.6 | `SDS` | 0.2824 | 148.8 | 64 | 1,008 |
+| `R12-8` | `r12_8` | Sonnet 5.6 | `WDS` | 0.2683 | 272.1 | 56 | 1,035 |
+| `R12-8` | `r12_8` | Sonnet 5.6 | `D26` | 0.5148 | 54.0 | 98 | 874 |
+| `R12-8` | `r12_8` | Sonnet 5.6 | `MVCS` | 0.3055 | 37.0 | 53 | 479 |
+| `R12-opus56` | `r10_fromcode` | Opus 5.6 | `SDS` | 0.3059 | 39.4 | 27 | 626 |
+| `R12-opus56` | `r10_fromcode` | Opus 5.6 | `WDS` | 0.3095 | 112.4 | 36 | 1,001 |
+| `R12-opus56` | `r10_fromcode` | Opus 5.6 | `D26` | 0.8180 | 31.8 | 54 | 1,429 |
+| `R12-opus56` | `r10_fromcode` | Opus 5.6 | `MVCS` | 0.3579 | 28.5 | 25 | 523 |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `SDS` | 0.2824 | 91.8 | 51 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `SDS` | 0.3059 | 112.0 | 55 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `WDS` | 0.2762 | 91.9 | 59 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `WDS` | 0.2968 | 154.9 | 56 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `D26` | 0.5185 | 28.5 | 105 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `D26` | 0.5100 | 32.4 | 98 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `MVCS` | 0.3603 | 71.5 | 86 | — |
+| `ST1-signoff` | `r11b_signoff` | Sonnet 5.6 | `MVCS` | 0.3464 | 27.6 | 53 | — |
+| `ST1-accept-opus56` | `r11b_accept` | Opus 5.6 | `SDS` | 0.3059 | 16.2 | 20 | 306 |
+| `ST1-accept-opus56` | `r11b_accept` | Opus 5.6 | `WDS` | 0.3175 | 107.7 | 24 | 807 |
+| `ST1-accept-opus56` | `r11b_accept` | Opus 5.6 | `D26` | 0.6420 | 23.5 | 36 | 960 |
+| `ST1-accept-opus56` | `r11b_accept` | Opus 5.6 | `MVCS` | 0.3276 | 50.4 | 26 | 998 |
 
 ## W21-1a v2 live wire-format handshake
 
