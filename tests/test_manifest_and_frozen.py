@@ -26,14 +26,14 @@ VENDORED_SHA256 = {
 
 
 class ManifestAndFrozenContractTests(unittest.TestCase):
-    def test_submission_yaml_pins_neon_high_and_valid_schema(self) -> None:
+    def test_submission_yaml_pins_opus_5_6_high_and_valid_schema(self) -> None:
         raw = (ROOT / "submission.yaml").read_bytes()
         self.assertNotIn(b"\r\n", raw, "submission.yaml must use LF endings")
         manifest = yaml.safe_load(raw.decode("utf-8"))
         self.assertIsInstance(manifest, dict)
 
         self.assertEqual(manifest["name"], "pe-last-exam-agent")
-        self.assertEqual(manifest["model_api"], "google-cloud/gemini-4-neon")
+        self.assertEqual(manifest["model_api"], "google-cloud/claude-opus-5-6")
         self.assertTrue((ROOT / "serve.py").is_file())
         self.assertTrue((ROOT / "requirements.txt").is_file())
 
@@ -45,8 +45,9 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
             self.assertNotIn("\n", value)
             self.assertNotIn("${", value)
 
-        settings = Settings.from_env(env)
-        self.assertEqual(settings.model, "gemini-4-neon")
+        # The kit sets MODEL_NAME to the id after `google-cloud/`.
+        settings = Settings.from_env({**env, "MODEL_NAME": manifest["model_api"].split("/", 1)[1]})
+        self.assertEqual(settings.model, "claude-opus-5-6")
         self.assertEqual(settings.effort, "high")
 
     def test_vendored_ple_files_match_upstream_sha256_and_lf(self) -> None:
@@ -108,12 +109,13 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
 
 
 class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
-    async def test_manifest_settings_send_neon_high_as_json(self) -> None:
+    async def test_manifest_settings_send_opus_5_6_high_as_json(self) -> None:
         import httpx2
         from openai import AsyncOpenAI
 
         manifest = yaml.safe_load((ROOT / "submission.yaml").read_text(encoding="utf-8"))
-        settings = Settings.from_env(manifest["env"])
+        model = manifest["model_api"].split("/", 1)[1]
+        settings = Settings.from_env({**manifest["env"], "MODEL_NAME": model})
         request = build_request(
             settings.model,
             [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}],
@@ -149,7 +151,7 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(sent), 1)
         body = json.loads(sent[0].content)
-        self.assertEqual(body["model"], "gemini-4-neon")
+        self.assertEqual(body["model"], "claude-opus-5-6")
         self.assertEqual(body["reasoning_effort"], "high")
 
     async def test_openai_client_captures_and_replays_nested_thought_signature_and_reasoning_usage(
