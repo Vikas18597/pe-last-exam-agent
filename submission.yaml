@@ -14,7 +14,7 @@
 #
 # Modified by the pe-last-exam-agent authors: Stage-2 submission entry
 # packaging the Gemini 4 Neon baseline (google-cloud/gemini-4-neon,
-# reasoning_effort=high, frozen system_baseline.txt, frozen pre_exit_gate.py).
+# reasoning_effort=high, frozen system_baseline.txt = r10_fromcode prompt, frozen pre_exit_gate.py).
 
 name: pe-last-exam-agent
 model_api: google-cloud/gemini-4-neon

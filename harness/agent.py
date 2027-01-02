@@ -34,7 +34,7 @@ SYSTEM_PROMPT_PATH = (
     Path(__file__).resolve().parent / "prompts" / "system_baseline.txt"
 )
 SYSTEM_PROMPT_SHA256 = (
-    "7e302627d5d6ec264bac7d48ddc164a72194be84e179494fd1820940d5faedae"
+    "d57bcf321a8b50de7ebc63d6e7b2470e33b3ec68dc31faa5149f1ffcf0994a63"
 )
 
 RETRY_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
