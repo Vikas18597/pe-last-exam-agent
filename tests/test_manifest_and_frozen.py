@@ -109,12 +109,13 @@ class ManifestAndFrozenContractTests(unittest.TestCase):
 
 
 class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
-    async def test_manifest_settings_send_neon_high_as_json(self) -> None:
+    async def test_manifest_settings_send_opus_5_6_high_as_json(self) -> None:
         import httpx2
         from openai import AsyncOpenAI
 
         manifest = yaml.safe_load((ROOT / "submission.yaml").read_text(encoding="utf-8"))
-        settings = Settings.from_env(manifest["env"])
+        model = manifest["model_api"].split("/", 1)[1]
+        settings = Settings.from_env({**manifest["env"], "MODEL_NAME": model})
         request = build_request(
             settings.model,
             [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}],
@@ -150,7 +151,7 @@ class SubmissionRequestTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(sent), 1)
         body = json.loads(sent[0].content)
-        self.assertEqual(body["model"], "gemini-4-neon")
+        self.assertEqual(body["model"], "claude-opus-5-6")
         self.assertEqual(body["reasoning_effort"], "high")
 
     async def test_openai_client_captures_and_replays_nested_thought_signature_and_reasoning_usage(
