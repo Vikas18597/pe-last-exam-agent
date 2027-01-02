@@ -60,6 +60,10 @@ All task-score results below are **local practice/screen results** (local ACP ru
 | 2027-01-02 | `R8-b` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r8_b`, 24 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3165 | — | ₹0 (shared, see R8-a) | shared, see R8-a | 5,673.0 | COMPARISON |
 | 2027-01-02 | `R8-c` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r8_c`, 24 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3086 | — | ₹0 (shared, see R8-a) | shared, see R8-a | 3,253.5 | COMPARISON |
 | 2027-01-02 | `R9-guard` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r9_guard`, 3 tries, 12 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 12 | practice | 0.3360 | — | ₹0 (7,544 included credits) | 220,695,858 / 93.9% | 3,527.5 | COMPARISON |
+| 2027-01-02 | `R10-format` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r10_format`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3025 | — | ₹0 (1,988 included credits; session 7,489 shared with R10-fromcode and R10-lean) | 212,218,889 / 93.5% (shared) | 2,076.0 | COMPARISON |
+| 2027-01-02 | `R10-fromcode` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r10_fromcode`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3711 | — | ₹0 (3,004 included credits; session shared, see R10-format) | shared, see R10-format | 4,812.0 | COMPARISON |
+| 2027-01-02 | `R10-lean` | `acf005b` | `openai-compatible/claude-sonnet-5.6` | `eval/run.py`, `r10_lean`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3030 | — | ₹0 (2,396 included credits; session shared, see R10-format) | shared, see R10-format | 4,311.0 | COMPARISON |
+| 2027-01-02 | `R10-opus` | `acf005b` | `openai-compatible/claude-opus-5.5` | `eval/run.py`, `r9_guard`, 16 at once / `high` | `SDS`, `WDS`, `D26`, `MVCS` | `none` | 4 | practice | 0.3256 | — | ₹0 (4,777 included credits) | 75,263,598 / 93.9% | 3,745.5 | COMPARISON |
 
 - `W18-C2`: paired `T1_snapshot` vs `T2_final` offline-graded `FC-3` S0 screen (`+0.0000` paired causal lift across all 4 tasks).
 - `W19-A1`: Local Copilot CLI ACP screen using `claude-opus-5.5` with the same frozen `N0` control as `W18-N0` (2 seeds × 4 tasks), not a packaged Stage-2 or Vertex run. Retained as Stage-1 Criterion 3 multi-model evidence.
@@ -820,6 +824,63 @@ no `claude-opus-5.5` check was run.
 | `R9-guard` | `r9_guard` | 3 | `WDS` | 0.3000 | 142.2 | 42 |
 | `R9-guard` | `r9_guard` | 3 | `D26` | 0.3633 | 27.3 | 83 |
 | `R9-guard` | `r9_guard` | 3 | `MVCS` | 0.3606 | 29.7 | 53 |
+
+## Prompt comparison, round 10 (2 January 2027)
+
+Practice scores on the same four questions. `r9_guard` from round 9 is now
+the prompt to beat in the `claude-sonnet-5.6` search. Three new prompts each
+add one sentence to it: `r10_format`, `r10_fromcode` and `r10_lean`. Each
+ran once on each question. At the same time, `r9_guard` ran once on each
+question with `claude-opus-5.5` to check whether its lead holds on the
+stronger model. That made 16 runs at once.
+
+**No change to the entry's prompt yet.** `r10_fromcode` scored clearly
+above `r9_guard`, but from a single try, so round 11 runs it twice more on
+`claude-sonnet-5.6` and once on `claude-opus-5.5`. `r10_format` and
+`r10_lean` scored clearly worse. On `claude-opus-5.5`, `r9_guard` scored
+above the earlier `current` tries; whether the entry switches is the repo
+owner's decision.
+
+| Prompt | Model | Tries | `SDS` | `WDS` | `D26` | `MVCS` | `SDS`, `WDS`, `D26` | All four |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `r9_guard` (round 9 mean) | Sonnet 5.6 | 3 | 0.2941 | 0.2799 | 0.4169 | 0.3530 | 0.3303 | 0.3360 |
+| `r10_format` | Sonnet 5.6 | 1 | 0.2706 | 0.2571 | 0.3376 | 0.3447 | 0.2885 | 0.3025 |
+| `r10_fromcode` | Sonnet 5.6 | 1 | 0.3176 | 0.3000 | 0.4893 | 0.3774 | 0.3690 | 0.3711 |
+| `r10_lean` | Sonnet 5.6 | 1 | 0.2588 | 0.2556 | 0.3512 | 0.3464 | 0.2885 | 0.3030 |
+| `current` (earlier tries) | Opus 5.5 | 4-6 | 0.3005 | 0.2930 | 0.2876 | 0.3576 | 0.2937 | 0.3087 |
+| `r9_guard` | Opus 5.5 | 1 | 0.3294 | 0.3286 | 0.2915 | 0.3530 | 0.3165 | 0.3256 |
+
+- Against `r9_guard`'s three tries, `r10_fromcode`'s all-four gap is about
+  3.6 standard errors and its first-three gap about 3.1. `r10_format` and
+  `r10_lean` are both about 3.4 standard errors below on all four. One try
+  can be lucky, which is why round 11 repeats it.
+- On `claude-opus-5.5`, `r9_guard` beat the mean of the earlier `current`
+  tries by 0.017 on all four and 0.023 on the first three. Every question
+  stayed inside `current`'s try-to-try range.
+- No run stopped early on `MVCS`. All 16 runs were measured, and none reached
+  the 2,500-credit per-task limit. One model call dropped its connection and
+  the run carried on.
+- Round 10 used 12,266 included Copilot credits: 7,489 for the
+  `claude-sonnet-5.6` runs and 4,777 for the `claude-opus-5.5` runs.
+
+| Session | Prompt | Model | Task | Score | Minutes | Model turns | Credits |
+|---|---|---|---|---:|---:|---:|---:|
+| `R10-format` | `r10_format` | Sonnet 5.6 | `SDS` | 0.2706 | 15.9 | 54 | 291 |
+| `R10-format` | `r10_format` | Sonnet 5.6 | `WDS` | 0.2571 | 72.0 | 46 | 463 |
+| `R10-format` | `r10_format` | Sonnet 5.6 | `D26` | 0.3376 | 27.3 | 89 | 820 |
+| `R10-format` | `r10_format` | Sonnet 5.6 | `MVCS` | 0.3447 | 23.2 | 44 | 414 |
+| `R10-fromcode` | `r10_fromcode` | Sonnet 5.6 | `SDS` | 0.3176 | 116.7 | 68 | 1,147 |
+| `R10-fromcode` | `r10_fromcode` | Sonnet 5.6 | `WDS` | 0.3000 | 147.9 | 50 | 560 |
+| `R10-fromcode` | `r10_fromcode` | Sonnet 5.6 | `D26` | 0.4893 | 30.3 | 82 | 817 |
+| `R10-fromcode` | `r10_fromcode` | Sonnet 5.6 | `MVCS` | 0.3774 | 25.9 | 56 | 480 |
+| `R10-lean` | `r10_lean` | Sonnet 5.6 | `SDS` | 0.2588 | 56.6 | 42 | 432 |
+| `R10-lean` | `r10_lean` | Sonnet 5.6 | `WDS` | 0.2556 | 175.3 | 50 | 722 |
+| `R10-lean` | `r10_lean` | Sonnet 5.6 | `D26` | 0.3512 | 23.7 | 90 | 734 |
+| `R10-lean` | `r10_lean` | Sonnet 5.6 | `MVCS` | 0.3464 | 31.8 | 45 | 508 |
+| `R10-opus` | `r9_guard` | Opus 5.5 | `SDS` | 0.3294 | 43.0 | 71 | 689 |
+| `R10-opus` | `r9_guard` | Opus 5.5 | `WDS` | 0.3286 | 154.4 | 90 | 2,003 |
+| `R10-opus` | `r9_guard` | Opus 5.5 | `D26` | 0.2915 | 27.9 | 132 | 1,257 |
+| `R10-opus` | `r9_guard` | Opus 5.5 | `MVCS` | 0.3530 | 24.4 | 63 | 829 |
 
 ## W21-1a v2 live wire-format handshake
 
